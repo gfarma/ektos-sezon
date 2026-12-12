@@ -1,0 +1,8 @@
+node_modules/
+dist/
+test-results/
+playwright-report/
+*.blend1
+/blender/_cache/
+/blender/_logs/
+.DS_Store
