@@ -1,0 +1,42 @@
+{
+  "_doc": "Every balance/feel number. Units: metres, seconds, 0..1 fractions. Noise values are hearing radii in metres before wall attenuation.",
+  "sim": { "hz": 30 },
+  "net": { "intentHz": 30, "snapshotHz": 15, "interpDelayMs": 120, "maxCorrectionM": 1.2, "speedTolerance": 1.35, "pingTimeoutS": 8 },
+  "round": { "durationSeconds": 330, "arrivalSeconds": 20, "closingSeconds": 25, "endScreenDelayS": 3 },
+  "player": {
+    "radius": 0.3, "height": 1.75, "crouchHeight": 1.15, "eyeStand": 1.62, "eyeCrouch": 1.05, "eyeLerp": 10,
+    "speedSneak": 1.25, "speedWalk": 2.3, "speedRun": 4.7, "accel": 12, "decel": 16, "gravity": 18, "stepUp": 0.25,
+    "staminaRunDrain": 0.17, "staminaRegen": 0.11, "staminaRegenDelayS": 1.1, "staminaMinToRun": 0.2, "staminaBreathDrain": 0.22,
+    "stepIntervalSneak": 0.78, "stepIntervalWalk": 0.56, "stepIntervalRun": 0.32,
+    "headBobWalk": 0.035, "headBobRun": 0.07,
+    "interactRange": 2.1, "reviveRange": 1.9, "pitchLimitDeg": 85
+  },
+  "equipment": {
+    "flashBatterySeconds": 160, "flashFlickerBelow": 0.15, "batteryPickup": 0.6,
+    "camBatterySeconds": 120, "camIdleDrainFactor": 0,
+    "flashlight": { "intensity": 34, "distance": 20, "angleDeg": 25, "penumbra": 0.5, "decay": 2, "remoteIntensity": 26 },
+    "ir": { "intensity": 9, "distance": 14, "angleDeg": 62, "penumbra": 0.9, "decay": 2 }
+  },
+  "noise": {
+    "step_sneak": 0.8, "step_walk": 5.5, "step_run": 14, "door": 9, "door_slam": 20, "revive_hit": 15, "item_drop": 8,
+    "item_pick": 2, "help_ping": 9, "breath": 3, "panel": 11, "scare": 0, "hide_enter": 4.5, "hide_exit": 4.5, "fall": 10,
+    "holdBreathFactor": 0.0, "wallFactor": 0.5, "doorClosedFactor": 0.7
+  },
+  "revive": {
+    "hitsPerDown": [3, 6, 10], "drainPerSecond": 0.06, "bleedoutSeconds": 80, "hitCooldownS": 0.2,
+    "graceAfterReviveS": 3, "reviveRangeM": 1.9
+  },
+  "catch": { "rangeM": 1.15, "solidLookS": 0.25, "victimFreezeS": 1.6, "cooldownS": 5, "dragSpeed": 1.1, "dragSeconds": 7, "returnToDownedChance": 0.6 },
+  "visibility": {
+    "darkness": 1.0, "litZoneFactor": 1.8, "flashlightFactor": 3.2, "crouchFactor": 0.65, "movingFactor": 1.25,
+    "camcorderLedFactor": 1.15
+  },
+  "scoring": {
+    "objective": 300, "shot": 400, "escape": 200, "revive": 75, "clip": 1.0, "topClips": 5, "noShotEscapeFactor": 0.4,
+    "allEscapedBonus": 150, "huntMonsterWin": 500, "huntMonsterDown": 60
+  },
+  "clips": {
+    "evalHz": 5, "minScore": 18, "mergeGapS": 1.2, "maxClipS": 9, "monsterBase": 10, "monsterCloseM": 4, "monsterCloseBonus": 25,
+    "anomaly": 14, "objectiveTarget": 8, "catchBonus": 40, "frameCenterWeight": 0.6
+  }
+}

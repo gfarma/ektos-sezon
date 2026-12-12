@@ -1,0 +1,50 @@
+{
+  "_doc": "Monster roster. 'brain' selects the AI class registered in sim/ai/brains.ts; every difference between monsters is a field here. Speeds m/s, ranges m, times s.",
+  "clerk": {
+    "nameKey": "monster.clerk.name", "descKey": "monster.clerk.desc", "brain": "hunter", "count": 1, "unlockCost": 0,
+    "height": 2.05, "radius": 0.34, "model": "CHR_clerk",
+    "visibleTo": "all", "camcorderLayer": "face_wrong",
+    "speed": { "patrol": 1.05, "investigate": 1.75, "stalk": 0.95, "chase": 4.35, "search": 1.45, "lunge": 7.2, "turnRateDeg": 240 },
+    "senses": {
+      "hearing": 1.0, "sightFovDeg": 105, "sightRange": 6.0, "peripheralFovDeg": 220, "peripheralRange": 2.6,
+      "noticeGainPerS": 2.4, "noticeDecayPerS": 0.45, "chaseThreshold": 1.0, "stalkThreshold": 0.45
+    },
+    "behaviour": {
+      "stillChance": 0.3, "stillS": [1.2, 4.5], "burstS": [0.35, 0.9], "headLag": 0.5, "twitchChance": 0.08,
+      "investigateWaitS": [2, 5], "stalkDistM": [5, 11], "stalkS": [5, 12], "chaseLoseS": 6.5, "lungeRangeM": 3.2, "lungeCooldownS": 6,
+      "searchS": 20, "searchSpots": 3, "doorOpenS": 0.7, "soloAggression": 1.25, "closingSpeedMult": 1.3, "memoryWeight": 0.6
+    },
+    "hunt": { "speedMult": 1.12, "sightRange": 7, "abilities": ["cut_lights", "slam_door", "lunge", "bell"] },
+    "sounds": { "step": "clerk_step", "breath": "clerk_hum", "catch": "catch_sting", "spot": "clerk_spot" }
+  },
+  "mannequins": {
+    "nameKey": "monster.mannequins.name", "descKey": "monster.mannequins.desc", "brain": "statue", "count": 4, "unlockCost": 1200,
+    "height": 1.85, "radius": 0.28, "model": "PROP_mannequin",
+    "visibleTo": "all", "camcorderLayer": "none",
+    "speed": { "patrol": 0, "investigate": 3.2, "stalk": 2.6, "chase": 5.4, "search": 2.4, "lunge": 0, "turnRateDeg": 9999 },
+    "senses": { "hearing": 0.7, "sightFovDeg": 360, "sightRange": 14, "peripheralFovDeg": 360, "peripheralRange": 14, "noticeGainPerS": 3, "noticeDecayPerS": 0.2, "chaseThreshold": 0.6, "stalkThreshold": 0.3 },
+    "behaviour": { "observedFreeze": true, "observerRangeM": 25, "repositionWhenUnseenS": [8, 20], "catchOnlyUnseen": true, "soloAggression": 1.2, "closingSpeedMult": 1.4, "searchS": 0, "searchSpots": 0 },
+    "hunt": { "speedMult": 1.0, "sightRange": 9, "abilities": ["cut_lights", "slam_door", "swap"] },
+    "sounds": { "step": "mannequin_creak", "breath": "", "catch": "catch_sting", "spot": "" }
+  },
+  "pool_lady": {
+    "nameKey": "monster.pool_lady.name", "descKey": "monster.pool_lady.desc", "brain": "hunter", "count": 1, "unlockCost": 1800,
+    "height": 1.7, "radius": 0.3, "model": "CHR_pool_lady",
+    "visibleTo": "camcorder", "camcorderLayer": "body",
+    "speed": { "patrol": 0.9, "investigate": 1.5, "stalk": 0.8, "chase": 3.9, "search": 1.3, "lunge": 6.0, "turnRateDeg": 180 },
+    "senses": { "hearing": 1.25, "sightFovDeg": 90, "sightRange": 5, "peripheralFovDeg": 180, "peripheralRange": 2, "noticeGainPerS": 2.0, "noticeDecayPerS": 0.5, "chaseThreshold": 1.0, "stalkThreshold": 0.4 },
+    "behaviour": { "stillChance": 0.15, "stillS": [2, 6], "burstS": [0.5, 1.2], "headLag": 0.2, "twitchChance": 0.02, "investigateWaitS": [3, 6], "stalkDistM": [3, 7], "stalkS": [6, 14], "chaseLoseS": 5, "lungeRangeM": 2.5, "lungeCooldownS": 8, "searchS": 15, "searchSpots": 2, "doorOpenS": 1.2, "soloAggression": 1.2, "closingSpeedMult": 1.3, "memoryWeight": 0.4, "wetFootprints": true },
+    "hunt": { "speedMult": 1.05, "sightRange": 6, "abilities": ["cut_lights", "slam_door", "lunge", "drip"] },
+    "sounds": { "step": "wet_step", "breath": "drip", "catch": "catch_sting", "spot": "" }
+  },
+  "guest214": {
+    "nameKey": "monster.guest214.name", "descKey": "monster.guest214.desc", "brain": "mimic", "count": 1, "unlockCost": 2600,
+    "height": 1.75, "radius": 0.3, "model": "CHR_survivor",
+    "visibleTo": "all", "camcorderLayer": "face_wrong",
+    "speed": { "patrol": 1.2, "investigate": 2.0, "stalk": 1.6, "chase": 4.5, "search": 1.6, "lunge": 6.5, "turnRateDeg": 300 },
+    "senses": { "hearing": 1.1, "sightFovDeg": 110, "sightRange": 8, "peripheralFovDeg": 200, "peripheralRange": 3, "noticeGainPerS": 2.0, "noticeDecayPerS": 0.4, "chaseThreshold": 1.0, "stalkThreshold": 0.4 },
+    "behaviour": { "mimicSteps": true, "fakePings": true, "fakePingEveryS": [25, 50], "joinGroupChance": 0.35, "stillChance": 0.1, "stillS": [1, 3], "burstS": [0.4, 1], "headLag": 0.1, "twitchChance": 0.0, "investigateWaitS": [1, 3], "stalkDistM": [3, 8], "stalkS": [8, 18], "chaseLoseS": 7, "lungeRangeM": 2.8, "lungeCooldownS": 7, "searchS": 18, "searchSpots": 3, "doorOpenS": 0.5, "soloAggression": 1.2, "closingSpeedMult": 1.3, "memoryWeight": 0.6 },
+    "hunt": { "speedMult": 1.0, "sightRange": 8, "abilities": ["cut_lights", "slam_door", "lunge", "fake_ping"] },
+    "sounds": { "step": "", "breath": "", "catch": "catch_sting", "spot": "" }
+  }
+}

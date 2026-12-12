@@ -1,0 +1,11 @@
+{
+  "_doc": "Render presets. renderScale = fraction of CSS pixels rendered (upscaled). lightPool = point lights reassigned to nearby working fixtures. Never change light counts mid-round.",
+  "low":    { "labelKey": "settings.quality.low",    "renderScale": 0.5,  "maxPixelRatio": 1,   "antialias": false, "shadowMap": 512,  "remoteShadows": false, "lightPool": 3, "fixtureShadows": false,
+              "bloom": false, "chromatic": false, "ssao": false, "lightShafts": false, "dust": 120, "fogDensity": 0.1, "textureSize": 512,  "anisotropy": 1, "aoStrength": 0.7 },
+  "medium": { "labelKey": "settings.quality.medium", "renderScale": 0.75, "maxPixelRatio": 1.25, "antialias": false, "shadowMap": 1024, "remoteShadows": false, "lightPool": 5, "fixtureShadows": false,
+              "bloom": true,  "chromatic": true,  "ssao": false, "lightShafts": false, "dust": 400, "fogDensity": 0.085, "textureSize": 1024, "anisotropy": 4, "aoStrength": 0.85 },
+  "high":   { "labelKey": "settings.quality.high",   "renderScale": 1.0,  "maxPixelRatio": 1.5, "antialias": true,  "shadowMap": 2048, "remoteShadows": true,  "lightPool": 7, "fixtureShadows": false,
+              "bloom": true,  "chromatic": true,  "ssao": true,  "lightShafts": true,  "dust": 900, "fogDensity": 0.08, "textureSize": 1024, "anisotropy": 8, "aoStrength": 1.0 },
+  "autodetect": { "lowIfRendererMatches": ["Intel\\(R\\) HD", "Intel\\(R\\) UHD", "SwiftShader", "llvmpipe", "Mali", "Adreno", "Apple GPU"],
+                  "highIfRendererMatches": ["RTX", "RX 6[0-9]{3}", "RX 7[0-9]{3}", "Apple M[2-9]"], "benchmarkMs": 1500, "lowIfFrameMsAbove": 22, "highIfFrameMsBelow": 9 }
+}
