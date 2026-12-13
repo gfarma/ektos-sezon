@@ -486,12 +486,11 @@ class HotelGen {
     let cx = 0, cz = 0, n = 0;
     for (const r of guest) for (const i of r.cells) { cx += i % this.w; cz += Math.floor(i / this.w); n++; }
     cx /= n; cz /= n;
-    const a0 = Math.atan2(refZ - cz, refX - cx);
+    // pseudo-angle (exact +, -, / only: every engine orders near-ties the same way, unlike Math.atan2)
+    const a0 = pseudoAngle(refX - cx, refZ - cz);
     const ang = (r: Room): number => {
-      const ex = r.frame.ox + 0.5, ez = r.frame.oz + 0.5;
-      let a = Math.atan2(ez - cz, ex - cx) - a0;
-      while (a < 0) a += 2 * Math.PI;
-      return a;
+      const a = pseudoAngle(r.frame.ox + 0.5 - cx, r.frame.oz + 0.5 - cz) - a0;
+      return a < 0 ? a + 4 : a;
     };
     const sorted = guest.map((r) => ({ r, a: ang(r) })).sort((p, q) => p.a - q.a || p.r.frame.ox - q.r.frame.ox || p.r.frame.oz - q.r.frame.oz);
     const base = this.rf.def.roomNumberBase ?? 101;
@@ -1631,7 +1630,7 @@ class HotelGen {
       return false;
     }
     // wall: a flat mounted 'prop' for overlap purposes (no raster footprint)
-    const runs = this.runsFor(room, undefined, rule.side, rng);
+    const runs = this.runsFor(room, undefined, rule.side, rng, rule.ordered);
     for (const run of runs) {
       const lo = run.a0 + WALL_T + sw / 2 + 0.05, hi = run.a1 - WALL_T - sw / 2 - 0.05;
       if (hi < lo) continue;
@@ -2030,6 +2029,14 @@ const SIGN_HZ = FLOORS.signDefaults.reserveHalfDepth;
 export function hingeEndOf(d: Pick<DoorDef, 'cx' | 'cz' | 'side' | 'hinge'>): 1 | -1 {
   const f = edgeFrame(d.cx, d.cz, d.side);
   return ((d.hinge === 'right' ? 1 : -1) * Math.sign(f.tx * f.nz - f.tz * f.nx)) as 1 | -1;
+}
+
+/** Monotonic in the angle of (dx, dz) from +X toward +Z, in [0, 4); exact IEEE arithmetic only. */
+function pseudoAngle(dx: number, dz: number): number {
+  const s = Math.abs(dx) + Math.abs(dz);
+  if (s === 0) return 0;
+  const p = dz / s;
+  return dx < 0 ? 2 - p : dz < 0 ? 4 + p : p;
 }
 
 function sideFromYaw(yaw: number): Side {

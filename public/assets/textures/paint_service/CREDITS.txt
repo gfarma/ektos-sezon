@@ -5,12 +5,12 @@ author: Amal Kumar
 licence: CC0 1.0 Universal (public domain)
 date: 2026-12-13
 materials: paint_service
-process: {"modulate":{"saturation":0.3},"stains":{"seed":37,"cells":3,"coverage":0.3,"strength":0.2,"color":"#6e6450","rim":0.25}}
+process: {"modulate":{"saturation":0.3},"stains":{"seed":37,"cells":5,"coverage":0.18,"strength":0.14,"color":"#6e6450","rim":0.2}}
 orm_sources: ao=map roughness=map metalness=map
-hash: 0685ce1d705f2fd1
-file: color.ktx2 197539
+hash: 862c18bfc7567bfd
+file: color.ktx2 199315
 file: normal.ktx2 1101803
 file: orm.ktx2 140144
-file: color_512.ktx2 64169
+file: color_512.ktx2 64855
 file: normal_512.ktx2 227881
 file: orm_512.ktx2 29294

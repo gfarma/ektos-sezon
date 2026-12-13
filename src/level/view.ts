@@ -453,7 +453,9 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   };
   const matCache = new Map<string, THREE.Material>();
   const ownedMats = new Set<THREE.Material>();
+  const usedIds = new Set<string>();
   const stdMat = (id: string, ao: THREE.Texture | null): THREE.Material => {
+    usedIds.add(id);
     const key = `std|${id}|${ao?.uuid ?? '-'}`;
     let m = matCache.get(key);
     if (m) return m;
@@ -970,6 +972,10 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     plaqueMesh.instanceMatrix.needsUpdate = true;
   };
 
+  // every material actually used has its maps bound before anything compiles (no late program variants)
+  const late = [...usedIds].filter((id) => !needIds.has(id)).sort();
+  if (MATS && late.length) await MATS.preloadMaterials(late, q);
+
   // ── assemble scene graph ──
   const root = new THREE.Group();
   root.name = `level:${layout.floor}:${layout.seed}`;
@@ -979,6 +985,11 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     root.add(amb);
   }
   const cull = { dist: Infinity };
+  // Own shadow-depth material per caster mesh: three copies each caster's map onto the depth material it uses, and
+  // a SHARED one is re-programmed whenever casters of different kinds alternate, so its program variant would depend
+  // on draw order (a mid-round compile). One per mesh sees one material only: a fixed variant, compiled at load.
+  const depthMats: THREE.MeshDepthMaterial[] = [];
+  const depthMatFor = (): THREE.MeshDepthMaterial => { const m = new THREE.MeshDepthMaterial(); depthMats.push(m); return m; };
   const bms: THREE.BatchedMesh[] = [];
   const ims: THREE.InstancedMesh[] = [];
   for (const g of [...groups.values()].sort((p, q2) => (p.key < q2.key ? -1 : 1))) {
@@ -1009,6 +1020,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       bm.sortObjects = true;
       bm.setCustomSort(cullSort as unknown as Parameters<THREE.BatchedMesh['setCustomSort']>[0]);
       bm.castShadow = g.cast;
+      if (g.cast) bm.customDepthMaterial = depthMatFor();
       bm.receiveShadow = true;
       bm.layers.set(g.layer);
       if (g.dynamic) bm.frustumCulled = false;
@@ -1023,6 +1035,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       g.insts.forEach((it, i) => im.setMatrixAt(i, it.visible ? it.m : ZERO));
       if (g.emit) im.geometry.setAttribute('aEmit', new THREE.InstancedBufferAttribute(new Float32Array(g.emit), 1));
       im.castShadow = g.cast;
+      if (g.cast) im.customDepthMaterial = depthMatFor();
       im.receiveShadow = true;
       im.layers.set(g.layer);
       if (g.dynamic) { im.instanceMatrix.setUsage(THREE.DynamicDrawUsage); im.frustumCulled = false; }
@@ -1202,10 +1215,10 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       it.proxy.visible = it.visible;
     },
     setHideOccupied(id, occupied) {
-      const h = hides.get(id);
-      if (!h || h.occ === occupied) return;
-      h.occ = occupied;
-      movingHides.add(h);
+      const hr = hides.get(id);
+      if (!hr || hr.occ === occupied) return;
+      hr.occ = occupied;
+      movingHides.add(hr);
     },
     fixtures() {
       return layout.lights.map((l) => {
@@ -1238,6 +1251,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       plaqueMesh?.geometry.dispose();
       plaqueMesh?.dispose();
       for (const m of ownedMats) m.dispose();
+      for (const m of depthMats) m.dispose();
       atlas.dispose();
       hpTex?.dispose();
       root.removeFromParent();
@@ -1249,11 +1263,14 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       camera.layers.mask = mask;
       if (!scene) return;
       // Shadow-depth programs compile on a caster's first shadow render, and culling delays that until the caster
-      // enters a shadow frustum: one offscreen frame with every instance drawn and every shadow map refreshed.
+      // enters a shadow frustum: one offscreen frame with every mesh and every instance drawn (no culling) and every
+      // shadow map refreshed.
       const dist = cull.dist;
       cull.dist = Infinity;
-      const keep = bms.map((bm) => bm.frustumCulled);
-      for (const bm of bms) { bm.perObjectFrustumCulled = false; bm.frustumCulled = false; }
+      const meshes: THREE.Object3D[] = [...bms, ...ims, ...signMeshes, ...(plaqueMesh ? [plaqueMesh] : [])];
+      const keep = meshes.map((o) => o.frustumCulled);
+      for (const o of meshes) o.frustumCulled = false;
+      for (const bm of bms) bm.perObjectFrustumCulled = false;
       const refresh = (): void => scene.traverse((o) => {
         const l = o as THREE.Light & { shadow?: THREE.LightShadow };
         if (l.isLight && l.castShadow && l.shadow) l.shadow.needsUpdate = true;
@@ -1265,7 +1282,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       renderer.render(scene, camera);
       renderer.setRenderTarget(prev);
       rt.dispose();
-      bms.forEach((bm, i) => { bm.perObjectFrustumCulled = true; bm.frustumCulled = keep[i]; });
+      meshes.forEach((o, i) => { o.frustumCulled = keep[i]; });
+      for (const bm of bms) bm.perObjectFrustumCulled = true;
       cull.dist = dist;
       refresh();
     },

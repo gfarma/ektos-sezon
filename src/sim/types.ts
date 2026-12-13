@@ -18,16 +18,16 @@ export type Role = 'survivor' | 'monster';
 export type MonsterAIState = 'dormant' | 'patrol' | 'investigate' | 'stalk' | 'chase' | 'search' | 'catch' | 'drag';
 export type MonsterPose = 'still' | 'walk' | 'run' | 'lunge' | 'search' | 'grab' | 'drag' | 'twitch' | 'frozen';
 
-export type ItemKind = 'fuse' | 'keycard' | 'manager_key' | 'fuel_can' | 'battery' | 'note';
+export type ItemKind = 'fuse' | 'keycard' | 'manager_key' | 'fuel_can' | 'battery' | 'note' | 'room_key';
 export type PingKind = 'here' | 'item' | 'monster' | 'hide' | 'run' | 'help';
 export type NoiseKind =
   | 'step_sneak' | 'step_walk' | 'step_run' | 'door' | 'door_slam' | 'revive_hit' | 'item_drop' | 'item_pick'
   | 'help_ping' | 'breath' | 'panel' | 'scare' | 'hide_enter' | 'hide_exit' | 'fall';
 
-export type ExitKind = 'fuses' | 'keycards' | 'key_generator';
-export type ShotKind = 'monster_close' | 'monster_in_room' | 'elevator_moving' | 'anomaly' | 'zone_video' | 'bell_ringing';
+export type ExitKind = 'fuses' | 'keycards' | 'key_generator' | 'checkout';
+export type ShotKind = 'monster_close' | 'monster_in_room' | 'elevator_moving' | 'anomaly' | 'zone_video' | 'bell_ringing' | 'mannequin_moved' | 'lady_seen';
 
-export type RoundOutcome = 'all_escaped' | 'one_escaped' | 'some_escaped' | 'none_escaped' | 'escaped_no_shot';
+export type RoundOutcome = 'all_escaped' | 'one_escaped' | 'some_escaped' | 'none_escaped' | 'escaped_no_shot' | 'finale_complete';
 
 // ───────────────────────────── Lobby / roster ─────────────────────────────
 
@@ -47,6 +47,7 @@ export interface LobbyState {
   monster: MonsterKind;
   monsterPlayer: PlayerId | 'random'; // hunt mode only
   hostId: PlayerId;
+  inRound?: boolean; // a round is running; late joiners wait in the lobby
 }
 
 // ───────────────────────────── Client → host ─────────────────────────────
@@ -113,6 +114,10 @@ export interface MonsterSnap {
   targetId: PlayerId | null;
   controlledBy: PlayerId | null; // hunt mode
   dragging: PlayerId | null;
+  /** Body variant (mannequin pose index, etc.). */
+  variant?: number;
+  /** Mimic: the monster wears a survivor's look (outfit id, and the name it pretends to have). */
+  disguise?: { outfit: string; name: string } | null;
 }
 
 /** Unreliable, ~15 Hz. Only things that move every tick. Discrete state changes travel as GameEvents. */
@@ -179,12 +184,46 @@ export interface ClipRef {
   tags: string[]; // 'monster_close', 'anomaly:<id>', 'objective', 'catch' ...
 }
 
+/** One entity in one replay frame (M4 highlight reel). Players and monsters share the shape. */
+export interface ReelEntityFrame {
+  id: string;
+  kind: 'player' | 'monster';
+  pos: Vec3;
+  yaw: number;
+  pitch: number;
+  gait?: Gait;
+  stance?: Stance;
+  life?: PlayerLife;
+  flashlight?: boolean;
+  camcorder?: boolean;
+  monsterKind?: MonsterKind;
+  pose?: MonsterPose;
+  headYaw?: number;
+  headPitch?: number;
+  variant?: number;
+  disguise?: { outfit: string; name: string } | null;
+}
+
+export interface ReelFrame { t: number; entities: ReelEntityFrame[] }
+
+/** Everything a client needs to re-render the top clips: frames covering each clip (t0-1 .. t1+1) and the discrete events in them. */
+export interface ReelData {
+  seed: number;
+  floor: FloorId;
+  hz: number;
+  frames: ReelFrame[];
+  events: Array<{ t: number; ev: GameEvent }>;
+  roster: RosterEntry[];
+}
+
 export interface RoundResult {
   outcome: RoundOutcome;
   shotDone: boolean;
   stats: Record<PlayerId, PlayerRoundStats>;
   clips: ClipRef[]; // top clips, best first
   monsterWon: boolean; // hunt mode
+  reel?: ReelData; // M4: replay frames for the top clips
+  finale?: boolean; // M6: the true-ending round was completed
 }
 
 /** Reliable, ordered. Every discrete change. Clients derive presentation (sounds, animation, HUD text) from these. */

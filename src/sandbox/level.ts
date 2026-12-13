@@ -206,7 +206,7 @@ const LV = {
   minY(): { minY: number; mesh: string; checked: number } { return view.debugMinY(); },
   scares(): { eyes: string[]; beds: string[] } { return view.debugScares(); },
   /** compiled shader programs (name | first characters of the cache key) */
-  programs(): string[] { return (renderer.info.programs ?? []).map((p) => `${p.name}|${(p as unknown as { cacheKey: string }).cacheKey.slice(0, 160)}`); },
+  programs(full = false): string[] { return (renderer.info.programs ?? []).map((p) => `${p.name}|${(p as unknown as { cacheKey: string }).cacheKey.slice(0, full ? 100000 : 160)}`); },
   /** Scripted walk: spawn → fuse panel → exit along the nav path at `speed` m/s, looking along the path, for
    *  `seconds` (after `warm` s); resolves with per-frame samples of frame time, draw calls and triangles. */
   walkBench(seconds: number, speed: number, warm = 1): Promise<BenchResult> {

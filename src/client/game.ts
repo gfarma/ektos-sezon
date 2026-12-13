@@ -39,6 +39,7 @@ import { ReviveRings } from './player/rings';
 import { SpectatorCam } from './player/spectator';
 import { catchCamPose, catchDuration, type CamPose } from './player/catchcam';
 import { ViewModel } from './player/viewmodel';
+import { getMaterial, materialDef } from '../render/materials';
 import { RoundModel, doorSound, itemSound } from './model';
 import { cellAt, proximity01, smoothProximity, stepRate, stepSoundFor, stepVolume } from './present';
 import { loadHeldModels } from './assets';
@@ -256,7 +257,7 @@ export class GameClient {
       const controller = new LocalPlayerController(spawn, layout.spawn.yaw);
 
       const viewmodel = new ViewModel();
-      viewmodel.useModels(held.flashlight, held.camcorder);
+      viewmodel.useModels(held.flashlight, held.camcorder, (id) => (materialDef(id) ? getMaterial(id, quality) : null));
       this.camera.add(viewmodel.root);
       const overlay = new HideOverlay(LAYER.WORLD);
       this.camera.add(overlay.mesh);

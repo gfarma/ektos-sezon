@@ -4,254 +4,925 @@
   "lowSuffix": "_512",
   "materials": {
     "carpet_hotel": {
-      "source": { "site": "ambientcg", "id": "Carpet008", "url": "https://ambientcg.com/a/Carpet008" },
-      "maps": { "color": "carpet_hotel/color.ktx2", "normal": "carpet_hotel/normal.ktx2", "orm": "carpet_hotel/orm.ktx2" },
-      "tiling": 1.0, "color": "#903a1c", "tint": "#9a4436", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0,
-      "process": { "contrast": 2.2 }
+      "source": {
+        "site": "ambientcg",
+        "id": "Carpet008",
+        "url": "https://ambientcg.com/a/Carpet008"
+      },
+      "maps": {
+        "color": "carpet_hotel/color.ktx2",
+        "normal": "carpet_hotel/normal.ktx2",
+        "orm": "carpet_hotel/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#903a1c",
+      "tint": "#9a4436",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "process": {
+        "contrast": 2.2
+      }
     },
     "fabric_carpet_red": {
-      "source": { "site": "polyhaven", "id": "quatrefoil_jacquard_fabric", "url": "https://polyhaven.com/a/quatrefoil_jacquard_fabric" },
-      "maps": { "color": "fabric_carpet_red/color.ktx2", "normal": "fabric_carpet_red/normal.ktx2", "orm": "fabric_carpet_red/orm.ktx2" },
-      "tiling": [0.28, 0.284], "color": "#7c0212", "tint": "#d8c0b0", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "quatrefoil_jacquard_fabric",
+        "url": "https://polyhaven.com/a/quatrefoil_jacquard_fabric"
+      },
+      "maps": {
+        "color": "fabric_carpet_red/color.ktx2",
+        "normal": "fabric_carpet_red/normal.ktx2",
+        "orm": "fabric_carpet_red/orm.ktx2"
+      },
+      "tiling": [
+        0.28,
+        0.284
+      ],
+      "color": "#7c0212",
+      "tint": "#d8c0b0",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "terrazzo": {
-      "source": { "site": "ambientcg", "id": "Terrazzo019M", "url": "https://ambientcg.com/a/Terrazzo019M" },
-      "maps": { "color": "terrazzo/color.ktx2", "normal": "terrazzo/normal.ktx2", "orm": "terrazzo/orm.ktx2" },
-      "tiling": 0.65, "color": "#958266", "tint": "#f4f0e8", "roughness": 0.55, "metalness": 0.0, "normalScale": 0.8,
-      "process": { "stains": { "seed": 23, "cells": 2, "coverage": 0.3, "strength": 0.12, "color": "#6a5a48", "rim": 0.2 } }
+      "source": {
+        "site": "ambientcg",
+        "id": "Terrazzo019M",
+        "url": "https://ambientcg.com/a/Terrazzo019M"
+      },
+      "maps": {
+        "color": "terrazzo/color.ktx2",
+        "normal": "terrazzo/normal.ktx2",
+        "orm": "terrazzo/orm.ktx2"
+      },
+      "tiling": 0.65,
+      "color": "#958266",
+      "tint": "#f4f0e8",
+      "roughness": 0.55,
+      "metalness": 0.0,
+      "normalScale": 0.8,
+      "process": {
+        "stains": {
+          "seed": 23,
+          "cells": 2,
+          "coverage": 0.3,
+          "strength": 0.12,
+          "color": "#6a5a48",
+          "rim": 0.2
+        }
+      }
     },
     "marble_top": {
-      "source": { "site": "ambientcg", "id": "Marble012", "url": "https://ambientcg.com/a/Marble012" },
-      "maps": { "color": "marble_top/color.ktx2", "normal": "marble_top/normal.ktx2", "orm": "marble_top/orm.ktx2" },
-      "tiling": 1.2, "color": "#979597", "tint": "#e0ddd4", "roughness": 1.0, "metalness": 0.0, "normalScale": 0.5
+      "source": {
+        "site": "ambientcg",
+        "id": "Marble012",
+        "url": "https://ambientcg.com/a/Marble012"
+      },
+      "maps": {
+        "color": "marble_top/color.ktx2",
+        "normal": "marble_top/normal.ktx2",
+        "orm": "marble_top/orm.ktx2"
+      },
+      "tiling": 1.2,
+      "color": "#979597",
+      "tint": "#e0ddd4",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 0.5
     },
     "tile_bath_floor": {
-      "source": { "site": "polyhaven", "id": "square_tiles", "url": "https://polyhaven.com/a/square_tiles" },
-      "maps": { "color": "tile_bath_floor/color.ktx2", "normal": "tile_bath_floor/normal.ktx2", "orm": "tile_bath_floor/orm.ktx2" },
-      "tiling": 2.4, "color": "#685f55", "tint": "#ffffff", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "square_tiles",
+        "url": "https://polyhaven.com/a/square_tiles"
+      },
+      "maps": {
+        "color": "tile_bath_floor/color.ktx2",
+        "normal": "tile_bath_floor/normal.ktx2",
+        "orm": "tile_bath_floor/orm.ktx2"
+      },
+      "tiling": 2.4,
+      "color": "#685f55",
+      "tint": "#ffffff",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "tile_bath_wall": {
-      "source": { "site": "ambientcg", "id": "Tiles133C", "url": "https://ambientcg.com/a/Tiles133C" },
-      "maps": { "color": "tile_bath_wall/color.ktx2", "normal": "tile_bath_wall/normal.ktx2", "orm": "tile_bath_wall/orm.ktx2" },
-      "tiling": 1.5, "color": "#acada2", "tint": "#e8e4d8", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Tiles133C",
+        "url": "https://ambientcg.com/a/Tiles133C"
+      },
+      "maps": {
+        "color": "tile_bath_wall/color.ktx2",
+        "normal": "tile_bath_wall/normal.ktx2",
+        "orm": "tile_bath_wall/orm.ktx2"
+      },
+      "tiling": 1.5,
+      "color": "#acada2",
+      "tint": "#e8e4d8",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "concrete": {
-      "source": { "site": "polyhaven", "id": "dirty_concrete", "url": "https://polyhaven.com/a/dirty_concrete" },
-      "maps": { "color": "concrete/color.ktx2", "normal": "concrete/normal.ktx2", "orm": "concrete/orm.ktx2" },
-      "tiling": 3.0, "color": "#898377", "tint": "#ffffff", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "dirty_concrete",
+        "url": "https://polyhaven.com/a/dirty_concrete"
+      },
+      "maps": {
+        "color": "concrete/color.ktx2",
+        "normal": "concrete/normal.ktx2",
+        "orm": "concrete/orm.ktx2"
+      },
+      "tiling": 3.0,
+      "color": "#898377",
+      "tint": "#ffffff",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "parquet": {
-      "source": { "site": "polyhaven", "id": "herringbone_parquet", "url": "https://polyhaven.com/a/herringbone_parquet" },
-      "maps": { "color": "parquet/color.ktx2", "normal": "parquet/normal.ktx2", "orm": "parquet/orm.ktx2" },
-      "tiling": 3.4, "color": "#6d4322", "tint": "#c0a080", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "herringbone_parquet",
+        "url": "https://polyhaven.com/a/herringbone_parquet"
+      },
+      "maps": {
+        "color": "parquet/color.ktx2",
+        "normal": "parquet/normal.ktx2",
+        "orm": "parquet/orm.ktx2"
+      },
+      "tiling": 3.4,
+      "color": "#6d4322",
+      "tint": "#c0a080",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "wallpaper_stained": {
-      "source": { "site": "ambientcg", "id": "Wallpaper002B", "url": "https://ambientcg.com/a/Wallpaper002B" },
-      "maps": { "color": "wallpaper_stained/color.ktx2", "normal": "wallpaper_stained/normal.ktx2", "orm": "wallpaper_stained/orm.ktx2" },
-      "tiling": 1.6, "color": "#beb494", "tint": "#e6d9b8", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0,
-      "process": { "stripes": { "count": 24, "contrast": 0.07 } }
+      "source": {
+        "site": "ambientcg",
+        "id": "Wallpaper002B",
+        "url": "https://ambientcg.com/a/Wallpaper002B"
+      },
+      "maps": {
+        "color": "wallpaper_stained/color.ktx2",
+        "normal": "wallpaper_stained/normal.ktx2",
+        "orm": "wallpaper_stained/orm.ktx2"
+      },
+      "tiling": 1.6,
+      "color": "#beb494",
+      "tint": "#e6d9b8",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "process": {
+        "stripes": {
+          "count": 24,
+          "contrast": 0.07
+        }
+      }
     },
     "plaster_damp": {
-      "source": { "site": "polyhaven", "id": "worn_mossy_plasterwall", "url": "https://polyhaven.com/a/worn_mossy_plasterwall" },
-      "maps": { "color": "plaster_damp/color.ktx2", "normal": "plaster_damp/normal.ktx2", "orm": "plaster_damp/orm.ktx2" },
-      "tiling": 1.8, "color": "#847f73", "tint": "#ffffff", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "worn_mossy_plasterwall",
+        "url": "https://polyhaven.com/a/worn_mossy_plasterwall"
+      },
+      "maps": {
+        "color": "plaster_damp/color.ktx2",
+        "normal": "plaster_damp/normal.ktx2",
+        "orm": "plaster_damp/orm.ktx2"
+      },
+      "tiling": 1.8,
+      "color": "#847f73",
+      "tint": "#ffffff",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "paint_service": {
-      "source": { "site": "polyhaven", "id": "painted_plaster_wall", "url": "https://polyhaven.com/a/painted_plaster_wall" },
-      "maps": { "color": "paint_service/color.ktx2", "normal": "paint_service/normal.ktx2", "orm": "paint_service/orm.ktx2" },
-      "tiling": 2.0, "color": "#70786a", "tint": "#b4c4b0", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0,
-      "process": { "modulate": { "saturation": 0.3 }, "stains": { "seed": 37, "cells": 3, "coverage": 0.3, "strength": 0.2, "color": "#6e6450", "rim": 0.25 } }
+      "source": {
+        "site": "polyhaven",
+        "id": "painted_plaster_wall",
+        "url": "https://polyhaven.com/a/painted_plaster_wall"
+      },
+      "maps": {
+        "color": "paint_service/color.ktx2",
+        "normal": "paint_service/normal.ktx2",
+        "orm": "paint_service/orm.ktx2"
+      },
+      "tiling": 2.0,
+      "color": "#70786a",
+      "tint": "#b4c4b0",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "process": {
+        "modulate": {
+          "saturation": 0.3
+        },
+        "stains": {
+          "seed": 37,
+          "cells": 5,
+          "coverage": 0.18,
+          "strength": 0.14,
+          "color": "#6e6450",
+          "rim": 0.2
+        }
+      }
     },
     "wood_wainscot": {
-      "source": { "site": "polyhaven", "id": "wood_plank_wall", "url": "https://polyhaven.com/a/wood_plank_wall" },
-      "maps": { "color": "wood_wainscot/color.ktx2", "normal": "wood_wainscot/normal.ktx2", "orm": "wood_wainscot/orm.ktx2" },
-      "tiling": 1.0, "rotation": 90, "color": "#42332c", "tint": "#ffffff", "roughness": 1.0, "metalness": 0.0, "normalScale": 0.7
+      "source": {
+        "site": "polyhaven",
+        "id": "wood_plank_wall",
+        "url": "https://polyhaven.com/a/wood_plank_wall"
+      },
+      "maps": {
+        "color": "wood_wainscot/color.ktx2",
+        "normal": "wood_wainscot/normal.ktx2",
+        "orm": "wood_wainscot/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "rotation": 90,
+      "color": "#42332c",
+      "tint": "#ffffff",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 0.7
     },
     "wood_panel": {
-      "source": { "site": "polyhaven", "id": "wood_plank_wall", "url": "https://polyhaven.com/a/wood_plank_wall" },
-      "maps": { "color": "wood_wainscot/color.ktx2", "normal": "wood_wainscot/normal.ktx2", "orm": "wood_wainscot/orm.ktx2" },
-      "tiling": 1.0, "rotation": 90, "color": "#3e2c22", "tint": "#f0e0d0", "roughness": 0.8, "metalness": 0.0, "normalScale": 0.7
+      "source": {
+        "site": "polyhaven",
+        "id": "wood_plank_wall",
+        "url": "https://polyhaven.com/a/wood_plank_wall"
+      },
+      "maps": {
+        "color": "wood_wainscot/color.ktx2",
+        "normal": "wood_wainscot/normal.ktx2",
+        "orm": "wood_wainscot/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "rotation": 90,
+      "color": "#3e2c22",
+      "tint": "#f0e0d0",
+      "roughness": 0.8,
+      "metalness": 0.0,
+      "normalScale": 0.7
     },
     "ceiling_tiles": {
-      "source": { "site": "ambientcg", "id": "OfficeCeiling001", "url": "https://ambientcg.com/a/OfficeCeiling001" },
-      "maps": { "color": "ceiling_tiles/color.ktx2", "normal": "ceiling_tiles/normal.ktx2", "orm": "ceiling_tiles/orm.ktx2" },
-      "tiling": 3.6, "color": "#c6bfae", "tint": "#e0dccf", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0,
-      "process": { "stains": { "seed": 5, "cells": 4, "coverage": 0.3, "strength": 0.55, "color": "#8a6a3a", "rim": 0.6 } }
+      "source": {
+        "site": "ambientcg",
+        "id": "OfficeCeiling001",
+        "url": "https://ambientcg.com/a/OfficeCeiling001"
+      },
+      "maps": {
+        "color": "ceiling_tiles/color.ktx2",
+        "normal": "ceiling_tiles/normal.ktx2",
+        "orm": "ceiling_tiles/orm.ktx2"
+      },
+      "tiling": 3.6,
+      "color": "#c6bfae",
+      "tint": "#e0dccf",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "process": {
+        "stains": {
+          "seed": 5,
+          "cells": 6,
+          "coverage": 0.14,
+          "strength": 0.32,
+          "color": "#8a6a3a",
+          "rim": 0.35
+        }
+      }
     },
     "plaster_ceiling": {
-      "source": { "site": "ambientcg", "id": "Plaster001", "url": "https://ambientcg.com/a/Plaster001" },
-      "maps": { "color": "plaster_ceiling/color.ktx2", "normal": "plaster_ceiling/normal.ktx2", "orm": "plaster_ceiling/orm.ktx2" },
-      "tiling": 2.0, "color": "#b8b0a3", "tint": "#e8e4da", "roughness": 1.0, "metalness": 0.0, "normalScale": 0.8,
-      "process": { "stains": { "seed": 71, "cells": 3, "coverage": 0.25, "strength": 0.45, "color": "#8a7048", "rim": 0.5 } }
+      "source": {
+        "site": "ambientcg",
+        "id": "Plaster001",
+        "url": "https://ambientcg.com/a/Plaster001"
+      },
+      "maps": {
+        "color": "plaster_ceiling/color.ktx2",
+        "normal": "plaster_ceiling/normal.ktx2",
+        "orm": "plaster_ceiling/orm.ktx2"
+      },
+      "tiling": 2.0,
+      "color": "#b8b0a3",
+      "tint": "#e8e4da",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 0.8,
+      "process": {
+        "stains": {
+          "seed": 71,
+          "cells": 5,
+          "coverage": 0.13,
+          "strength": 0.28,
+          "color": "#8a7048",
+          "rim": 0.3
+        }
+      }
     },
     "trim_wood": {
-      "source": { "site": "polyhaven", "id": "dark_wood", "url": "https://polyhaven.com/a/dark_wood" },
-      "maps": { "color": "wood_dark/color.ktx2", "normal": "wood_dark/normal.ktx2", "orm": "wood_dark/orm.ktx2" },
-      "tiling": 2.0, "color": "#4d1f0f", "tint": "#d8c8bc", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "dark_wood",
+        "url": "https://polyhaven.com/a/dark_wood"
+      },
+      "maps": {
+        "color": "wood_dark/color.ktx2",
+        "normal": "wood_dark/normal.ktx2",
+        "orm": "wood_dark/orm.ktx2"
+      },
+      "tiling": 2.0,
+      "color": "#4d1f0f",
+      "tint": "#d8c8bc",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "frame_door": {
-      "source": { "site": "polyhaven", "id": "dark_wood", "url": "https://polyhaven.com/a/dark_wood" },
-      "maps": { "color": "wood_dark/color.ktx2", "normal": "wood_dark/normal.ktx2", "orm": "wood_dark/orm.ktx2" },
-      "tiling": 2.0, "color": "#572413", "tint": "#f0e4dc", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "dark_wood",
+        "url": "https://polyhaven.com/a/dark_wood"
+      },
+      "maps": {
+        "color": "wood_dark/color.ktx2",
+        "normal": "wood_dark/normal.ktx2",
+        "orm": "wood_dark/orm.ktx2"
+      },
+      "tiling": 2.0,
+      "color": "#572413",
+      "tint": "#f0e4dc",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "glass_window": {
-      "source": null, "maps": null, "tiling": 1.0,
-      "color": "#8c9a98", "roughness": 0.25, "metalness": 0.0, "normalScale": 1.0, "transparent": true, "opacity": 0.28
+      "source": null,
+      "maps": null,
+      "tiling": 1.0,
+      "color": "#8c9a98",
+      "roughness": 0.25,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "transparent": true,
+      "opacity": 0.28
     },
     "curtain": {
-      "source": { "site": "polyhaven", "id": "terlenka", "url": "https://polyhaven.com/a/terlenka" },
-      "maps": { "color": "curtain/color.ktx2", "normal": "curtain/normal.ktx2", "orm": "curtain/orm.ktx2" },
-      "tiling": [0.266, 0.266], "color": "#9a7245", "tint": "#c8a878", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "terlenka",
+        "url": "https://polyhaven.com/a/terlenka"
+      },
+      "maps": {
+        "color": "curtain/color.ktx2",
+        "normal": "curtain/normal.ktx2",
+        "orm": "curtain/orm.ktx2"
+      },
+      "tiling": [
+        0.266,
+        0.266
+      ],
+      "color": "#9a7245",
+      "tint": "#c8a878",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "brick": {
-      "source": { "site": "ambientcg", "id": "Bricks085", "url": "https://ambientcg.com/a/Bricks085" },
-      "maps": { "color": "brick/color.ktx2", "normal": "brick/normal.ktx2", "orm": "brick/orm.ktx2" },
-      "tiling": [2.4, 1.2], "color": "#957563", "tint": "#ffffff", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Bricks085",
+        "url": "https://ambientcg.com/a/Bricks085"
+      },
+      "maps": {
+        "color": "brick/color.ktx2",
+        "normal": "brick/normal.ktx2",
+        "orm": "brick/orm.ktx2"
+      },
+      "tiling": [
+        2.4,
+        1.2
+      ],
+      "color": "#957563",
+      "tint": "#ffffff",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "wood_dark": {
-      "source": { "site": "polyhaven", "id": "dark_wood", "url": "https://polyhaven.com/a/dark_wood" },
-      "maps": { "color": "wood_dark/color.ktx2", "normal": "wood_dark/normal.ktx2", "orm": "wood_dark/orm.ktx2" },
-      "tiling": 2.0, "color": "#542312", "tint": "#e8dcd4", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "dark_wood",
+        "url": "https://polyhaven.com/a/dark_wood"
+      },
+      "maps": {
+        "color": "wood_dark/color.ktx2",
+        "normal": "wood_dark/normal.ktx2",
+        "orm": "wood_dark/orm.ktx2"
+      },
+      "tiling": 2.0,
+      "color": "#542312",
+      "tint": "#e8dcd4",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "wood_frame": {
-      "source": { "site": "polyhaven", "id": "dark_wood", "url": "https://polyhaven.com/a/dark_wood" },
-      "maps": { "color": "wood_dark/color.ktx2", "normal": "wood_dark/normal.ktx2", "orm": "wood_dark/orm.ktx2" },
-      "tiling": 1.0, "color": "#471a0c", "tint": "#c8b4a8", "roughness": 0.9, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "dark_wood",
+        "url": "https://polyhaven.com/a/dark_wood"
+      },
+      "maps": {
+        "color": "wood_dark/color.ktx2",
+        "normal": "wood_dark/normal.ktx2",
+        "orm": "wood_dark/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#471a0c",
+      "tint": "#c8b4a8",
+      "roughness": 0.9,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "fabric_bed": {
-      "source": { "site": "polyhaven", "id": "floral_jacquard", "url": "https://polyhaven.com/a/floral_jacquard" },
-      "maps": { "color": "fabric_bed/color.ktx2", "normal": "fabric_bed/normal.ktx2", "orm": "fabric_bed/orm.ktx2" },
-      "tiling": [0.253, 0.384], "color": "#6b463a", "tint": "#e8a080", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0,
-      "process": { "modulate": { "brightness": 1.8 } }
+      "source": {
+        "site": "polyhaven",
+        "id": "floral_jacquard",
+        "url": "https://polyhaven.com/a/floral_jacquard"
+      },
+      "maps": {
+        "color": "fabric_bed/color.ktx2",
+        "normal": "fabric_bed/normal.ktx2",
+        "orm": "fabric_bed/orm.ktx2"
+      },
+      "tiling": [
+        0.253,
+        0.384
+      ],
+      "color": "#6b463a",
+      "tint": "#e8a080",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "process": {
+        "modulate": {
+          "brightness": 1.8
+        }
+      }
     },
     "mattress": {
-      "source": { "site": "ambientcg", "id": "Fabric048", "url": "https://ambientcg.com/a/Fabric048" },
-      "maps": { "color": "mattress/color.ktx2", "normal": "mattress/normal.ktx2", "orm": "mattress/orm.ktx2" },
-      "tiling": 1.0, "color": "#cabc9b", "tint": "#e0d4b4", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0,
-      "process": { "stains": { "seed": 3, "cells": 2, "coverage": 0.35, "strength": 0.4, "color": "#a08050", "rim": 0.5 } }
+      "source": {
+        "site": "ambientcg",
+        "id": "Fabric048",
+        "url": "https://ambientcg.com/a/Fabric048"
+      },
+      "maps": {
+        "color": "mattress/color.ktx2",
+        "normal": "mattress/normal.ktx2",
+        "orm": "mattress/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#cabc9b",
+      "tint": "#e0d4b4",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "process": {
+        "stains": {
+          "seed": 3,
+          "cells": 2,
+          "coverage": 0.35,
+          "strength": 0.4,
+          "color": "#a08050",
+          "rim": 0.5
+        }
+      }
     },
     "fabric_chair": {
-      "source": { "site": "polyhaven", "id": "poly_wool_herringbone", "url": "https://polyhaven.com/a/poly_wool_herringbone" },
-      "maps": { "color": "fabric_chair/color.ktx2", "normal": "fabric_chair/normal.ktx2", "orm": "fabric_chair/orm.ktx2" },
-      "tiling": [0.27, 0.276], "color": "#695a39", "tint": "#e0c888", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "poly_wool_herringbone",
+        "url": "https://polyhaven.com/a/poly_wool_herringbone"
+      },
+      "maps": {
+        "color": "fabric_chair/color.ktx2",
+        "normal": "fabric_chair/normal.ktx2",
+        "orm": "fabric_chair/orm.ktx2"
+      },
+      "tiling": [
+        0.27,
+        0.276
+      ],
+      "color": "#695a39",
+      "tint": "#e0c888",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "fabric_linen": {
-      "source": { "site": "ambientcg", "id": "Fabric036", "url": "https://ambientcg.com/a/Fabric036" },
-      "maps": { "color": "fabric_linen/color.ktx2", "normal": "fabric_linen/normal.ktx2", "orm": "fabric_linen/orm.ktx2" },
-      "tiling": 0.5, "color": "#afaca3", "tint": "#f0ece0", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Fabric036",
+        "url": "https://ambientcg.com/a/Fabric036"
+      },
+      "maps": {
+        "color": "fabric_linen/color.ktx2",
+        "normal": "fabric_linen/normal.ktx2",
+        "orm": "fabric_linen/orm.ktx2"
+      },
+      "tiling": 0.5,
+      "color": "#afaca3",
+      "tint": "#f0ece0",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "leather_old": {
-      "source": { "site": "polyhaven", "id": "fabric_leather_02", "url": "https://polyhaven.com/a/fabric_leather_02" },
-      "maps": { "color": "leather_old/color.ktx2", "normal": "leather_old/normal.ktx2", "orm": "leather_old/orm.ktx2" },
-      "tiling": 0.5, "color": "#642b08", "tint": "#c89a88", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "fabric_leather_02",
+        "url": "https://polyhaven.com/a/fabric_leather_02"
+      },
+      "maps": {
+        "color": "leather_old/color.ktx2",
+        "normal": "leather_old/normal.ktx2",
+        "orm": "leather_old/orm.ktx2"
+      },
+      "tiling": 0.5,
+      "color": "#642b08",
+      "tint": "#c89a88",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "plastic_old": {
-      "source": { "site": "ambientcg", "id": "Plastic013A", "url": "https://ambientcg.com/a/Plastic013A" },
-      "maps": { "color": "plastic_old/color.ktx2", "normal": "plastic_old/normal.ktx2", "orm": "plastic_old/orm.ktx2" },
-      "tiling": 1.0, "color": "#c9b792", "tint": "#d8c8a0", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Plastic013A",
+        "url": "https://ambientcg.com/a/Plastic013A"
+      },
+      "maps": {
+        "color": "plastic_old/color.ktx2",
+        "normal": "plastic_old/normal.ktx2",
+        "orm": "plastic_old/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#c9b792",
+      "tint": "#d8c8a0",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "plastic_white": {
-      "source": { "site": "ambientcg", "id": "Plastic013A", "url": "https://ambientcg.com/a/Plastic013A" },
-      "maps": { "color": "plastic_old/color.ktx2", "normal": "plastic_old/normal.ktx2", "orm": "plastic_old/orm.ktx2" },
-      "tiling": 1.0, "color": "#e0dad4", "tint": "#f0eee8", "roughness": 0.8, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Plastic013A",
+        "url": "https://ambientcg.com/a/Plastic013A"
+      },
+      "maps": {
+        "color": "plastic_old/color.ktx2",
+        "normal": "plastic_old/normal.ktx2",
+        "orm": "plastic_old/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#e0dad4",
+      "tint": "#f0eee8",
+      "roughness": 0.8,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "mannequin_plastic": {
-      "source": { "site": "ambientcg", "id": "Plastic013A", "url": "https://ambientcg.com/a/Plastic013A" },
-      "maps": { "color": "plastic_old/color.ktx2", "normal": "plastic_old/normal.ktx2", "orm": "plastic_old/orm.ktx2" },
-      "tiling": 1.0, "color": "#d8c2b3", "tint": "#e8d4c4", "roughness": 0.6, "metalness": 0.0, "normalScale": 0.5
+      "source": {
+        "site": "ambientcg",
+        "id": "Plastic013A",
+        "url": "https://ambientcg.com/a/Plastic013A"
+      },
+      "maps": {
+        "color": "plastic_old/color.ktx2",
+        "normal": "plastic_old/normal.ktx2",
+        "orm": "plastic_old/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#d8c2b3",
+      "tint": "#e8d4c4",
+      "roughness": 0.6,
+      "metalness": 0.0,
+      "normalScale": 0.5
     },
     "metal_painted": {
-      "source": { "site": "ambientcg", "id": "PaintedMetal014", "url": "https://ambientcg.com/a/PaintedMetal014" },
-      "maps": { "color": "metal_painted/color.ktx2", "normal": "metal_painted/normal.ktx2", "orm": "metal_painted/orm.ktx2" },
-      "tiling": 1.5, "color": "#5c5a51", "tint": "#dce0d4", "roughness": 1.0, "metalness": 1.0, "normalScale": 1.0,
-      "process": { "modulate": { "saturation": 0.45 } }
+      "source": {
+        "site": "ambientcg",
+        "id": "PaintedMetal014",
+        "url": "https://ambientcg.com/a/PaintedMetal014"
+      },
+      "maps": {
+        "color": "metal_painted/color.ktx2",
+        "normal": "metal_painted/normal.ktx2",
+        "orm": "metal_painted/orm.ktx2"
+      },
+      "tiling": 1.5,
+      "color": "#5c5a51",
+      "tint": "#dce0d4",
+      "roughness": 1.0,
+      "metalness": 1.0,
+      "normalScale": 1.0,
+      "process": {
+        "modulate": {
+          "saturation": 0.45
+        }
+      }
     },
     "metal_rust": {
-      "source": { "site": "ambientcg", "id": "Rust007", "url": "https://ambientcg.com/a/Rust007" },
-      "maps": { "color": "metal_rust/color.ktx2", "normal": "metal_rust/normal.ktx2", "orm": "metal_rust/orm.ktx2" },
-      "tiling": 1.5, "color": "#763818", "tint": "#e0c8b8", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Rust007",
+        "url": "https://ambientcg.com/a/Rust007"
+      },
+      "maps": {
+        "color": "metal_rust/color.ktx2",
+        "normal": "metal_rust/normal.ktx2",
+        "orm": "metal_rust/orm.ktx2"
+      },
+      "tiling": 1.5,
+      "color": "#763818",
+      "tint": "#e0c8b8",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "brass": {
-      "source": { "site": "ambientcg", "id": "Metal048C", "url": "https://ambientcg.com/a/Metal048C" },
-      "maps": { "color": "brass/color.ktx2", "normal": "brass/normal.ktx2", "orm": "brass/orm.ktx2" },
-      "tiling": 1.0, "color": "#cba054", "tint": "#d0b890", "roughness": 0.8, "metalness": 0.8, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Metal048C",
+        "url": "https://ambientcg.com/a/Metal048C"
+      },
+      "maps": {
+        "color": "brass/color.ktx2",
+        "normal": "brass/normal.ktx2",
+        "orm": "brass/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#cba054",
+      "tint": "#d0b890",
+      "roughness": 0.8,
+      "metalness": 0.8,
+      "normalScale": 1.0
     },
     "metal_chrome": {
-      "source": { "site": "ambientcg", "id": "Metal032", "url": "https://ambientcg.com/a/Metal032" },
-      "maps": { "color": "metal_chrome/color.ktx2", "normal": "metal_chrome/normal.ktx2", "orm": "metal_chrome/orm.ktx2" },
-      "tiling": 1.0, "color": "#7d8993", "tint": "#ffffff", "roughness": 0.5, "metalness": 0.85, "normalScale": 0.5
+      "source": {
+        "site": "ambientcg",
+        "id": "Metal032",
+        "url": "https://ambientcg.com/a/Metal032"
+      },
+      "maps": {
+        "color": "metal_chrome/color.ktx2",
+        "normal": "metal_chrome/normal.ktx2",
+        "orm": "metal_chrome/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#7d8993",
+      "tint": "#ffffff",
+      "roughness": 0.5,
+      "metalness": 0.85,
+      "normalScale": 0.5
     },
     "cardboard": {
-      "source": { "site": "ambientcg", "id": "Cardboard004", "url": "https://ambientcg.com/a/Cardboard004" },
-      "maps": { "color": "cardboard/color.ktx2", "normal": "cardboard/normal.ktx2", "orm": "cardboard/orm.ktx2" },
-      "tiling": 0.6, "color": "#906127", "tint": "#c8b090", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Cardboard004",
+        "url": "https://ambientcg.com/a/Cardboard004"
+      },
+      "maps": {
+        "color": "cardboard/color.ktx2",
+        "normal": "cardboard/normal.ktx2",
+        "orm": "cardboard/orm.ktx2"
+      },
+      "tiling": 0.6,
+      "color": "#906127",
+      "tint": "#c8b090",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "paper_poster": {
-      "source": { "site": "ambientcg", "id": "Paper002", "url": "https://ambientcg.com/a/Paper002" },
-      "maps": { "color": "paper_poster/color.ktx2", "normal": "paper_poster/normal.ktx2", "orm": "paper_poster/orm.ktx2" },
-      "tiling": 1.0, "color": "#b19f89", "tint": "#e8dcc4", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Paper002",
+        "url": "https://ambientcg.com/a/Paper002"
+      },
+      "maps": {
+        "color": "paper_poster/color.ktx2",
+        "normal": "paper_poster/normal.ktx2",
+        "orm": "paper_poster/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#b19f89",
+      "tint": "#e8dcc4",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "paper_note": {
-      "source": { "site": "ambientcg", "id": "Paper002", "url": "https://ambientcg.com/a/Paper002" },
-      "maps": { "color": "paper_poster/color.ktx2", "normal": "paper_poster/normal.ktx2", "orm": "paper_poster/orm.ktx2" },
-      "tiling": 1.0, "color": "#b7a280", "tint": "#f0e0b8", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Paper002",
+        "url": "https://ambientcg.com/a/Paper002"
+      },
+      "maps": {
+        "color": "paper_poster/color.ktx2",
+        "normal": "paper_poster/normal.ktx2",
+        "orm": "paper_poster/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#b7a280",
+      "tint": "#f0e0b8",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "portrait_canvas": {
-      "source": { "site": "ambientcg", "id": "Fabric061", "url": "https://ambientcg.com/a/Fabric061" },
-      "maps": { "color": "portrait_canvas/color.ktx2", "normal": "portrait_canvas/normal.ktx2", "orm": "portrait_canvas/orm.ktx2" },
-      "tiling": 1.0, "color": "#3b2f25", "tint": "#706050", "roughness": 0.8, "metalness": 0.0, "normalScale": 0.6
+      "source": {
+        "site": "ambientcg",
+        "id": "Fabric061",
+        "url": "https://ambientcg.com/a/Fabric061"
+      },
+      "maps": {
+        "color": "portrait_canvas/color.ktx2",
+        "normal": "portrait_canvas/normal.ktx2",
+        "orm": "portrait_canvas/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#3b2f25",
+      "tint": "#706050",
+      "roughness": 0.8,
+      "metalness": 0.0,
+      "normalScale": 0.6
     },
     "ceramic": {
-      "source": { "site": "ambientcg", "id": "GlazedTerracotta001", "url": "https://ambientcg.com/a/GlazedTerracotta001" },
-      "maps": { "color": "ceramic/color.ktx2", "normal": "ceramic/normal.ktx2", "orm": "ceramic/orm.ktx2" },
-      "tiling": 0.5, "color": "#763516", "tint": "#c8a898", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "GlazedTerracotta001",
+        "url": "https://ambientcg.com/a/GlazedTerracotta001"
+      },
+      "maps": {
+        "color": "ceramic/color.ktx2",
+        "normal": "ceramic/normal.ktx2",
+        "orm": "ceramic/orm.ktx2"
+      },
+      "tiling": 0.5,
+      "color": "#763516",
+      "tint": "#c8a898",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "porcelain": {
-      "source": { "site": "ambientcg", "id": "Porcelain001", "url": "https://ambientcg.com/a/Porcelain001" },
-      "maps": { "color": "porcelain/color.ktx2", "normal": "porcelain/normal.ktx2", "orm": "porcelain/orm.ktx2" },
-      "tiling": 1.0, "color": "#e8e4db", "tint": "#eeeae0", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Porcelain001",
+        "url": "https://ambientcg.com/a/Porcelain001"
+      },
+      "maps": {
+        "color": "porcelain/color.ktx2",
+        "normal": "porcelain/normal.ktx2",
+        "orm": "porcelain/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#e8e4db",
+      "tint": "#eeeae0",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "plant_dry": {
-      "source": null, "maps": null, "tiling": 1.0,
-      "color": "#5a4a30", "roughness": 0.95, "metalness": 0.0, "normalScale": 1.0
+      "source": null,
+      "maps": null,
+      "tiling": 1.0,
+      "color": "#5a4a30",
+      "roughness": 0.95,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "cloth_jacket": {
-      "source": { "site": "ambientcg", "id": "Fabric030", "url": "https://ambientcg.com/a/Fabric030" },
-      "maps": { "color": "cloth_jacket/color.ktx2", "normal": "cloth_jacket/normal.ktx2", "orm": "cloth_jacket/orm.ktx2" },
-      "tiling": 0.3, "color": "#5b5b5b", "tint": "#ffffff", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "ambientcg",
+        "id": "Fabric030",
+        "url": "https://ambientcg.com/a/Fabric030"
+      },
+      "maps": {
+        "color": "cloth_jacket/color.ktx2",
+        "normal": "cloth_jacket/normal.ktx2",
+        "orm": "cloth_jacket/orm.ktx2"
+      },
+      "tiling": 0.3,
+      "color": "#5b5b5b",
+      "tint": "#ffffff",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "denim": {
-      "source": { "site": "polyhaven", "id": "denim_fabric_04", "url": "https://polyhaven.com/a/denim_fabric_04" },
-      "maps": { "color": "denim/color.ktx2", "normal": "denim/normal.ktx2", "orm": "denim/orm.ktx2" },
-      "tiling": [0.273, 0.269], "color": "#4a6886", "tint": "#ffffff", "roughness": 1.0, "metalness": 0.0, "normalScale": 1.0
+      "source": {
+        "site": "polyhaven",
+        "id": "denim_fabric_04",
+        "url": "https://polyhaven.com/a/denim_fabric_04"
+      },
+      "maps": {
+        "color": "denim/color.ktx2",
+        "normal": "denim/normal.ktx2",
+        "orm": "denim/orm.ktx2"
+      },
+      "tiling": [
+        0.273,
+        0.269
+      ],
+      "color": "#4a6886",
+      "tint": "#ffffff",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "glass_dirty": {
-      "source": null, "maps": null, "tiling": 1.0,
-      "color": "#8e968c", "roughness": 0.35, "metalness": 0.0, "normalScale": 1.0, "transparent": true, "opacity": 0.4
+      "source": null,
+      "maps": null,
+      "tiling": 1.0,
+      "color": "#8e968c",
+      "roughness": 0.35,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "transparent": true,
+      "opacity": 0.4
     },
     "crt_screen": {
-      "source": null, "maps": null, "tiling": 1.0,
-      "color": "#121612", "roughness": 0.12, "metalness": 0.0, "normalScale": 1.0, "emissive": "#0c140e", "emissiveIntensity": 0.4
+      "source": null,
+      "maps": null,
+      "tiling": 1.0,
+      "color": "#121612",
+      "roughness": 0.12,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "emissive": "#0c140e",
+      "emissiveIntensity": 0.4
     },
     "mirror_dirty": {
-      "source": null, "maps": null, "tiling": 1.0,
-      "color": "#a8aca6", "roughness": 0.18, "metalness": 0.85, "normalScale": 1.0
+      "source": null,
+      "maps": null,
+      "tiling": 1.0,
+      "color": "#a8aca6",
+      "roughness": 0.18,
+      "metalness": 0.85,
+      "normalScale": 1.0
     },
     "fluo_tube": {
-      "source": null, "maps": null, "tiling": 1.0,
-      "color": "#eef0ff", "roughness": 0.3, "metalness": 0.0, "normalScale": 1.0, "emissive": "#dce8ff", "emissiveIntensity": 1.6
+      "source": null,
+      "maps": null,
+      "tiling": 1.0,
+      "color": "#eef0ff",
+      "roughness": 0.3,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "emissive": "#dce8ff",
+      "emissiveIntensity": 1.6
     },
     "exit_sign_emissive": {
-      "source": null, "maps": null, "tiling": 1.0,
-      "color": "#0e4a24", "roughness": 0.4, "metalness": 0.0, "normalScale": 1.0, "emissive": "#18e060", "emissiveIntensity": 2.2
+      "source": null,
+      "maps": null,
+      "tiling": 1.0,
+      "color": "#0e4a24",
+      "roughness": 0.4,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "emissive": "#18e060",
+      "emissiveIntensity": 2.2
     },
     "skin": {
-      "source": null, "maps": null, "tiling": 1.0,
-      "color": "#c49a82", "roughness": 0.62, "metalness": 0.0, "normalScale": 1.0
+      "source": null,
+      "maps": null,
+      "tiling": 1.0,
+      "color": "#c49a82",
+      "roughness": 0.62,
+      "metalness": 0.0,
+      "normalScale": 1.0
     },
     "uniform": {
-      "source": null, "maps": null, "tiling": 1.0,
-      "color": "#3e1a1e", "roughness": 0.85, "metalness": 0.0, "normalScale": 1.0
+      "source": null,
+      "maps": null,
+      "tiling": 1.0,
+      "color": "#3e1a1e",
+      "roughness": 0.85,
+      "metalness": 0.0,
+      "normalScale": 1.0
     }
   }
 }

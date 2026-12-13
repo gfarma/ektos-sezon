@@ -1,23 +1,114 @@
 {
-  "_doc": "Default key bindings (KeyboardEvent.code, or Mouse0/Mouse2). labelKey = strings.el.json key shown in settings.",
+  "_doc": "Default key bindings (KeyboardEvent.code, or Mouse0/Mouse2). labelKey = strings.el.json key shown in settings. Ctrl is never bound: Ctrl+W closes the browser tab and cannot be blocked.",
   "bindings": {
-    "forward":    { "keys": ["KeyW"], "labelKey": "controls.forward" },
-    "back":       { "keys": ["KeyS"], "labelKey": "controls.back" },
-    "left":       { "keys": ["KeyA"], "labelKey": "controls.left" },
-    "right":      { "keys": ["KeyD"], "labelKey": "controls.right" },
-    "run":        { "keys": ["ShiftLeft", "ShiftRight"], "labelKey": "controls.run" },
-    "crouch":     { "keys": ["KeyC", "ControlLeft"], "labelKey": "controls.crouch" },
-    "flashlight": { "keys": ["KeyF"], "labelKey": "controls.flashlight" },
-    "camcorder":  { "keys": ["Mouse2"], "labelKey": "controls.camcorder" },
-    "hit":        { "keys": ["Mouse0"], "labelKey": "controls.hit" },
-    "use":        { "keys": ["KeyE"], "labelKey": "controls.use" },
-    "ping":       { "keys": ["KeyQ"], "labelKey": "controls.ping" },
-    "drop":       { "keys": ["KeyG"], "labelKey": "controls.drop" },
-    "scoreboard": { "keys": ["Tab"], "labelKey": "controls.scoreboard" },
-    "menu":       { "keys": ["Escape"], "labelKey": "controls.menu" },
-    "ability1":   { "keys": ["Digit1"], "labelKey": "controls.ability1" },
-    "ability2":   { "keys": ["Digit2"], "labelKey": "controls.ability2" },
-    "ability3":   { "keys": ["Digit3"], "labelKey": "controls.ability3" },
-    "ability4":   { "keys": ["Digit4"], "labelKey": "controls.ability4" }
+    "forward": {
+      "keys": [
+        "KeyW"
+      ],
+      "labelKey": "controls.forward"
+    },
+    "back": {
+      "keys": [
+        "KeyS"
+      ],
+      "labelKey": "controls.back"
+    },
+    "left": {
+      "keys": [
+        "KeyA"
+      ],
+      "labelKey": "controls.left"
+    },
+    "right": {
+      "keys": [
+        "KeyD"
+      ],
+      "labelKey": "controls.right"
+    },
+    "run": {
+      "keys": [
+        "ShiftLeft",
+        "ShiftRight"
+      ],
+      "labelKey": "controls.run"
+    },
+    "crouch": {
+      "keys": [
+        "KeyC"
+      ],
+      "labelKey": "controls.crouch"
+    },
+    "flashlight": {
+      "keys": [
+        "KeyF"
+      ],
+      "labelKey": "controls.flashlight"
+    },
+    "camcorder": {
+      "keys": [
+        "Mouse2"
+      ],
+      "labelKey": "controls.camcorder"
+    },
+    "hit": {
+      "keys": [
+        "Mouse0"
+      ],
+      "labelKey": "controls.hit"
+    },
+    "use": {
+      "keys": [
+        "KeyE"
+      ],
+      "labelKey": "controls.use"
+    },
+    "ping": {
+      "keys": [
+        "KeyQ"
+      ],
+      "labelKey": "controls.ping"
+    },
+    "drop": {
+      "keys": [
+        "KeyG"
+      ],
+      "labelKey": "controls.drop"
+    },
+    "scoreboard": {
+      "keys": [
+        "Tab"
+      ],
+      "labelKey": "controls.scoreboard"
+    },
+    "menu": {
+      "keys": [
+        "Escape"
+      ],
+      "labelKey": "controls.menu"
+    },
+    "ability1": {
+      "keys": [
+        "Digit1"
+      ],
+      "labelKey": "controls.ability1"
+    },
+    "ability2": {
+      "keys": [
+        "Digit2"
+      ],
+      "labelKey": "controls.ability2"
+    },
+    "ability3": {
+      "keys": [
+        "Digit3"
+      ],
+      "labelKey": "controls.ability3"
+    },
+    "ability4": {
+      "keys": [
+        "Digit4"
+      ],
+      "labelKey": "controls.ability4"
+    }
   }
 }

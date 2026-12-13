@@ -65,10 +65,26 @@ export class ViewModel {
     this.root.traverse((o) => { o.frustumCulled = false; o.castShadow = false; o.receiveShadow = false; });
   }
 
-  /** Swap in the GLB models (node names from props.json handheld). Keeps the stand-ins when a node is missing. */
-  useModels(flashlight: THREE.Object3D | null, camcorder: THREE.Object3D | null): void {
+  /**
+   * Swap in the GLB models (node names from props.json handheld). Keeps the stand-ins when a node is missing.
+   * The GLB materials are Blender placeholders named M_<materialId>; `material(id)` returns the real PBR material
+   * (render/materials.ts getMaterial) so the tools are textured and lit like the world, not flat grey.
+   */
+  useModels(flashlight: THREE.Object3D | null, camcorder: THREE.Object3D | null, material?: (id: string) => THREE.Material | null): void {
     if (flashlight) { this.flash.remove(this.flashModel); this.flashModel = flashlight; this.flash.add(flashlight); }
     if (camcorder) { this.cam.remove(this.camModel); this.camModel = camcorder; this.cam.add(camcorder); }
+    if (material) {
+      this.root.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const swap = (m: THREE.Material): THREE.Material => {
+          const id = m.name.startsWith('M_') ? m.name.slice(2) : '';
+          const real = id ? material(id) : null;
+          return real ? real.clone() : m;
+        };
+        mesh.material = Array.isArray(mesh.material) ? mesh.material.map(swap) : swap(mesh.material);
+      });
+    }
     this.findMats();
     setLayer(this.root, LAYER.VIEWMODEL);
     this.root.traverse((o) => { o.frustumCulled = false; o.castShadow = false; o.receiveShadow = false; });
@@ -140,7 +156,8 @@ export class ViewModel {
     this.cam.position.copy(a.lerp(b, k)).add(new THREE.Vector3(this.sway.x + bx * 0.5, this.sway.y + by * 0.5, 0));
     const ra = V.camcorderDown.rot, rb = V.camcorderUp.rot;
     this.cam.rotation.set(ra[0] + (rb[0] - ra[0]) * k, ra[1] + (rb[1] - ra[1]) * k, ra[2] + (rb[2] - ra[2]) * k);
-    this.cam.visible = this.raise < 0.999;
+    // the camcorder hangs out of view at the hip and only appears while it is being raised
+    this.cam.visible = this.raise > V.camcorderShowAbove && this.raise < 0.999;
     if (this.lensMat) this.lensMat.emissiveIntensity = s.flashOn ? 2.5 : 0;
     if (this.ledMat) this.ledMat.emissiveIntensity = s.recording ? 3 : 0;
   }

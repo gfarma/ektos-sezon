@@ -28,10 +28,11 @@ export function check({ floors, props, materials, strings, notes, generatorSrc }
     if (fx.emissiveMat) mat(`fixtures.${fk}.emissiveMat`, fx.emissiveMat);
   }
   for (const [slot, id] of Object.entries(floors.kitSlots)) if (!slot.startsWith('_')) mat(`kitSlots.${slot}`, id);
+  if (floors.view?.chain) { mat('view.chain.material', floors.view.chain.material); mat('view.chain.padlockMaterial', floors.view.chain.padlockMaterial); }
   for (const k of Object.keys(floors.surfaces)) if (!k.startsWith('_')) prop('surfaces', k);
   for (const [fid, f] of Object.entries(floors.floors)) {
     if (!f.templates) continue;
-    for (const [zid, z] of Object.entries(f.zones)) for (const part of ['floor', 'wall', 'ceiling']) mat(`${fid}.zones.${zid}.${part}`, z[part]);
+    for (const [zid, z] of Object.entries(f.zones)) if (!zid.startsWith('_')) for (const part of ['floor', 'wall', 'ceiling']) mat(`${fid}.zones.${zid}.${part}`, z[part]);
     for (const [tid, t] of Object.entries(f.templates)) {
       if (t.zone && !f.zones[t.zone]) v.push(`${fid}.${tid}: zone '${t.zone}' not in zones`);
       for (const tz of Object.values(t.tagZones ?? {})) if (!f.zones[tz]) v.push(`${fid}.${tid}: tag zone '${tz}' not in zones`);

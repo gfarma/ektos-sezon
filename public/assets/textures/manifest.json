@@ -104,7 +104,7 @@
    }
   },
   "ceiling_tiles": {
-   "hash": "1209b8058ff5e267",
+   "hash": "d01cac3df6281585",
    "site": "ambientcg",
    "id": "OfficeCeiling001",
    "page": "https://ambientcg.com/a/OfficeCeiling001",
@@ -113,12 +113,12 @@
    "materials": [
     "ceiling_tiles"
    ],
-   "meanColor": "#e2ded7",
+   "meanColor": "#efeeec",
    "files": {
-    "color.ktx2": 105103,
+    "color.ktx2": 91039,
     "normal.ktx2": 1206610,
     "orm.ktx2": 218729,
-    "color_512.ktx2": 37853,
+    "color_512.ktx2": 32944,
     "normal_512.ktx2": 281502,
     "orm_512.ktx2": 71030
    }
@@ -424,7 +424,7 @@
    }
   },
   "paint_service": {
-   "hash": "0685ce1d705f2fd1",
+   "hash": "862c18bfc7567bfd",
    "site": "polyhaven",
    "id": "painted_plaster_wall",
    "page": "https://polyhaven.com/a/painted_plaster_wall",
@@ -433,12 +433,12 @@
    "materials": [
     "paint_service"
    ],
-   "meanColor": "#a19e9c",
+   "meanColor": "#a5a19f",
    "files": {
-    "color.ktx2": 197539,
+    "color.ktx2": 199315,
     "normal.ktx2": 1101803,
     "orm.ktx2": 140144,
-    "color_512.ktx2": 64169,
+    "color_512.ktx2": 64855,
     "normal_512.ktx2": 227881,
     "orm_512.ktx2": 29294
    }
@@ -485,7 +485,7 @@
    }
   },
   "plaster_ceiling": {
-   "hash": "10cb0eb170db69a4",
+   "hash": "0b2feb7c0a51f68e",
    "site": "ambientcg",
    "id": "Plaster001",
    "page": "https://ambientcg.com/a/Plaster001",
@@ -494,12 +494,12 @@
    "materials": [
     "plaster_ceiling"
    ],
-   "meanColor": "#cbc5bf",
+   "meanColor": "#d3cfcb",
    "files": {
-    "color.ktx2": 193469,
+    "color.ktx2": 187891,
     "normal.ktx2": 1314993,
     "orm.ktx2": 110579,
-    "color_512.ktx2": 62019,
+    "color_512.ktx2": 60499,
     "normal_512.ktx2": 314092,
     "orm_512.ktx2": 39861
    }

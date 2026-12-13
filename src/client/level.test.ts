@@ -47,9 +47,11 @@ describe('generated levels vs client', () => {
     for (const d of r.drift) expect(d).toBeLessThan(0.35);
   });
 
-  it('planted: a client predicting 1.6x too fast IS corrected by the host (the check above can fail)', () => {
-    const r = runPrediction(1.6);
-    console.log(`[prediction planted x1.6] corrections ${r.corrections.length}`);
+  // The host validates against the run speed (gait-agnostic) x speedTolerance, so a walker at 1.6x is still legal;
+  // 2.5x exceeds even running and must be corrected.
+  it('planted: a client predicting 2.5x too fast IS corrected by the host (the check above can fail)', () => {
+    const r = runPrediction(2.5);
+    console.log(`[prediction planted x2.5] corrections ${r.corrections.length}`);
     expect(r.corrections.length).toBeGreaterThan(0);
   });
 });

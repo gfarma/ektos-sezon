@@ -58,6 +58,8 @@ export interface SignRule {
   offset?: number[];
   chance?: number;
   flip?: boolean;
+  /** try the listed sides in order (default: random order) */
+  ordered?: boolean;
 }
 export interface TemplateDef {
   shape: 'guest' | 'box' | 'hall' | 'alcove' | 'through' | 'corridor' | 'porch';

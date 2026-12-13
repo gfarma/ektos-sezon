@@ -194,7 +194,7 @@
           "door": { "kind": "double", "open": 1 },
           "props": [
             { "kind": "reception_desk", "name": "desk", "at": "wall", "side": "desk", "along": "door", "gap": 1.3, "clear": 0.9, "required": true },
-            { "kind": "key_rack", "at": "attach", "to": "desk", "offsets": [[-1.35, 0, -1.725], [1.35, 0, -1.725], [-0.1, 0, -1.725]] },
+            { "kind": "key_rack", "at": "attach", "to": "desk", "offsets": [[-2.0, 0, -1.725], [2.0, 0, -1.725], [-1.65, 0, -1.725], [1.65, 0, -1.725]] },
             { "kind": "bell", "name": "bell", "at": "attach", "to": "desk", "offsets": [[0.95, 1.12, 0.2]], "required": true },
             { "kind": "sofa", "name": "sofa", "at": "wall", "side": "nondesk", "along": [0.55, 0.85], "gap": 0.05, "clear": 0.35 },
             { "kind": "coffee_table", "at": "attach", "to": "sofa", "offsets": [[0, 0, 1.25]] },
@@ -216,9 +216,9 @@
             { "key": "sign.hotel_name", "style": "plaque", "at": "attach", "to": "desk", "offset": [0, 2.42, -1.725], "size": [2.6, 0.44] },
             { "key": "sign.reception", "style": "plaque", "at": "attach", "to": "desk", "offset": [0, 0.86, 0.43], "size": [0.95, 0.17] },
             { "key": "sign.reception", "style": "plaque", "at": "door_above_out", "y": 2.42, "size": [1.3, 0.26] },
-            { "key": "sign.price_list", "style": "price_list", "at": "wall", "side": "desk", "along": [0.05, 0.95], "y": 1.5, "size": [0.62, 0.82] },
+            { "key": "sign.price_list", "style": "price_list", "at": "wall", "side": ["desk", "nondesk", "back", "front"], "ordered": true, "along": [0.05, 0.95], "y": 1.5, "size": [0.62, 0.82] },
             { "key": "sign.poster_summer", "style": "poster", "at": "wall", "side": ["back", "nondesk", "front"], "along": [0.1, 0.9], "y": 1.5, "size": [0.62, 0.88] },
-            { "key": "sign.directory", "style": "directory", "at": "wall", "side": "front", "along": [0.05, 0.95], "y": 1.55, "size": [0.85, 1.05] }
+            { "key": "sign.directory", "style": "directory", "at": "wall", "side": ["front", "nondesk", "back", "desk"], "ordered": true, "along": [0.05, 0.95], "y": 1.55, "size": [0.85, 1.05] }
           ]
         },
         "lounge": {

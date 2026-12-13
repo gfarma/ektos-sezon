@@ -252,9 +252,9 @@
     "scale": 0.4,
     "flashlight": {
       "pos": [
-        0.2,
-        -0.2,
-        -0.34
+        0.24,
+        -0.25,
+        -0.5
       ],
       "rot": [
         0.06,
@@ -264,9 +264,9 @@
     },
     "camcorderDown": {
       "pos": [
-        -0.24,
-        -0.27,
-        -0.36
+        -0.2,
+        -0.55,
+        -0.4
       ],
       "rot": [
         0.25,
@@ -291,8 +291,9 @@
     "swayMax": 0.025,
     "swayLerp": 9,
     "bobFactor": 0.6,
-    "ambient": 0.05,
-    "_ambientDoc": "emissive = base colour x ambient: the hands and tools stay faintly readable in total darkness (no extra light may be added mid-round)"
+    "ambient": 0.02,
+    "_ambientDoc": "emissive = base colour x ambient: the hands and tools stay faintly readable in total darkness (no extra light may be added mid-round)",
+    "camcorderShowAbove": 0.02
   },
   "slap": {
     "shakeAmp": 0.02,

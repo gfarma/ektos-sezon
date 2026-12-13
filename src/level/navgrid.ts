@@ -7,7 +7,7 @@ import type { EntityId, Vec3 } from '../sim/types';
 import type { INavGrid } from './api';
 import type { CollisionWorld } from './collision';
 import type { LevelLayout } from './layout';
-import { Raster, cellAt, layoutRaster, stampGates, type SolidBox } from './catalog';
+import { CELL, Raster, cellAt, layoutRaster, stampGates, type SolidBox } from './catalog';
 
 const SQRT2 = Math.SQRT2;
 
@@ -149,7 +149,7 @@ export class NavGrid implements INavGrid {
   }
 
   zoneAt(p: Vec3): { zone: string; room: string } | null {
-    const c = cellAt(this.layout, Math.floor(p.x / 2.5), Math.floor(p.z / 2.5));
+    const c = cellAt(this.layout, Math.floor(p.x / CELL), Math.floor(p.z / CELL));
     if (!c || c.zone === 'void') return null;
     return { zone: c.zone, room: c.room };
   }
