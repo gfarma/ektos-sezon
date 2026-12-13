@@ -6,3 +6,4 @@ playwright-report/
 /blender/_cache/
 /blender/_logs/
 .DS_Store
+/_tmp_*

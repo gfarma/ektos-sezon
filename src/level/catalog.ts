@@ -1,0 +1,580 @@
+// Typed access to floors.json and the level geometry shared by generator, collision, navgrid and view:
+// side/edge frames, half-wall boxes with openings, pillars, prop poses (origin conventions), hide spots,
+// and the walkability raster. Pure (Node + browser): no three.js, no DOM.
+import floorsJson from '../config/floors.json';
+import { KIT, propConfig, type PropDefConfig } from '../core/config';
+import type { FloorId, Vec3 } from '../sim/types';
+import type { DoorDef, EdgeKind, LevelLayout, LightDef, PropDef, Side, SignDef } from './layout';
+
+// ───────────────────────────── floors.json types ─────────────────────────────
+
+export type SignStyle = SignDef['style'];
+export type PropAt = 'wall' | 'attach' | 'floor';
+
+export interface PropRule {
+  kind: string;
+  name?: string;
+  at: PropAt;
+  tag?: string | string[];
+  side?: string | string[];
+  along?: [number, number] | 'door';
+  gap?: number;
+  clear?: number;
+  turn?: number;
+  to?: string;
+  offsets?: number[][];
+  yaw?: number;
+  count?: [number, number];
+  chance?: number;
+  required?: boolean;
+  /** with required: this many instances must be placed (relaxed retry for each, default 1) */
+  min?: number;
+  /** corridor: minimum distance (m) between instances of this rule */
+  spread?: number;
+  /** try the listed sides in order (default: random order) */
+  ordered?: boolean;
+}
+export interface LightRule {
+  fixture: string;
+  at: 'center' | 'cells' | 'wall' | 'attach';
+  tag?: string | string[];
+  side?: string | string[];
+  along?: [number, number];
+  count?: [number, number];
+  chance?: number;
+  every?: number;
+  to?: string;
+  offsets?: number[][];
+}
+export interface SignRule {
+  key: string;
+  style: SignStyle;
+  at: 'door_out' | 'door_above_out' | 'wall' | 'attach' | 'elevator_above' | 'elevator_side';
+  y?: number;
+  size: [number, number];
+  side?: string | string[];
+  along?: [number, number];
+  to?: string;
+  offset?: number[];
+  chance?: number;
+  flip?: boolean;
+}
+export interface TemplateDef {
+  shape: 'guest' | 'box' | 'hall' | 'alcove' | 'through' | 'corridor' | 'porch';
+  zone: string;
+  tagZones?: Record<string, string>;
+  door?: { kind: DoorDef['kind']; open?: number; locked?: number };
+  props: PropRule[];
+  lights: LightRule[];
+  signs: SignRule[];
+  anomalies?: Record<string, string>;
+}
+export interface LightStateRule { working: number; flicker: number; minLit?: number }
+export interface ZoneDef { floor: string; wall: string; ceiling: string; circulation?: boolean; hideExempt?: string; lights?: LightStateRule }
+export interface FixtureDef {
+  prop: string | null; light: LightDef['kind']; color: string; intensity: number; range: number;
+  emissiveMat?: string; always?: boolean; size?: number[];
+}
+export interface SpawnRule { zones: Record<string, number> }
+export interface FloorParams {
+  buildingWidth: [number, number];
+  bandDepth: number;
+  coreDepth: number;
+  margin: number;
+  southBlocks: number[][];
+  receptionProtrude: [number, number];
+  throughRoomChance: number;
+  throughRoomWidth: [number, number];
+  crossCorridorChance: number;
+  minSplitWidth: number;
+  guestRooms: [number, number];
+  lockedGuestRoomFraction: number;
+  ajarDoorFraction: number;
+  bathDoorOpenChance: number;
+  lockedServiceChance: number;
+  serviceDoorOpenChance: number;
+  publicDoorOpenChance: number;
+  windowChance: number;
+  damagedWallChance: number;
+  minLoopCells: number;
+  maxDeadEnd: number;
+  minHideSpotsPerZone: number;
+  maxHideDistanceM: number;
+  hideExitClearM: number;
+  minItemSpacing: number;
+  minExitDistance: number;
+  monsterMinSpawnDistanceM: number;
+  exitSignEvery: number;
+  exitSignHang: { offsetsM: number[]; ceilingGapM: number };
+  patrolSpacingM: number;
+  anomalyCornerM: number;
+  selfCheck: { exitFactor: number; exitSlackM: number; hideSlackM: number; coverSlackM: number };
+  fuses: SpawnRule & { count: number; minFromSpawnM: number; minFromPanelM: number; surfaceChance: number; openRoom: boolean; spacingSlackM: number; spacingTries: number; spacingRelax: number };
+  batteries: SpawnRule & { count: [number, number]; minSpacingM: number; surfaceChance: number };
+  notes: SpawnRule & { count: [number, number]; minSpacingM: number; pool?: string[] };
+  anomalies: Record<string, { count: [number, number]; camcorderOnly: boolean } | string>;
+  spawn: { players: number; spacing: number; fromEntranceM: number };
+  /** deterministic re-rolls when the generator's own fairness check misses */
+  generatorAttempts?: number;
+}
+export interface FloorDef {
+  nameKey: string;
+  unlockCost: number | null;
+  available: boolean;
+  generator: string | null;
+  fallback?: FloorId;
+  roomNumberBase?: number;
+  params?: FloorParams;
+  zones?: Record<string, ZoneDef>;
+  templates?: Record<string, TemplateDef>;
+  notes?: string;
+}
+export interface SurfaceDef { y: number | 'top'; offset: number[]; area: number[] }
+export interface SignStyleDef { bg: string; fg: string; border: string; font: 'serif' | 'sans' | 'mono'; weight: number; age: number; glow: boolean }
+export interface FlickerDef { flickerHz: number; flickerDuty: number; burstS: number[]; calmS: number[]; dyingHz: number; dyingMin: number; deadEmissive: number }
+export interface FloorsFile {
+  order: FloorId[];
+  nav: { res: number; inflate: number; bandMin: number; bandMax: number };
+  kitExtra: { doorT: number; archW: number; archH: number; elevatorW: number; propGap: number };
+  kitSlots: Record<string, string>;
+  floorSteps: Record<string, string>;
+  fixtures: Record<string, FixtureDef>;
+  lightStates: { default: LightStateRule; emergency: { chance: number; working: number; flicker: number; liftM: number; sideGapM: number } };
+  signDefaults: { y: number; reserveHalfDepth: number };
+  view: { eyes: { heightFrac: number; faceOffsetM: number } } & Record<string, unknown>;
+  flicker: FlickerDef;
+  surfaces: Record<string, SurfaceDef>;
+  signStyles: Record<string, SignStyleDef>;
+  fallbackColors: Record<string, string>;
+  floors: Record<string, FloorDef>;
+}
+
+export const FLOORS = floorsJson as unknown as FloorsFile;
+
+export interface ResolvedFloor {
+  id: FloorId;
+  source: FloorId;
+  def: FloorDef & { params: FloorParams; zones: Record<string, ZoneDef>; templates: Record<string, TemplateDef> };
+}
+
+/** The floor definition used to build `id` (stub floors fall back to a built one, see floors.json). */
+export function resolveFloor(id: FloorId): ResolvedFloor {
+  let src: FloorId = id;
+  for (let guard = 0; guard < 8; guard++) {
+    const d = FLOORS.floors[src];
+    if (!d) throw new Error(`floors.json: unknown floor ${src}`);
+    if (d.generator && d.params && d.zones && d.templates) return { id, source: src, def: d as ResolvedFloor['def'] };
+    if (!d.fallback) throw new Error(`floors.json: floor ${src} has no generator and no fallback`);
+    src = d.fallback;
+  }
+  throw new Error(`floors.json: fallback loop at ${id}`);
+}
+
+export function parseColor(hex: string): number { return parseInt(hex.replace('#', ''), 16) >>> 0; }
+
+// ───────────────────────────── kit constants ─────────────────────────────
+
+export const CELL = KIT.cell;
+export const WALL_H = KIT.wallH;
+export const WALL_T = KIT.wallT;
+export const DOOR_W = KIT.doorW;
+export const DOOR_H = KIT.doorH;
+export const DOUBLE_W = KIT.doubleDoorW;
+export const PILLAR = KIT.pillar;
+export const WINDOW_SILL = KIT.windowSill;
+export const WINDOW_W = KIT.windowW;
+export const WINDOW_H = KIT.windowH;
+const KX = FLOORS.kitExtra as FloorsFile['kitExtra'] & Record<string, number>;
+const KITX = KIT as unknown as Record<string, unknown>;
+/** Kit numbers missing from kit.json: kit.json wins as soon as it defines them. */
+function kitNum(name: string): number { return typeof KITX[name] === 'number' ? (KITX[name] as number) : KX[name]; }
+export const DOOR_T = kitNum('doorT');
+export const ARCH_W = kitNum('archW');
+export const ARCH_H = kitNum('archH');
+export const ELEVATOR_W = kitNum('elevatorW');
+export const NAV = FLOORS.nav;
+
+// ───────────────────────────── sides, edges ─────────────────────────────
+
+/** Outward direction (dx, dz) of side s seen from its owner cell. */
+export const SIDE_DIR: ReadonlyArray<readonly [number, number]> = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+export const SIDES: readonly Side[] = [0, 1, 2, 3];
+export function opposite(s: Side): Side { return ((s + 2) % 4) as Side; }
+export function sideFromDir(dx: number, dz: number): Side {
+  if (dz < 0) return 0;
+  if (dx > 0) return 1;
+  if (dz > 0) return 2;
+  return 3;
+}
+/** Object yaw (+Z local = (sin yaw, cos yaw)) of a piece standing on side s and facing into its owner cell. */
+export function sideYaw(s: Side): number { return [0, -Math.PI / 2, Math.PI, Math.PI / 2][s]; }
+export function yawDir(yaw: number): [number, number] { return [Math.sin(yaw), Math.cos(yaw)]; }
+/** Camera yaw (0 = looking toward -Z) that looks along the object-convention yaw. */
+export function cameraYaw(objectYaw: number): number { return wrap(objectYaw + Math.PI); }
+export function wrap(a: number): number {
+  let x = a;
+  while (x > Math.PI) x -= 2 * Math.PI;
+  while (x <= -Math.PI) x += 2 * Math.PI;
+  return x;
+}
+
+export interface EdgeFrame {
+  /** start point of the edge line (world) */ ax: number; az: number;
+  /** unit tangent (along +X or +Z) */ tx: number; tz: number;
+  /** unit normal pointing INTO the owner cell */ nx: number; nz: number;
+}
+export function edgeFrame(cx: number, cz: number, s: Side): EdgeFrame {
+  const x0 = cx * CELL, z0 = cz * CELL;
+  switch (s) {
+    case 0: return { ax: x0, az: z0, tx: 1, tz: 0, nx: 0, nz: 1 };
+    case 2: return { ax: x0, az: z0 + CELL, tx: 1, tz: 0, nx: 0, nz: -1 };
+    case 3: return { ax: x0, az: z0, tx: 0, tz: 1, nx: 1, nz: 0 };
+    default: return { ax: x0 + CELL, az: z0, tx: 0, tz: 1, nx: -1, nz: 0 };
+  }
+}
+export function edgeMid(cx: number, cz: number, s: Side): { x: number; z: number } {
+  const f = edgeFrame(cx, cz, s);
+  return { x: f.ax + f.tx * CELL / 2, z: f.az + f.tz * CELL / 2 };
+}
+/** Canonical key of the edge line shared by (cx, cz, s) and its neighbour. */
+export function edgeKey(cx: number, cz: number, s: Side): string {
+  switch (s) {
+    case 0: return `h:${cx}:${cz}`;
+    case 2: return `h:${cx}:${cz + 1}`;
+    case 3: return `v:${cx}:${cz}`;
+    default: return `v:${cx + 1}:${cz}`;
+  }
+}
+
+export const SOLID_EDGES: ReadonlySet<EdgeKind> = new Set<EdgeKind>(['wall', 'window', 'damaged', 'elevator']);
+export const OPENING_EDGES: ReadonlySet<EdgeKind> = new Set<EdgeKind>(['doorway', 'exit', 'arch']);
+
+/** Clear width of an opening edge (0 for solid edges, CELL for 'open'). */
+export function openingWidth(kind: EdgeKind, door?: Pick<DoorDef, 'kind'> | null): number {
+  if (kind === 'open') return CELL;
+  if (kind === 'arch') return ARCH_W;
+  if (kind === 'doorway' || kind === 'exit') return door && door.kind === 'double' ? DOUBLE_W : DOOR_W;
+  return 0;
+}
+export function openingHeight(kind: EdgeKind): number { return kind === 'arch' ? ARCH_H : DOOR_H; }
+
+// ───────────────────────────── solid boxes ─────────────────────────────
+
+/** Oriented box (rotation about +Y only). */
+export interface SolidBox {
+  cx: number; cy: number; cz: number;
+  hx: number; hy: number; hz: number;
+  yaw: number;
+  tag: 'wall' | 'pillar' | 'prop' | 'door';
+  ref: string;
+}
+
+function edgeBox(f: EdgeFrame, a0: number, a1: number, y0: number, y1: number, ref: string): SolidBox {
+  const am = (a0 + a1) / 2, ha = (a1 - a0) / 2;
+  const cxw = f.ax + f.tx * am + f.nx * WALL_T / 2;
+  const czw = f.az + f.tz * am + f.nz * WALL_T / 2;
+  const alongX = f.tx !== 0;
+  return {
+    cx: cxw, cy: (y0 + y1) / 2, cz: czw,
+    hx: alongX ? ha : WALL_T / 2, hy: (y1 - y0) / 2, hz: alongX ? WALL_T / 2 : ha,
+    yaw: 0, tag: 'wall', ref,
+  };
+}
+
+/** Collision boxes of the half-wall owned by cell (cx, cz) on side s. */
+export function halfWallBoxes(cx: number, cz: number, s: Side, kind: EdgeKind, door?: DoorDef | null): SolidBox[] {
+  if (kind === 'open') return [];
+  const f = edgeFrame(cx, cz, s);
+  const ref = `wall:${cx}:${cz}:${s}`;
+  if (SOLID_EDGES.has(kind)) return [edgeBox(f, 0, CELL, 0, WALL_H, ref)];
+  const w = openingWidth(kind, door);
+  const h = openingHeight(kind);
+  const a0 = CELL / 2 - w / 2, a1 = CELL / 2 + w / 2;
+  const out: SolidBox[] = [];
+  if (a0 > 1e-4) out.push(edgeBox(f, 0, a0, 0, WALL_H, ref));
+  if (a1 < CELL - 1e-4) out.push(edgeBox(f, a1, CELL, 0, WALL_H, ref));
+  if (h < WALL_H - 1e-4) out.push(edgeBox(f, a0, a1, h, WALL_H, ref));
+  return out;
+}
+
+export function cellAt(layout: Pick<LevelLayout, 'w' | 'h' | 'cells'>, cx: number, cz: number) {
+  if (cx < 0 || cz < 0 || cx >= layout.w || cz >= layout.h) return null;
+  return layout.cells[cz * layout.w + cx];
+}
+
+/** Map edgeKey → door for every door of the layout. */
+export function doorsByEdge(layout: Pick<LevelLayout, 'doors'>): Map<string, DoorDef> {
+  const m = new Map<string, DoorDef>();
+  for (const d of layout.doors) m.set(edgeKey(d.cx, d.cz, d.side), d);
+  return m;
+}
+
+/** Grid vertices that get a KIT_pillar: where non-open edges meet at an angle, cross, or end. */
+export function pillarVertices(layout: Pick<LevelLayout, 'w' | 'h' | 'cells'>): Array<[number, number]> {
+  const touch = (cx: number, cz: number, s: Side): boolean => {
+    const c = cellAt(layout, cx, cz);
+    return !!c && c.zone !== 'void' && c.edges[s] !== 'open';
+  };
+  const out: Array<[number, number]> = [];
+  for (let vz = 0; vz <= layout.h; vz++) {
+    for (let vx = 0; vx <= layout.w; vx++) {
+      const n = touch(vx - 1, vz - 1, 1) || touch(vx, vz - 1, 3);
+      const s = touch(vx - 1, vz, 1) || touch(vx, vz, 3);
+      const wv = touch(vx - 1, vz - 1, 2) || touch(vx - 1, vz, 0);
+      const e = touch(vx, vz - 1, 2) || touch(vx, vz, 0);
+      const cnt = +n + +s + +wv + +e;
+      if (cnt === 0) continue;
+      if (cnt === 2 && ((n && s) || (e && wv))) continue;
+      out.push([vx, vz]);
+    }
+  }
+  return out;
+}
+
+export function pillarBox(vx: number, vz: number): SolidBox {
+  return { cx: vx * CELL, cy: WALL_H / 2, cz: vz * CELL, hx: PILLAR / 2, hy: WALL_H / 2, hz: PILLAR / 2, yaw: 0, tag: 'pillar', ref: `pillar:${vx}:${vz}` };
+}
+
+/** Every static wall/pillar box of the layout (props separate). */
+export function architectureBoxes(layout: LevelLayout): SolidBox[] {
+  const byEdge = doorsByEdge(layout);
+  const out: SolidBox[] = [];
+  for (const c of layout.cells) {
+    if (c.zone === 'void') continue;
+    for (const s of SIDES) {
+      const k = c.edges[s];
+      if (k === 'open') continue;
+      out.push(...halfWallBoxes(c.cx, c.cz, s, k, byEdge.get(edgeKey(c.cx, c.cz, s)) ?? null));
+    }
+  }
+  for (const [vx, vz] of pillarVertices(layout)) out.push(pillarBox(vx, vz));
+  return out;
+}
+
+/** Closed door slab: centred on the edge line, the opening's width, doorH tall. Null for doors on solid edges (elevator). */
+export function doorSlab(d: DoorDef, edge: EdgeKind): SolidBox | null {
+  if (!OPENING_EDGES.has(edge)) return null;
+  const w = openingWidth(edge, d);
+  const f = edgeFrame(d.cx, d.cz, d.side);
+  const alongX = f.tx !== 0;
+  return {
+    cx: d.pos.x, cy: DOOR_H / 2, cz: d.pos.z,
+    hx: alongX ? w / 2 : DOOR_T / 2, hy: DOOR_H / 2, hz: alongX ? DOOR_T / 2 : w / 2,
+    yaw: 0, tag: 'door', ref: d.id,
+  };
+}
+
+// ───────────────────────────── props ─────────────────────────────
+
+export function propCfg(kind: string): PropDefConfig { return propConfig(kind); }
+
+/** Full-size box of a prop kind in its local frame [minX,minY,minZ,maxX,maxY,maxZ] (origin convention by placement). */
+export function propLocalBounds(kind: string): number[] {
+  const c = propConfig(kind);
+  const [sx, sy, sz] = c.size;
+  if (c.placement === 'wall') return [-sx / 2, 0, 0, sx / 2, sy, sz];
+  if (c.placement === 'ceiling') return [-sx / 2, -sy, -sz / 2, sx / 2, 0, sz / 2];
+  return [-sx / 2, 0, -sz / 2, sx / 2, sy, sz / 2];
+}
+
+/** Collision boxes of a prop kind in its local frame ([] = no collision). */
+export function propLocalColBoxes(kind: string): number[][] {
+  const c = propConfig(kind);
+  if (c.col) return c.col;
+  return [propLocalBounds(kind)];
+}
+
+/** Rotate local (x, z) by an object yaw (three.js rotation.y). */
+export function rotXZ(x: number, z: number, yaw: number): [number, number] {
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  return [x * c + z * s, -x * s + z * c];
+}
+export function localToWorld(p: { pos: Vec3; yaw: number }, v: readonly number[]): Vec3 {
+  const [rx, rz] = rotXZ(v[0], v[2], p.yaw);
+  return { x: p.pos.x + rx, y: p.pos.y + v[1], z: p.pos.z + rz };
+}
+export function localBoxToWorld(p: { pos: Vec3; yaw: number }, b: readonly number[], tag: SolidBox['tag'], ref: string): SolidBox {
+  const c = localToWorld(p, [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2]);
+  return { cx: c.x, cy: c.y, cz: c.z, hx: (b[3] - b[0]) / 2, hy: (b[4] - b[1]) / 2, hz: (b[5] - b[2]) / 2, yaw: p.yaw, tag, ref };
+}
+/** World collision boxes of a placed prop (PropDef.pos is the node origin, see generator). */
+export function propBoxes(p: Pick<PropDef, 'id' | 'kind' | 'pos' | 'yaw'>): SolidBox[] {
+  return propLocalColBoxes(p.kind).map((b) => localBoxToWorld(p, b, 'prop', p.id));
+}
+
+export interface HideWorld { kind: string; eye: Vec3; yaw: number; exit: Vec3 }
+/** Hide spot of a placed prop in world space. yaw is a CAMERA yaw (0 = looking toward -Z), like Intent.yaw. */
+export function hideSpotWorld(p: Pick<PropDef, 'kind' | 'pos' | 'yaw'>): HideWorld | null {
+  const h = propConfig(p.kind).hide;
+  if (!h) return null;
+  const eye = localToWorld(p, h.eye);
+  const exit = localToWorld(p, h.exit);
+  exit.y = 0;
+  return { kind: h.kind, eye, yaw: cameraYaw(p.yaw + h.yaw), exit };
+}
+export function interactWorld(p: Pick<PropDef, 'kind' | 'pos' | 'yaw'>): Vec3 | null {
+  const i = propConfig(p.kind).interact;
+  return i ? localToWorld(p, i) : null;
+}
+/** Where a portrait's eyes sit: on its canvas face (floors.json view.eyes), shared by the generator (portrait_eyes
+ *  anomaly position) and the view (eyes of every portrait). */
+export function portraitFaceWorld(p: Pick<PropDef, 'kind' | 'pos' | 'yaw'>): Vec3 {
+  const c = propConfig(p.kind);
+  const e = FLOORS.view.eyes;
+  return localToWorld(p, [0, c.size[1] * e.heightFrac, c.size[2] + e.faceOffsetM]);
+}
+export function lightAnchorWorld(p: Pick<PropDef, 'kind' | 'pos' | 'yaw'>): Vec3 | null {
+  const a = propConfig(p.kind).lightAnchor;
+  return a ? localToWorld(p, a) : null;
+}
+
+// ───────────────────────────── 2D geometry helpers ─────────────────────────────
+
+/** Distance in XZ from a point to an oriented box footprint (0 inside). */
+export function pointBoxDistXZ(px: number, pz: number, b: Pick<SolidBox, 'cx' | 'cz' | 'hx' | 'hz' | 'yaw'>): number {
+  const dx = px - b.cx, dz = pz - b.cz;
+  const c = Math.cos(b.yaw), s = Math.sin(b.yaw);
+  const lx = dx * c - dz * s;
+  const lz = dx * s + dz * c;
+  const ex = Math.max(Math.abs(lx) - b.hx, 0), ez = Math.max(Math.abs(lz) - b.hz, 0);
+  return Math.hypot(ex, ez);
+}
+/** World XZ half extents of a rotated box's AABB. */
+export function boxAabbXZ(b: Pick<SolidBox, 'hx' | 'hz' | 'yaw'>): [number, number] {
+  const c = Math.abs(Math.cos(b.yaw)), s = Math.abs(Math.sin(b.yaw));
+  return [c * b.hx + s * b.hz, s * b.hx + c * b.hz];
+}
+/** Separating-axis overlap test of two oriented rectangles in XZ (shrink = tolerance subtracted from both). */
+export function boxesOverlapXZ(a: Pick<SolidBox, 'cx' | 'cz' | 'hx' | 'hz' | 'yaw'>, b: Pick<SolidBox, 'cx' | 'cz' | 'hx' | 'hz' | 'yaw'>, shrink = 0): boolean {
+  const axes: Array<[number, number]> = [];
+  for (const o of [a, b]) {
+    const c = Math.cos(o.yaw), s = Math.sin(o.yaw);
+    axes.push([c, -s], [s, c]); // local X and local Z in world
+  }
+  const dx = b.cx - a.cx, dz = b.cz - a.cz;
+  for (const [axX, axZ] of axes) {
+    const proj = (o: typeof a): number => {
+      const c = Math.cos(o.yaw), s = Math.sin(o.yaw);
+      return Math.abs((c * axX - s * axZ) * (o.hx - shrink)) + Math.abs((s * axX + c * axZ) * (o.hz - shrink));
+    };
+    if (Math.abs(dx * axX + dz * axZ) >= proj(a) + proj(b)) return false;
+  }
+  return true;
+}
+
+// ───────────────────────────── walkability raster ─────────────────────────────
+
+/**
+ * Walkability raster at NAV.res over the whole grid: a raster cell is BLOCKED when its centre is within `inflate`
+ * (XZ) of a solid box whose height range meets [bandMin, bandMax], or lies in a void cell. Door openings are GATES
+ * (index into layout.doors). Block counts (not flags) so a stamp can be undone.
+ */
+export class Raster {
+  readonly res: number;
+  readonly nx: number;
+  readonly nz: number;
+  readonly inflate: number;
+  readonly block: Uint16Array;
+  readonly voids: Uint8Array;
+  readonly gate: Int32Array;
+  readonly cellOf: Int32Array; // layout cell index of each raster cell
+
+  constructor(readonly w: number, readonly h: number, opts: { res?: number; inflate?: number } = {}) {
+    this.res = opts.res ?? NAV.res;
+    this.inflate = opts.inflate ?? NAV.inflate;
+    this.nx = Math.round((w * CELL) / this.res);
+    this.nz = Math.round((h * CELL) / this.res);
+    const n = this.nx * this.nz;
+    this.block = new Uint16Array(n);
+    this.voids = new Uint8Array(n);
+    this.gate = new Int32Array(n).fill(-1);
+    this.cellOf = new Int32Array(n);
+    const per = CELL / this.res;
+    for (let iz = 0; iz < this.nz; iz++) {
+      for (let ix = 0; ix < this.nx; ix++) this.cellOf[iz * this.nx + ix] = Math.floor(iz / per) * w + Math.floor(ix / per);
+    }
+  }
+
+  cx(ix: number): number { return (ix + 0.5) * this.res; }
+  cz(iz: number): number { return (iz + 0.5) * this.res; }
+  /** raster index at a world point, -1 outside */
+  at(x: number, z: number): number {
+    const ix = Math.floor(x / this.res), iz = Math.floor(z / this.res);
+    if (ix < 0 || iz < 0 || ix >= this.nx || iz >= this.nz) return -1;
+    return iz * this.nx + ix;
+  }
+  centre(i: number): { x: number; z: number } { return { x: this.cx(i % this.nx), z: this.cz(Math.floor(i / this.nx)) }; }
+
+  markVoid(layout: Pick<LevelLayout, 'cells'>): void {
+    for (let i = 0; i < this.voids.length; i++) this.voids[i] = layout.cells[this.cellOf[i]].zone === 'void' ? 1 : 0;
+  }
+
+  inBand(b: SolidBox): boolean { return b.cy + b.hy > NAV.bandMin && b.cy - b.hy < NAV.bandMax; }
+
+  /** Raster cells within `inflate` of the box footprint (whatever the height band). */
+  cellsNear(b: SolidBox, inflate = this.inflate): number[] {
+    const [ex, ez] = boxAabbXZ(b);
+    const x0 = Math.max(0, Math.floor((b.cx - ex - inflate) / this.res));
+    const x1 = Math.min(this.nx - 1, Math.floor((b.cx + ex + inflate) / this.res));
+    const z0 = Math.max(0, Math.floor((b.cz - ez - inflate) / this.res));
+    const z1 = Math.min(this.nz - 1, Math.floor((b.cz + ez + inflate) / this.res));
+    const out: number[] = [];
+    for (let iz = z0; iz <= z1; iz++) {
+      const pz = this.cz(iz);
+      for (let ix = x0; ix <= x1; ix++) if (pointBoxDistXZ(this.cx(ix), pz, b) < inflate) out.push(iz * this.nx + ix);
+    }
+    return out;
+  }
+
+  /** Add (+1) or remove (-1) a box. Boxes outside the height band are ignored. Returns the cells touched. */
+  stamp(b: SolidBox, sign: 1 | -1 = 1): number[] {
+    if (!this.inBand(b)) return [];
+    const cells = this.cellsNear(b);
+    for (const i of cells) this.block[i] += sign;
+    return cells;
+  }
+
+  isFree(i: number): boolean { return i >= 0 && this.voids[i] === 0 && this.block[i] === 0; }
+}
+
+/** 4-connected flood over raster cells where pass(i) is true. */
+export function floodRaster(r: Raster, seeds: number[], pass: (i: number) => boolean): Uint8Array {
+  const seen = new Uint8Array(r.nx * r.nz);
+  const stack: number[] = [];
+  for (const s of seeds) if (s >= 0 && !seen[s] && pass(s)) { seen[s] = 1; stack.push(s); }
+  while (stack.length) {
+    const i = stack.pop()!;
+    const ix = i % r.nx;
+    const nb = [ix > 0 ? i - 1 : -1, ix < r.nx - 1 ? i + 1 : -1, i - r.nx, i + r.nx];
+    for (const j of nb) {
+      if (j < 0 || j >= seen.length || seen[j] || !pass(j)) continue;
+      seen[j] = 1;
+      stack.push(j);
+    }
+  }
+  return seen;
+}
+
+/** Build the static raster of a finished layout (walls, pillars, props, void) with door gates. */
+export function layoutRaster(layout: LevelLayout, opts: { res?: number; inflate?: number } = {}): Raster {
+  const r = new Raster(layout.w, layout.h, opts);
+  r.markVoid(layout);
+  for (const b of architectureBoxes(layout)) r.stamp(b);
+  for (const p of layout.props) for (const b of propBoxes(p)) r.stamp(b);
+  stampGates(r, layout);
+  return r;
+}
+
+export function stampGates(r: Raster, layout: LevelLayout): void {
+  layout.doors.forEach((d, di) => {
+    const c = cellAt(layout, d.cx, d.cz);
+    if (!c) return;
+    const slab = doorSlab(d, c.edges[d.side]);
+    if (!slab) return;
+    for (const i of r.cellsNear(slab)) if (r.voids[i] === 0 && r.block[i] === 0) r.gate[i] = di;
+  });
+}
+
+export function vec(x: number, y: number, z: number): Vec3 { return { x, y, z }; }
+export function round3(v: number): number { return Math.round(v * 1000) / 1000; }
+export function rv(v: Vec3): Vec3 { return { x: round3(v.x), y: round3(v.y), z: round3(v.z) }; }

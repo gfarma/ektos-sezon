@@ -1,0 +1,16 @@
+asset: ambientcg:Marble012
+page: https://ambientcg.com/a/Marble012
+download: https://ambientcg.com/get?file=Marble012_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: marble_top
+process: {}
+orm_sources: ao=white roughness=map metalness=white(scalar decides)
+hash: 155f1f5692a564a6
+file: color.ktx2 214623
+file: normal.ktx2 444548
+file: orm.ktx2 173137
+file: color_512.ktx2 71025
+file: normal_512.ktx2 92792
+file: orm_512.ktx2 60372

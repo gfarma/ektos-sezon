@@ -1,0 +1,16 @@
+asset: ambientcg:GlazedTerracotta001
+page: https://ambientcg.com/a/GlazedTerracotta001
+download: https://ambientcg.com/get?file=GlazedTerracotta001_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: ceramic
+process: {}
+orm_sources: ao=white roughness=map metalness=white(scalar decides)
+hash: 67f7e8415d89a438
+file: color.ktx2 173606
+file: normal.ktx2 517251
+file: orm.ktx2 133291
+file: color_512.ktx2 58127
+file: normal_512.ktx2 134559
+file: orm_512.ktx2 48982

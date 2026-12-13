@@ -1,0 +1,16 @@
+asset: ambientcg:Fabric061
+page: https://ambientcg.com/a/Fabric061
+download: https://ambientcg.com/get?file=Fabric061_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: portrait_canvas
+process: {}
+orm_sources: ao=map roughness=map metalness=white(scalar decides)
+hash: 436b6910a47ee303
+file: color.ktx2 211290
+file: normal.ktx2 1049405
+file: orm.ktx2 196730
+file: color_512.ktx2 61251
+file: normal_512.ktx2 117098
+file: orm_512.ktx2 64345

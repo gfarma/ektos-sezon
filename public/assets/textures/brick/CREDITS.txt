@@ -1,0 +1,16 @@
+asset: ambientcg:Bricks085
+page: https://ambientcg.com/a/Bricks085
+download: https://ambientcg.com/get?file=Bricks085_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: brick
+process: {}
+orm_sources: ao=map roughness=map metalness=white(scalar decides)
+hash: c2b01ac0ae180530
+file: color.ktx2 229569
+file: normal.ktx2 948023
+file: orm.ktx2 190681
+file: color_512.ktx2 76177
+file: normal_512.ktx2 263266
+file: orm_512.ktx2 69297

@@ -1,0 +1,16 @@
+asset: ambientcg:Plaster001
+page: https://ambientcg.com/a/Plaster001
+download: https://ambientcg.com/get?file=Plaster001_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: plaster_ceiling
+process: {"stains":{"seed":71,"cells":3,"coverage":0.25,"strength":0.45,"color":"#8a7048","rim":0.5}}
+orm_sources: ao=white roughness=map metalness=white(scalar decides)
+hash: 10cb0eb170db69a4
+file: color.ktx2 193469
+file: normal.ktx2 1314993
+file: orm.ktx2 110579
+file: color_512.ktx2 62019
+file: normal_512.ktx2 314092
+file: orm_512.ktx2 39861

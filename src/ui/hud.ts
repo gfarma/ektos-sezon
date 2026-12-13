@@ -1,0 +1,306 @@
+// In-round HUD. update() runs every frame. Every write goes through a compare-first step on cached primitives
+// (seconds, quantized fractions, names), so an unchanged model touches the DOM zero times AND builds no strings,
+// arrays or closures (measured in the sandbox: MutationObserver records and heap bytes per call).
+import { t } from '../core/strings';
+import { el, setAttr, setClass, setText, svg } from './dom';
+import { groupCarried, splitPrompt, tapeCounter } from './format';
+import type { AbilityModel, HudModel, ObjectiveLine } from './models';
+import UI_CFG from './ui.json';
+import { TUNING } from '../core/config';
+
+const H = UI_CFG.hud;
+const RING_R = H.downedRingRadius;
+const RING_C = 2 * Math.PI * RING_R;
+const NONE: readonly string[] = [];
+
+/** Whole seconds for counters as a small integer (never negative, NaN -> 0, capped at ~68 years). */
+export function wholeSeconds(s: number): number {
+  return s > 0 ? Math.min(s, 2e9) | 0 : 0; // NaN > 0 is false
+}
+
+/**
+ * A bar drawn with a scale transform, quantized to whole steps of 1/q. The step is an integer, so an unchanged
+ * value is a single integer compare; the style string is built only when the step changes.
+ */
+export class Bar {
+  private last = -1;
+  private readonly steps: number;
+  constructor(readonly node: HTMLElement, q: number, private readonly axis: 'X' | 'Y' = 'X') { this.steps = Math.round(1 / q); }
+  set(v01: number): void {
+    const step = v01 > 0 ? (v01 < 1 ? Math.round(v01 * this.steps) : this.steps) : 0;
+    if (step === this.last) return;
+    this.last = step;
+    this.node.style.transform = `scale${this.axis}(${(step / this.steps).toFixed(4)})`;
+  }
+}
+
+/** Objective lines block, shared by the HUD, the camcorder OSD and the scoreboard (different classes). */
+export class ObjectiveList {
+  readonly el: HTMLElement;
+  private texts: string[] = [];
+  private dones: boolean[] = [];
+  private progs: boolean[] = [];
+  private bars: Array<Bar | null> = [];
+  constructor(private cls: { root: string; line: string; prog: string }) {
+    this.el = el('div');
+    this.el.className = cls.root;
+  }
+
+  update(lines: readonly ObjectiveLine[]): void {
+    if (this.changed(lines)) this.rebuild(lines);
+    for (let i = 0; i < lines.length; i++) {
+      const b = this.bars[i];
+      const p = lines[i].progress;
+      if (b && p !== undefined) b.set(p);
+    }
+  }
+
+  private changed(lines: readonly ObjectiveLine[]): boolean {
+    if (lines.length !== this.texts.length) return true;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (l.text !== this.texts[i] || l.done !== this.dones[i] || (l.progress !== undefined) !== this.progs[i]) return true;
+    }
+    return false;
+  }
+
+  private rebuild(lines: readonly ObjectiveLine[]): void {
+    this.texts = lines.map((l) => l.text);
+    this.dones = lines.map((l) => l.done);
+    this.progs = lines.map((l) => l.progress !== undefined);
+    this.el.textContent = '';
+    this.bars = [];
+    for (const l of lines) {
+      const row = el('div');
+      row.className = this.cls.line + (l.done ? ' is-done' : '');
+      row.append(l.text);
+      const bar = l.progress !== undefined && !l.done ? el('span', null, el('i')) : null;
+      if (bar) { bar.className = this.cls.prog; row.append(bar); }
+      this.bars.push(bar ? new Bar(bar.firstChild as HTMLElement, H.barQuantum) : null);
+      this.el.append(row);
+    }
+  }
+}
+
+/** A hand torch seen from the side: grip, wider head, lens, a short beam. */
+function torchIcon(): SVGSVGElement {
+  return svg('svg', { viewBox: '0 0 32 16', 'aria-hidden': 'true' },
+    svg('rect', { x: 1, y: 5.5, width: 11, height: 5, rx: 1.2, fill: 'currentColor' }),
+    svg('path', { d: 'M12 5.5 L16 3 L16 13 L12 10.5 Z', fill: 'currentColor' }),
+    svg('rect', { x: 4, y: 6.6, width: 3, height: 1, fill: '#000', opacity: 0.6 }),
+    svg('path', { d: 'M17 3.5 L31 0.5 L31 15.5 L17 12.5 Z', fill: 'currentColor', opacity: 0.22 }));
+}
+
+/** How many of n battery cells are lit for a 0..1 charge (any charge lights at least one). */
+export function litCells(v01: number, n: number): number {
+  return v01 > 0 ? (v01 < 1 ? Math.max(1, Math.ceil(v01 * n - 1e-9)) : n) : 0;
+}
+
+/** Light the first `lit` cells. Returns the count for the caller to cache. */
+export function lightCells(cells: readonly HTMLElement[], lit: number): number {
+  for (let i = 0; i < cells.length; i++) setClass(cells[i], 'is-on', i < lit);
+  return lit;
+}
+
+export class Hud {
+  readonly el: HTMLElement;
+  private obj = new ObjectiveList({ root: 'es-hud-obj', line: 'es-obj-line', prog: 'es-obj-prog' });
+  private timer: HTMLElement; private timerLabel: HTMLElement; private timerValue: HTMLElement; private fps: HTMLElement;
+  private flash: HTMLElement; private cells: HTMLElement[] = []; private flashOff: HTMLElement;
+  private stamina: HTMLElement; private staminaBar: Bar;
+  private carry: HTMLElement; private carryLabels: readonly string[] = [];
+  private reticle: HTMLElement; private promptEl: HTMLElement; private promptKey: HTMLElement; private promptText: HTMLElement;
+  private reviving: HTMLElement; private revivingText: HTMLElement; private revivingBar: Bar;
+  private downed: HTMLElement; private ringFg: SVGCircleElement; private downedHits: HTMLElement;
+  private downedWait: HTMLElement; private bleed: HTMLElement; private bleedBar: Bar;
+  private spectator: HTMLElement; private spectatorName: HTMLElement; private escaped: HTMLElement;
+  private abilities: HTMLElement; private abilityKeys: string[] = []; private abilityLabels: string[] = [];
+  private abilityEls: Array<{ root: HTMLElement; cd: Bar }> = [];
+  private promptValue: string | null = null;
+  // last values written (compare-first)
+  private tClosing: boolean | null = null;
+  private tSec = -1;
+  private flashOn: boolean | null = null;
+  private ring = -1;
+  private readonly ringSteps = Math.round(1 / H.ringQuantum);
+  private flashLit = -1;
+  private hitsDone = -1; private hitsNeeded = -1;
+  private waitSolo: boolean | null = null;
+  private revivingName: string | null = null;
+  private spectating: string | null = null;
+  private fpsShown = -1;
+  /** last objective lines (the camcorder OSD repeats them) */
+  lastObjective: readonly ObjectiveLine[] = [];
+  /** resolves the ping key label for the downed text (asked when the overlay appears, not every frame) */
+  pingKey: () => string = () => 'Q';
+
+  constructor() {
+    this.el = el('div.es-hud');
+    this.timerLabel = el('div.es-timer-label');
+    this.timerValue = el('div.es-timer-value');
+    this.fps = el('div.es-hud-fps', { hidden: true });
+    this.timer = el('div.es-hud-timer', null, this.timerLabel, this.timerValue, this.fps);
+    this.cells = Array.from({ length: H.flashCells }, () => el('i'));
+    this.flashOff = el('span.es-flash-off');
+    this.flash = el('div.es-flash', { title: t('ui.hud.flash') }, torchIcon(), el('div.es-cells', null, ...this.cells), this.flashOff);
+    const staminaFill = el('i');
+    this.staminaBar = new Bar(staminaFill, H.barQuantum);
+    this.stamina = el('div.es-stamina', { title: t('ui.hud.stamina') }, staminaFill);
+    const vitals = el('div.es-hud-vitals', null, this.flash, this.stamina);
+    this.carry = el('div.es-hud-carry', { 'aria-label': t('ui.hud.carrying') });
+    this.reticle = el('div.es-reticle');
+    this.promptKey = el('span.es-keycap');
+    this.promptText = el('span');
+    this.promptEl = el('div.es-prompt', { hidden: true }, this.promptKey, this.promptText);
+    this.revivingText = el('div');
+    const revivingFill = el('i');
+    this.revivingBar = new Bar(revivingFill, H.barQuantum);
+    this.reviving = el('div.es-reviving', { hidden: true }, this.revivingText, el('div.es-reviving-bar', null, revivingFill));
+    this.ringFg = svg('circle', { class: 'es-ring-fg', cx: 50, cy: 50, r: RING_R, 'stroke-dasharray': RING_C.toFixed(2), 'stroke-dashoffset': RING_C.toFixed(2), transform: 'rotate(-90 50 50)' });
+    const ring = svg('svg', { class: 'es-ring', viewBox: '0 0 100 100' }, svg('circle', { class: 'es-ring-bg', cx: 50, cy: 50, r: RING_R }), this.ringFg);
+    this.downedHits = el('div.es-downed-hits');
+    this.downedWait = el('div.es-downed-wait');
+    const bleedFill = el('i');
+    this.bleedBar = new Bar(bleedFill, H.barQuantum);
+    this.bleed = el('div.es-bleed', null, bleedFill);
+    this.downed = el('div.es-downed', { hidden: true }, el('div.es-downed-title', { text: t('ui.hud.downed.title') }), ring, this.downedHits, this.bleed, this.downedWait);
+    this.spectatorName = el('div.es-spectator-name');
+    this.spectator = el('div.es-spectator', { hidden: true }, el('div.es-spectator-tag', { text: t('ui.hud.spectator') }), this.spectatorName);
+    this.escaped = el('div.es-escaped', { hidden: true, text: t('ui.hud.escaped') });
+    this.abilities = el('div.es-abilities', { hidden: true });
+    this.el.append(this.downed, this.obj.el, this.timer, vitals, this.carry, this.reticle, this.promptEl, this.reviving, this.spectator, this.escaped, this.abilities);
+  }
+
+  update(m: HudModel): void {
+    this.lastObjective = m.objective;
+    this.obj.update(m.objective);
+    this.updateTimer(m);
+    this.updateVitals(m);
+    this.updateCarry(m.life === 'alive' ? m.carrying : NONE);
+    this.updateDowned(m);
+    this.updateReviving(m.reviving ?? null);
+    const spect = m.life === 'spectator' && !!m.spectating;
+    this.show(this.spectator, spect);
+    if (spect && m.spectating !== this.spectating) {
+      this.spectating = m.spectating!;
+      setText(this.spectatorName, t('ui.hud.spectating', { name: this.spectating }));
+    }
+    this.show(this.escaped, m.life === 'escaped');
+    this.updateAbilities(m.abilities ?? null);
+    setClass(this.reticle, 'is-hidden', m.life !== 'alive');
+    const showFps = m.fps !== null && m.fps !== undefined;
+    this.show(this.fps, showFps);
+    if (showFps) {
+      const f = Math.round(m.fps!);
+      if (f !== this.fpsShown) { this.fpsShown = f; setText(this.fps, t('ui.hud.fps', { fps: f })); }
+    }
+  }
+
+  prompt(text: string | null): void {
+    if (text === this.promptValue) return;
+    this.promptValue = text;
+    this.show(this.promptEl, !!text);
+    setClass(this.reticle, 'is-active', !!text);
+    if (!text) return;
+    const { key, rest } = splitPrompt(text);
+    this.show(this.promptKey, key !== null);
+    if (key !== null) setText(this.promptKey, key);
+    setText(this.promptText, rest);
+  }
+
+  private show(node: HTMLElement, on: boolean): boolean {
+    if (node.hidden === !on) return false;
+    node.hidden = !on;
+    return true;
+  }
+
+  private updateTimer(m: HudModel): void {
+    const closing = m.phase === 'closing' || m.phase === 'ended';
+    if (closing !== this.tClosing) {
+      this.tClosing = closing;
+      setClass(this.timer, 'is-closing', closing);
+      setText(this.timerLabel, closing ? t('ui.hud.closing') : t('ui.hud.closes_in'));
+    }
+    setClass(this.timer, 'is-warn', !closing && m.timeLeft < H.timerWarnBelowS);
+    const sec = closing ? 0 : wholeSeconds(m.timeLeft);
+    if (sec !== this.tSec) { this.tSec = sec; setText(this.timerValue, tapeCounter(sec)); }
+  }
+
+  private updateVitals(m: HudModel): void {
+    const survivor = m.role === 'survivor' && m.life === 'alive';
+    this.show(this.flash.parentElement as HTMLElement, survivor);
+    if (!survivor) return;
+    const lit = litCells(m.flashBattery, this.cells.length);
+    if (lit !== this.flashLit) this.flashLit = lightCells(this.cells, lit);
+    setClass(this.flash, 'is-low', m.flashBattery < TUNING.equipment.flashFlickerBelow);
+    setClass(this.flash, 'is-off', !m.flashlightOn);
+    if (m.flashlightOn !== this.flashOn) {
+      this.flashOn = m.flashlightOn;
+      setText(this.flashOff, m.flashlightOn ? '' : t('ui.hud.flash_off'));
+    }
+    setClass(this.stamina, 'is-full', m.stamina >= H.staminaHideAboveFull);
+    setClass(this.stamina, 'is-low', m.stamina < TUNING.player.staminaMinToRun);
+    this.staminaBar.set(m.stamina);
+  }
+
+  private updateCarry(labels: readonly string[]): void {
+    const prev = this.carryLabels;
+    let same = labels.length === prev.length;
+    for (let i = 0; same && i < labels.length; i++) same = labels[i] === prev[i];
+    if (same) return;
+    this.carryLabels = labels.slice();
+    this.carry.textContent = '';
+    for (const text of groupCarried(labels)) this.carry.append(el('div.es-chip', { text }));
+  }
+
+  private updateDowned(m: HudModel): void {
+    const d = m.life === 'downed' ? m.downed ?? null : null;
+    const appeared = this.show(this.downed, !!d) && !!d;
+    if (!d) return;
+    const ring = d.progress > 0 ? (d.progress < 1 ? Math.round(d.progress * this.ringSteps) : this.ringSteps) : 0;
+    if (ring !== this.ring) { this.ring = ring; setAttr(this.ringFg, 'stroke-dashoffset', (RING_C * (1 - ring / this.ringSteps)).toFixed(2)); }
+    const done = Math.min(d.needed, Math.floor(d.progress * d.needed + 1e-6));
+    if (done !== this.hitsDone || d.needed !== this.hitsNeeded) {
+      this.hitsDone = done; this.hitsNeeded = d.needed;
+      setText(this.downedHits, t('ui.hud.downed.hits', { done, needed: d.needed }));
+    }
+    this.bleedBar.set(d.bleedout);
+    const solo = !!d.solo;
+    if (appeared || solo !== this.waitSolo) {
+      this.waitSolo = solo;
+      setText(this.downedWait, solo ? t('ui.hud.downed.solo') : t('ui.hud.downed.wait', { key: this.pingKey() }));
+    }
+    this.show(this.downedHits, !solo);
+    this.show(this.bleed, !solo);
+  }
+
+  private updateReviving(r: { name: string; progress: number } | null): void {
+    this.show(this.reviving, !!r);
+    if (!r) return;
+    if (r.name !== this.revivingName) { this.revivingName = r.name; setText(this.revivingText, t('ui.hud.reviving', { name: r.name })); }
+    this.revivingBar.set(r.progress);
+  }
+
+  private updateAbilities(list: readonly AbilityModel[] | null): void {
+    this.show(this.abilities, !!list && list.length > 0);
+    if (!list) return;
+    let same = list.length === this.abilityKeys.length;
+    for (let i = 0; same && i < list.length; i++) same = list[i].key === this.abilityKeys[i] && list[i].label === this.abilityLabels[i];
+    if (!same) {
+      this.abilityKeys = list.map((a) => a.key);
+      this.abilityLabels = list.map((a) => a.label);
+      this.abilities.textContent = '';
+      this.abilityEls = list.map((a) => {
+        const cd = el('div.es-ability-cd');
+        const root = el('div.es-ability', null, cd, el('div.es-ability-key', { text: a.key }), el('div.es-ability-name', { text: a.label }));
+        this.abilities.append(root);
+        return { root, cd: new Bar(cd, H.abilityQuantum, 'Y') };
+      });
+    }
+    for (let i = 0; i < list.length; i++) {
+      const e = this.abilityEls[i];
+      setClass(e.root, 'is-ready', list[i].cooldown01 <= 0);
+      e.cd.set(list[i].cooldown01);
+    }
+  }
+}

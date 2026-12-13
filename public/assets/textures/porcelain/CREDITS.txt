@@ -1,0 +1,16 @@
+asset: ambientcg:Porcelain001
+page: https://ambientcg.com/a/Porcelain001
+download: https://ambientcg.com/get?file=Porcelain001_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: porcelain
+process: {}
+orm_sources: ao=white roughness=map metalness=white(scalar decides)
+hash: aa6e66fd241f4935
+file: color.ktx2 2737
+file: normal.ktx2 440644
+file: orm.ktx2 57943
+file: color_512.ktx2 990
+file: normal_512.ktx2 96806
+file: orm_512.ktx2 20126

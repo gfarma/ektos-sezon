@@ -1,0 +1,16 @@
+asset: ambientcg:Wallpaper002B
+page: https://ambientcg.com/a/Wallpaper002B
+download: https://ambientcg.com/get?file=Wallpaper002B_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: wallpaper_stained
+process: {"stripes":{"count":24,"contrast":0.07}}
+orm_sources: ao=white roughness=map metalness=white(scalar decides)
+hash: 714385774e7439eb
+file: color.ktx2 185629
+file: normal.ktx2 1133956
+file: orm.ktx2 141387
+file: color_512.ktx2 62660
+file: normal_512.ktx2 276258
+file: orm_512.ktx2 47857

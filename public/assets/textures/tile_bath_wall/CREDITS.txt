@@ -1,0 +1,16 @@
+asset: ambientcg:Tiles133C
+page: https://ambientcg.com/a/Tiles133C
+download: https://ambientcg.com/get?file=Tiles133C_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: tile_bath_wall
+process: {}
+orm_sources: ao=map roughness=map metalness=white(scalar decides)
+hash: 5a81df422941d537
+file: color.ktx2 194819
+file: normal.ktx2 722962
+file: orm.ktx2 209799
+file: color_512.ktx2 66278
+file: normal_512.ktx2 197774
+file: orm_512.ktx2 68870

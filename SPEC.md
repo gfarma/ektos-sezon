@@ -168,3 +168,49 @@ lights (`quality.lightPool`) reassigned to the nearest working fixtures each 0.2
 - Co-op: 4 Playwright pages joined through `?net=local`, positions of p2 seen by p3 within 0.5 m of p2's own after
   interpolation delay; a downed player revived by another; the round ends for all with the same outcome.
 - Zero console errors in solo and 4-player runs.
+
+---
+
+## Later milestones (design fixed now, built after M1)
+
+### M3 — Hunt mode
+- The monster player's `Intent` drives the monster entity (`MonsterSnap.controlledBy`), speeds × `monsters.json.<kind>.hunt.speedMult`;
+  the brain is bypassed. The catch is an `Action { a: 'ability', id: 'grab' }` that succeeds within `tuning.catch.rangeM`
+  with LOS (no auto-catch for a human hunter).
+- Abilities (`monsters.json.<kind>.hunt.abilities`, cooldowns/radii in a `hunt` block of tuning.json): `cut_lights`
+  (every fixture within R of the aim point dies for S seconds → light events), `slam_door` (nearest door in view slams
+  shut + loud noise), `lunge` (short burst of speed), plus the monster's signature (`bell` for the Clerk: the reception
+  bell rings and every survivor's flashlight flickers; `swap` for the Mannequins; `drip` for the Lady; `fake_ping`
+  for the Guest).
+- Hunter view: `setCameraMode('hunter')`, `PostChain.setHunterVision(true)`, noise events (`to: 'hunter'`) drawn as
+  expanding rings on `LAYER.HUNTER_ONLY` for `client.json` seconds; survivors' flashlights are visible.
+- Win: monster wins if all survivors are down/spectating or inside at closing; survivors win if ≥ 1 escapes.
+
+### M4 — Footage & progression
+- Host replay log at 10 Hz (`src/replay/log.ts`): compact frames of all players/monsters + door/light/item events,
+  kept for the whole round (≈ 330 s × 10 Hz × 5 entities — measure the bytes).
+- Clip scoring already runs in the Sim (`tuning.clips`); at `roundEnd` the host sends the top clips AND the replay
+  frames covering them (`t0−1 … t1+1`) in a `reel` event (reliable, chunked if large).
+- Debrief reel (`src/replay/reel.ts`): rebuild the level from the seed (cached from the round), place avatars/monster
+  from the frames, render from the clip owner's camcorder pose with the camcorder post chain, 3–5 clips in a row, all
+  clients in sync (host sends `reelStart` with a start time).
+- Points per player → `persist` progress; unlock screen spends them; outfits recolour `HumanoidView`; gear effects are
+  multipliers the Sim reads from the roster entry (`unlocks.json` gear `effects`).
+
+### M5 — Floors and monsters
+- Floors `rooms` (guest-room floor 2xx incl. 214), `basement` (kitchen, laundry, boiler room — concrete, pipes),
+  `pool` (indoor pool & spa: the basin is NOT walkable, water surface below y=0 behind an edge collider; changing
+  rooms, sauna), `penthouse` (suite). Each = zones + templates in floors.json + new kit pieces/props built by Blender.
+- Brains: `statue` (Mannequins: several bodies; move only when no survivor eye/flashlight frustum + LOS covers them;
+  reposition when unseen), `hunter` with `visibleTo: 'camcorder'` (Lady at the Pool: body on `LAYER.CAM_ONLY`, wet
+  footstep sounds and drip decals give her away), `mimic` (Guest in 214: copies a player's recent footsteps and door
+  use, sends fake pings, sometimes walks with the group rendered as an extra survivor avatar).
+
+### M6 — Story and endings
+- 30 notes in `src/config/notes.el.json` (architect-owned), placed by the generator per floor; picking one adds it to
+  the player's Αρχείο (localStorage). All 30 → the `finale` floor unlocks (reception at night, room 214 open; objective
+  from `notes.el.json.finale`; ending sequence text).
+- Per-round endings already in RoundResult.outcome; credits list every CC-BY asset.
+
+### M7 — Polish
+- Performance pass on the Low preset with the Intel iGPU, audio mix, balance from Sim bot rounds, connection errors.

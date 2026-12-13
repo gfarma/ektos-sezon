@@ -1,0 +1,16 @@
+asset: polyhaven:square_tiles
+page: https://polyhaven.com/a/square_tiles
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/square_tiles/square_tiles_diff_1k.jpg
+author: Charlotte Baglioni
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: tile_bath_floor
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: 75d7537b7b398a2e
+file: color.ktx2 214978
+file: normal.ktx2 853200
+file: orm.ktx2 152983
+file: color_512.ktx2 70086
+file: normal_512.ktx2 159343
+file: orm_512.ktx2 32279

@@ -1,0 +1,16 @@
+asset: polyhaven:poly_wool_herringbone
+page: https://polyhaven.com/a/poly_wool_herringbone
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/poly_wool_herringbone/poly_wool_herringbone_diff_1k.jpg
+author: colormass, Rico Cilliers
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: fabric_chair
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: dcb0f8cb4ff11163
+file: color.ktx2 216609
+file: normal.ktx2 1202935
+file: orm.ktx2 257930
+file: color_512.ktx2 70250
+file: normal_512.ktx2 269630
+file: orm_512.ktx2 80561

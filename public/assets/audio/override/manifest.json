@@ -1,0 +1,4 @@
+{
+  "_doc": "Ids listed here play files from this folder instead of the built-in ones. true -> <id>.ogg; a string or an array names the file(s). Static hosting cannot list a folder, so the list is required. Ambience beds can be replaced too: amb_rain, amb_sea, amb_wind, amb_hiss (looped, matched to the procedural bed RMS). Example: \"overrides\": { \"door_slam\": true, \"amb_rain\": \"rain_window.ogg\" }",
+  "overrides": {}
+}

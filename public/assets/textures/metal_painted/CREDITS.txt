@@ -1,0 +1,16 @@
+asset: ambientcg:PaintedMetal014
+page: https://ambientcg.com/a/PaintedMetal014
+download: https://ambientcg.com/get?file=PaintedMetal014_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: metal_painted
+process: {"modulate":{"saturation":0.45}}
+orm_sources: ao=map roughness=map metalness=map
+hash: 2d12be81135367d5
+file: color.ktx2 233884
+file: normal.ktx2 1302339
+file: orm.ktx2 252326
+file: color_512.ktx2 76893
+file: normal_512.ktx2 310344
+file: orm_512.ktx2 82840

@@ -1,0 +1,16 @@
+asset: polyhaven:floral_jacquard
+page: https://polyhaven.com/a/floral_jacquard
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/floral_jacquard/floral_jacquard_diff_1k.jpg
+author: colormass, Rico Cilliers
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: fabric_bed
+process: {"modulate":{"brightness":1.8}}
+orm_sources: ao=map roughness=map metalness=map
+hash: a7b82a22bbe0c251
+file: color.ktx2 223486
+file: normal.ktx2 1179830
+file: orm.ktx2 229362
+file: color_512.ktx2 71100
+file: normal_512.ktx2 282852
+file: orm_512.ktx2 74397

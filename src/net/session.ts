@@ -1,0 +1,869 @@
+// Sessions: solo, host and client behind ONE interface (docs/API.md).
+//
+//   HostCore (host/solo only) ── owns the Sim, the lobby, the fixed-step loop, routing ──┐
+//        ▲ links (one per player)                                                       │
+//        │  host's own client: an in-process link pair (createLinkPair), same codec,      │
+//        │  same messages as a remote player — one code path                             │
+//   ClientSession (every role) — what the game talks to: lobby(), on(), sendIntent() ... ┘
+//
+// Loop: a Ticker (Worker-driven where available) at hz × loopTicksPerStep; performance.now() accumulator; at most
+// net.json:maxCatchUpSteps sim steps per tick (the rest is dropped and counted). Snapshots at exactly snapshotHz on
+// average (RateDivider: 20 Hz at a 30 Hz sim alternates 1 and 2 steps) on 'unrel'; events on 'rel' honouring `to`
+// ('hunter' = the player whose role is 'monster').
+// Failure isolation: a Sim that throws aborts the round to the lobby (host gets error 'sim_failed'), it never freezes
+// the loop; a game handler that throws is logged and counted, and the other handlers and events still run.
+
+import { TUNING } from '../core/config';
+import { Emitter } from '../core/events';
+import { Rng, freshSeed } from '../core/rng';
+import type {
+  Action, AIMemory, FloorId, FullState, GameEvent, GameMode, Intent, LobbyState, MonsterKind, PlayerId, Role,
+  RosterEntry, RoundResult, RoundStart, SimHost, Snapshot,
+} from '../sim/types';
+import type { Sim } from '../sim/sim'; // type only: the runtime Sim is loaded lazily (see loadSimFactory)
+import { ClockSync } from './clock';
+import { decodeClient, decodeHost, encodeClient, encodeHost, wireBytes } from './codec';
+import {
+  CHANNEL, FLOORS, MODES, MONSTER_KINDS, NET, NetError, PROTOCOL_VERSION, sanitizeProfile,
+  type ClientMsg, type HostMsg, type NetErrorCode, type Profile,
+} from './protocol';
+import { makeRoomCode, normalizeRoomCode, roomLink, type RoomCode } from './roomcode';
+import { RateDivider, startTicker, type Ticker } from './ticker';
+import {
+  LocalTransport, RoomTakenError, conditionsFromUrl, createLinkPair,
+  type Link, type LinkCloseReason, type LinkConditions, type Transport, type TransportKind,
+} from './transport';
+
+export { NetError } from './protocol';
+export type { NetErrorCode, Profile } from './protocol';
+
+export type SessionEvents = {
+  lobby: LobbyState;
+  event: GameEvent;
+  snapshot: Snapshot;
+  error: { code: NetErrorCode; detail?: string };
+  closed: { reason: 'host_left' | 'kicked' | 'closed' | 'failed' };
+};
+
+/** The Sim as the session uses it (docs/API.md `class Sim`), structurally — so tests can pass a fake. */
+export interface SimLike {
+  step(dt: number): void;
+  applyIntent(pid: PlayerId, intent: Intent): void;
+  applyAction(pid: PlayerId, action: Action): void;
+  snapshot(): Snapshot;
+  fullState(): FullState;
+  drainEvents(): Array<{ to: 'all' | 'hunter' | PlayerId; ev: GameEvent }>;
+  playerLeft(pid: PlayerId): void;
+  readonly ended: boolean;
+  readonly result: RoundResult | null;
+}
+export type SimFactory = (opts: { start: RoundStart; host: SimHost }) => SimLike;
+
+export interface NetStats {
+  role: Session['role'];
+  transport: TransportKind;
+  roomId: string | null;
+  rttMs: number | null;
+  clockSamples: number;
+  snapshotsReceived: number;
+  snapshotSerialFirst: number;
+  snapshotSerialLast: number;
+  /** 1 − received / (last − first + 1) over this session's snapshot serials; null before 2 snapshots */
+  snapshotLoss: number | null;
+  staleSnapshots: number;
+  eventsReceived: number;
+  malformed: number;
+  /** session handlers ('lobby'/'event'/'snapshot'/...) that threw; each was logged with console.error */
+  handlerErrors: number;
+  joinMs: number | null;
+  unordered: boolean;
+  link: Record<string, unknown> | null;
+  host: HostStats | null;
+}
+export interface HostStats {
+  ticker: Ticker['kind'];
+  steps: number;
+  droppedSteps: number;
+  maxCatchUp: number;
+  snapshotsSent: number;
+  snapBytesLast: number;
+  snapBytesMax: number;
+  eventsSent: number;
+  /** Sim exceptions (each aborted the round to the lobby) */
+  simErrors: number;
+  players: number;
+  simTime: number;
+  malformed: number;
+}
+
+export interface Session {
+  readonly role: 'solo' | 'host' | 'client';
+  readonly localId: PlayerId;
+  lobby(): LobbyState;
+  on<K extends keyof SessionEvents>(type: K, fn: (p: SessionEvents[K]) => void): () => void;
+  sendIntent(i: Intent): void;
+  sendAction(a: Action): void;
+  setProfile(p: Profile): void;
+  setReady(ready: boolean): void;
+  hostSetup(p: Partial<Pick<LobbyState, 'mode' | 'floor' | 'monster' | 'monsterPlayer'>>): void;
+  /** host/solo: builds the Sim from a fresh seed, sends roundStart + full to every player, starts the loop */
+  hostStart(): void;
+  /** host/solo: ends/aborts the round; every player gets event {e:'phase', phase:'lobby'} then a lobby with ready=false */
+  hostReturnToLobby(): void;
+  joinLink(): string | null;
+  /** estimated host sim time now (s). Host/solo: exact. Client: ping/pong clock sync (median of the last N). */
+  serverTime(): number;
+  /** host/solo only: the running Sim — whatever SessionOptions.simFactory built (main.ts passes a real-Sim factory;
+   *  tests/sandbox pass FakeSim, which has no debug()/nav: callers duck-type with optional chaining) */
+  debugSim(): Sim | null;
+  close(): void;
+  // ── beyond docs/API.md ──
+  /** true while the host has a round running (or its debrief); a player who joined mid-round waits in the lobby */
+  inRound(): boolean;
+  netStats(): NetStats;
+}
+
+export interface SessionOptions {
+  /** 'peer' (default; '?net=local' in the URL switches to 'local'), 'local', or a Transport instance (tests) */
+  transport?: 'peer' | 'local' | Transport;
+  turn?: RTCIceServer[];
+  /** PeerJS broker override (self-hosted PeerServer, or tests); default = the PeerJS cloud broker */
+  broker?: { host: string; port: number; path?: string; secure?: boolean };
+  /** AI memory persistence; default persist/store.ts aiMemoryHost() if present, else memory only */
+  simHost?: SimHost;
+  /** default: `new Sim(...)` from src/sim/sim.ts */
+  simFactory?: SimFactory;
+  /** simulated latency/jitter/loss for the 'local' transport (default: ?netLatency/&netJitter/&netLoss) */
+  conditions?: LinkConditions;
+  /** loop driver; default 'worker' where Worker exists */
+  ticker?: 'worker' | 'interval';
+  /** createHostSession/joinSession: abort while connecting (the user backed out). The promise then rejects with
+   *  signal.reason (an AbortError DOMException by default), not a NetError, and nothing is left open. */
+  signal?: AbortSignal;
+}
+
+const DT = 1 / TUNING.sim.hz;
+const SNAP_RATIO = TUNING.net.snapshotHz / TUNING.sim.hz;
+const TIMEOUT_MS = TUNING.net.pingTimeoutS * 1000;
+const CHECK_MS = NET.heartbeatCheckS * 1000;
+
+// ───────────────────────────── lazy dependencies (written by other workstreams) ─────────────────────────────
+
+type SimModule = { Sim?: new (o: { start: RoundStart; host: SimHost }) => SimLike };
+type StoreModule = { aiMemoryHost?: () => SimHost };
+const simLoaders = import.meta.glob<SimModule>('../sim/sim.ts');
+const storeLoaders = import.meta.glob<StoreModule>('../persist/store.ts');
+
+export function memoryAIHost(): SimHost {
+  let mem: AIMemory = { hideKindUse: {}, zoneUse: {}, rounds: 0 };
+  return { loadAIMemory: () => JSON.parse(JSON.stringify(mem)) as AIMemory, saveAIMemory: (m) => { mem = JSON.parse(JSON.stringify(m)) as AIMemory; } };
+}
+
+async function loadSimFactory(): Promise<SimFactory | null> {
+  const load = Object.values(simLoaders)[0];
+  if (!load) return null;
+  try {
+    const m = await load();
+    const SimClass = m.Sim;
+    return SimClass ? (o) => new SimClass(o) : null;
+  } catch (e) {
+    console.error('[net] src/sim/sim.ts failed to load', e);
+    return null;
+  }
+}
+
+async function loadAIHost(): Promise<SimHost> {
+  const load = Object.values(storeLoaders)[0];
+  if (load) {
+    try { const m = await load(); if (m.aiMemoryHost) return m.aiMemoryHost(); } catch (e) { console.warn('[net] persist/store.ts failed to load; AI memory kept in memory only', e); }
+  }
+  return memoryAIHost();
+}
+
+// ───────────────────────────── host core ─────────────────────────────
+
+interface Slot {
+  id: PlayerId;
+  link: Link | null;
+  local: boolean;
+  profile: Profile;
+  ready: boolean;
+  role: Role;
+  connected: boolean;
+  inRound: boolean;
+  lastHeard: number;
+}
+
+class HostCore {
+  code: RoomCode | null = null;
+  transport: Transport | null = null;
+  sim: SimLike | null = null;
+  private slots: Slot[] = [];
+  private bySlotLink = new Map<Link, Slot>();
+  private pending = new Map<Link, number>();
+  private setupState: { mode: GameMode; floor: FloorId; monster: MonsterKind; monsterPlayer: PlayerId | 'random' } = { mode: 'coop', floor: 'lobby', monster: 'clerk', monsterPlayer: 'random' };
+  private simEnded = false;
+  private epoch = 0;
+  private steps = 0;
+  private acc = 0;
+  private snapRate = new RateDivider(SNAP_RATIO);
+  private snapSerial = 0;
+  private lastNow = performance.now();
+  private readonly t0 = performance.now();
+  private ticker: Ticker;
+  private closed = false;
+  private simFactory: SimFactory | null = null;
+  private simHost: SimHost | null = null;
+  private depsReady = false;
+  private startQueued = false;
+  readonly stats = { steps: 0, droppedSteps: 0, maxCatchUp: 0, snapshotsSent: 0, snapBytesLast: 0, snapBytesMax: 0, eventsSent: 0, simErrors: 0, malformed: 0 };
+  onError: (code: NetErrorCode, detail?: string) => void = () => {};
+  /** host's own session: the lobby right after every change (its loopback copy and 'lobby' event follow a microtask later) */
+  onLobby: (l: LobbyState) => void = () => {};
+
+  constructor(readonly solo: boolean, opts: SessionOptions) {
+    this.ticker = startTicker(1000 / (TUNING.sim.hz * NET.loopTicksPerStep), () => this.tick(), opts.ticker ?? 'worker');
+    const simF = opts.simFactory ? Promise.resolve(opts.simFactory) : loadSimFactory();
+    const host = opts.simHost ? Promise.resolve(opts.simHost) : loadAIHost();
+    void Promise.all([simF, host]).then(([f, h]) => {
+      this.simFactory = f;
+      this.simHost = h;
+      this.depsReady = true;
+      if (this.startQueued && !this.closed) { this.startQueued = false; this.start(); }
+    }, (e) => {
+      // loadSimFactory/loadAIHost catch their own errors; last resort: a queued start then reports 'sim_failed'
+      console.error('[net] loading the Sim or the AI memory host failed', e);
+      this.depsReady = true;
+      if (this.startQueued && !this.closed) { this.startQueued = false; this.start(); }
+    });
+  }
+
+  get tickerKind(): Ticker['kind'] { return this.ticker.kind; }
+
+  setCode(code: RoomCode): void { this.code = code; this.broadcastLobby(); }
+  get playerCount(): number { return this.slots.filter((s) => s.connected).length; }
+  get simTime(): number { return this.steps * DT; }
+
+  // ── clock ──
+  /** Host clock (s): continuous sim time during a round, wall time since creation in the lobby. */
+  clockS(now = performance.now()): number {
+    if (!this.sim) return (now - this.t0) / 1000;
+    if (this.simEnded) return this.steps * DT;
+    return this.steps * DT + Math.min(this.acc + (now - this.lastNow) / 1000, DT * NET.maxCatchUpSteps);
+  }
+
+  // ── links ──
+  addLocal(link: Link, profile: Profile): void {
+    const s: Slot = { id: 'p1', link, local: true, profile: sanitizeProfile(profile), ready: false, role: 'survivor', connected: true, inRound: false, lastHeard: performance.now() };
+    this.slots.push(s);
+    this.bySlotLink.set(link, s);
+    link.attach((_ch, d) => this.onMessage(link, d), () => {});
+  }
+
+  addLink(link: Link): void {
+    if (this.closed) { link.close(); return; }
+    this.pending.set(link, performance.now());
+    link.attach((_ch, d) => this.onMessage(link, d), (reason) => this.onLinkClosed(link, reason));
+  }
+
+  private send(link: Link, m: HostMsg): void { link.send(CHANNEL[m.t], encodeHost(m)); }
+
+  /** host's own ready/profile: applied at once, so host.lobby() is current when setReady/setProfile return */
+  setLocal(p: { ready?: boolean; profile?: Profile }): void {
+    const s = this.slots.find((x) => x.local);
+    if (!s) return;
+    if (p.ready !== undefined) s.ready = p.ready;
+    if (p.profile !== undefined) s.profile = sanitizeProfile(p.profile);
+    this.broadcastLobby();
+  }
+
+  private onMessage(link: Link, data: string): void {
+    const msg = decodeClient(data);
+    if (!msg) { this.stats.malformed++; return; }
+    const now = performance.now();
+    const slot = this.bySlotLink.get(link);
+    if (!slot) { if (msg.t === 'hello' && this.pending.has(link)) this.onHello(link, msg); return; }
+    slot.lastHeard = now;
+    switch (msg.t) {
+      case 'intent': if (this.sim && slot.inRound && !this.simEnded) this.sim.applyIntent(slot.id, msg.intent); break;
+      case 'action': if (this.sim && slot.inRound && !this.simEnded) this.sim.applyAction(slot.id, msg.action); break;
+      case 'ready': slot.ready = msg.ready; this.broadcastLobby(); break;
+      case 'profile': slot.profile = sanitizeProfile(msg.profile); this.broadcastLobby(); break;
+      case 'ping': this.send(link, { t: 'pong', c: msg.c, s: this.clockS(now), k: this.epoch }); break;
+      case 'leave': this.dropSlot(slot); break;
+      case 'hello': break;
+    }
+  }
+
+  private onHello(link: Link, msg: Extract<ClientMsg, { t: 'hello' }>): void {
+    this.pending.delete(link);
+    if (msg.version !== PROTOCOL_VERSION) { this.reject(link, 'version_mismatch'); return; }
+    const id = this.freeSlotId();
+    if (!id) { this.reject(link, 'room_full'); return; }
+    const s: Slot = { id, link, local: false, profile: sanitizeProfile(msg.profile), ready: false, role: 'survivor', connected: true, inRound: false, lastHeard: performance.now() };
+    this.slots.push(s);
+    this.slots.sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }));
+    this.bySlotLink.set(link, s);
+    this.send(link, { t: 'welcome', yourId: id, lobby: this.lobbyState(), version: PROTOCOL_VERSION, inRound: this.sim !== null, k: this.epoch });
+    this.broadcastLobby(s);
+  }
+
+  private reject(link: Link, code: NetErrorCode): void {
+    this.send(link, { t: 'reject', code });
+    setTimeout(() => link.close(), NET.rejectCloseDelayS * 1000);
+  }
+
+  /** Slots of players who left mid-round stay reserved (connected:false) until the round is over. */
+  private freeSlotId(): PlayerId | null {
+    for (let i = 1; i <= NET.maxPlayers; i++) {
+      const id = `p${i}`;
+      if (!this.slots.some((s) => s.id === id)) return id;
+    }
+    return null;
+  }
+
+  private onLinkClosed(link: Link, _reason: LinkCloseReason): void {
+    this.pending.delete(link);
+    const slot = this.bySlotLink.get(link);
+    if (slot) this.dropSlot(slot);
+  }
+
+  private dropSlot(slot: Slot): void {
+    if (!slot.connected || slot.local) return;
+    slot.connected = false;
+    const link = slot.link;
+    slot.link = null;
+    if (link) { this.bySlotLink.delete(link); link.close(); }
+    if (this.sim && slot.inRound) { if (!this.simEnded) this.sim.playerLeft(slot.id); } else this.slots = this.slots.filter((s) => s !== slot);
+    this.broadcastLobby();
+  }
+
+  // ── lobby ──
+  lobbyState(): LobbyState {
+    return {
+      code: this.code?.display ?? '',
+      players: this.slots.map((s) => ({ id: s.id, name: s.profile.name, outfit: s.profile.outfit, gear: [...s.profile.gear], role: s.role, ready: s.ready, connected: s.connected })),
+      ...this.setupState,
+      hostId: 'p1',
+    };
+  }
+
+  private broadcastLobby(except?: Slot): void {
+    const lobby = this.lobbyState();
+    const data = encodeHost({ t: 'lobby', lobby, inRound: this.sim !== null });
+    for (const s of this.slots) if (s !== except && s.connected && s.link) s.link.send('rel', data);
+    this.onLobby(lobby);
+  }
+
+  setup(p: Partial<Pick<LobbyState, 'mode' | 'floor' | 'monster' | 'monsterPlayer'>>): void {
+    const st = this.setupState;
+    if (p.mode !== undefined && MODES.includes(p.mode)) st.mode = p.mode;
+    if (p.floor !== undefined && FLOORS.includes(p.floor)) st.floor = p.floor;
+    if (p.monster !== undefined && MONSTER_KINDS.includes(p.monster)) st.monster = p.monster;
+    if (p.monsterPlayer !== undefined && (p.monsterPlayer === 'random' || /^p[1-9]$/.test(p.monsterPlayer))) st.monsterPlayer = p.monsterPlayer;
+    this.broadcastLobby();
+  }
+
+  // ── round ──
+  start(): void {
+    if (this.closed) return;
+    if (this.sim && !this.simEnded) { console.warn('[net] hostStart ignored: a round is running'); return; }
+    if (!this.depsReady) { this.startQueued = true; return; }
+    if (!this.simFactory || !this.simHost) { this.simFailed('no Sim implementation: src/sim/sim.ts (export class Sim) is missing or failed to load', null); return; }
+
+    const players = this.slots.filter((s) => s.connected);
+    const st = this.setupState;
+    let monsterId: PlayerId | null = null;
+    if (st.mode === 'hunt' && players.length > 0) {
+      monsterId = st.monsterPlayer !== 'random' && players.some((p) => p.id === st.monsterPlayer)
+        ? st.monsterPlayer
+        : new Rng(freshSeed()).pick(players).id;
+    }
+    const roster: RosterEntry[] = players.map((s) => ({ id: s.id, name: s.profile.name, outfit: s.profile.outfit, gear: [...s.profile.gear], role: s.id === monsterId ? 'monster' : 'survivor' }));
+    const start: RoundStart = { seed: freshSeed(), floor: st.floor, mode: st.mode, monster: st.monster, roster, solo: this.solo, durationSeconds: TUNING.round.durationSeconds };
+    let sim: SimLike, full: FullState, first: ReturnType<SimLike['drainEvents']>;
+    try {
+      sim = this.simFactory({ start, host: this.simHost });
+      full = sim.fullState();
+      first = sim.drainEvents();
+    } catch (e) {
+      this.simFailed('the Sim failed to start', e); // a finished previous round, if any, is closed with phase:lobby
+      return;
+    }
+    if (this.sim) this.resetToLobby(false); // the previous round's debrief ends silently: roundStart follows at once
+
+    this.sim = sim;
+    this.simEnded = false;
+    this.epoch++;
+    this.steps = 0;
+    this.acc = 0;
+    this.snapRate.reset();
+    this.lastNow = performance.now();
+    for (const s of this.slots) { s.inRound = s.connected; s.role = s.id === monsterId ? 'monster' : 'survivor'; }
+    this.broadcastLobby();
+
+    const batches = new Map<Slot, GameEvent[]>();
+    for (const s of this.slots) if (s.inRound) batches.set(s, [{ e: 'roundStart', start }, { e: 'full', state: full }]);
+    this.collect(first, batches);
+    try {
+      this.flush(batches);
+      this.sendSnapshot();
+    } catch (e) {
+      this.simFailed('the first snapshot or events could not be sent', e);
+    }
+  }
+
+  /** A Sim exception: log it, count it, tell the host's UI ('sim_failed'), and abort a running round to the lobby
+   *  (every player gets phase:lobby). The loop never keeps re-throwing on a broken Sim. */
+  private simFailed(what: string, e: unknown): void {
+    console.error(`[net] ${what}`, e);
+    this.stats.simErrors++;
+    const detail = e instanceof Error ? `${what}: ${e.message}` : what;
+    if (this.sim) this.resetToLobby(true); else this.broadcastLobby();
+    this.onError('sim_failed', detail);
+  }
+
+  returnToLobby(): void { this.resetToLobby(true); }
+
+  private resetToLobby(announce: boolean): void {
+    this.sim = null;
+    this.simEnded = false;
+    this.epoch++;
+    this.slots = this.slots.filter((s) => s.connected);
+    for (const s of this.slots) { s.ready = false; s.inRound = false; s.role = 'survivor'; }
+    if (announce) {
+      const ev = encodeHost({ t: 'ev', k: this.epoch, events: [{ e: 'phase', phase: 'lobby' }] });
+      for (const s of this.slots) s.link?.send('rel', ev);
+    }
+    this.broadcastLobby();
+  }
+
+  private tick(): void {
+    if (this.closed) return;
+    const now = performance.now();
+    const elapsed = Math.max(0, (now - this.lastNow) / 1000);
+    this.lastNow = now;
+    this.checkTimeouts(now);
+    const sim = this.sim;
+    if (!sim || this.simEnded) return;
+    this.acc += elapsed;
+    let n = 0;
+    let snapDue = false;
+    const batches = new Map<Slot, GameEvent[]>();
+    try {
+      while (this.acc >= DT && n < NET.maxCatchUpSteps) {
+        this.acc -= DT; // consumed before stepping: a step that throws is not retried forever
+        sim.step(DT);
+        this.steps++;
+        this.stats.steps++;
+        n++;
+        if (this.snapRate.step()) snapDue = true;
+        this.collect(sim.drainEvents(), batches);
+        if (sim.ended) break;
+      }
+      if (this.acc >= DT) { const drop = Math.floor(this.acc / DT); this.stats.droppedSteps += drop; this.acc -= drop * DT; }
+      if (n > this.stats.maxCatchUp) this.stats.maxCatchUp = n;
+      this.flush(batches);
+      if (snapDue || (sim.ended && n > 0)) this.sendSnapshot();
+    } catch (e) {
+      // events of the steps that did complete still go out, in order, before phase:lobby (unless encoding them
+      // was what threw: flush() drops each batch before encoding it, so nothing is sent twice)
+      try { this.flush(batches); } catch { /* a Sim event the codec cannot encode */ }
+      this.simFailed(`Sim threw at step ${this.steps + 1}`, e);
+      return;
+    }
+    if (sim.ended) { this.simEnded = true; this.broadcastLobby(); }
+  }
+
+  private recipients(to: 'all' | 'hunter' | PlayerId): Slot[] {
+    if (to === 'all') return this.slots.filter((s) => s.inRound && s.connected);
+    if (to === 'hunter') return this.slots.filter((s) => s.inRound && s.connected && s.role === 'monster');
+    return this.slots.filter((s) => s.id === to && s.inRound && s.connected);
+  }
+
+  private collect(drained: Array<{ to: 'all' | 'hunter' | PlayerId; ev: GameEvent }>, batches: Map<Slot, GameEvent[]>): void {
+    for (const { to, ev } of drained) {
+      if (ev.e === 'roundStart') continue; // the session sends roundStart itself, first, to everyone
+      for (const s of this.recipients(to)) {
+        let b = batches.get(s);
+        if (!b) { b = []; batches.set(s, b); }
+        b.push(ev);
+      }
+    }
+  }
+
+  private flush(batches: Map<Slot, GameEvent[]>): void {
+    for (const [s, events] of batches) {
+      batches.delete(s);
+      if (!s.link || events.length === 0) continue;
+      s.link.send('rel', encodeHost({ t: 'ev', k: this.epoch, events }));
+      this.stats.eventsSent += events.length;
+    }
+  }
+
+  private sendSnapshot(): void {
+    if (!this.sim) return;
+    const data = encodeHost({ t: 'snap', n: ++this.snapSerial, k: this.epoch, snap: this.sim.snapshot() });
+    const bytes = wireBytes(data);
+    this.stats.snapBytesLast = bytes;
+    if (bytes > this.stats.snapBytesMax) this.stats.snapBytesMax = bytes;
+    this.stats.snapshotsSent++;
+    for (const s of this.slots) if (s.inRound && s.connected && s.link) s.link.send('unrel', data);
+  }
+
+  private checkTimeouts(now: number): void {
+    for (const [link, since] of this.pending) {
+      if (now - since > NET.helloTimeoutS * 1000) { this.pending.delete(link); link.close(); }
+    }
+    for (const s of this.slots) {
+      if (!s.local && s.connected && now - s.lastHeard > TIMEOUT_MS - CHECK_MS) this.dropSlot(s);
+    }
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.ticker.stop();
+    const bye = encodeHost({ t: 'bye' });
+    const links = [...this.slots.filter((s) => s.connected && s.link && !s.local).map((s) => s.link!), ...this.pending.keys()];
+    for (const l of links) l.send('rel', bye);
+    const transport = this.transport;
+    setTimeout(() => { for (const l of links) l.close(); transport?.close(); }, NET.byeCloseDelayS * 1000);
+  }
+}
+
+// ───────────────────────────── client session (every role) ─────────────────────────────
+
+const isBrowser = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+
+class ClientSession implements Session {
+  localId: PlayerId = '';
+  private lobbyState: LobbyState = { code: '', players: [], mode: 'coop', floor: 'lobby', monster: 'clerk', monsterPlayer: 'random', hostId: 'p1' };
+  private roundActive = false;
+  private epoch = 0;
+  private em = new Emitter<SessionEvents>();
+  private clock = new ClockSync(NET.clockSamples);
+  private lastHeard = performance.now();
+  private lastPing = -Infinity;
+  private timer: ReturnType<typeof setInterval>;
+  private closedFlag = false;
+  private welcomed = false;
+  private lastTick = -1;
+  private latest: { time: number; recvMs: number } | null = null;
+  private joinWaiter: { resolve: () => void; reject: (e: Error) => void } | null = null;
+  private readonly onPageHide = () => this.close();
+  private readonly st = { snapshots: 0, snapFirst: -1, snapLast: -1, stale: 0, events: 0, malformed: 0, handlerErrors: 0, joinMs: null as number | null };
+
+  constructor(
+    readonly role: 'solo' | 'host' | 'client',
+    private link: Link,
+    private core: HostCore | null,
+    private transport: Transport | null,
+    public roomId: string | null,
+  ) {
+    link.attach((_ch, d) => this.onMessage(d), (reason) => this.onLinkClosed(reason));
+    this.timer = setInterval(() => this.heartbeat(), CHECK_MS);
+    if (isBrowser && role !== 'solo') window.addEventListener('pagehide', this.onPageHide);
+    if (core) {
+      this.localId = 'p1';
+      this.lobbyState = core.lobbyState();
+      this.welcomed = true;
+      core.onError = (code, detail) => this.em.emit('error', { code, detail });
+      core.onLobby = (l) => { this.lobbyState = l; };
+    }
+  }
+
+  // ── join handshake (remote clients) ──
+  join(profile: Profile, t0: number): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const to = setTimeout(() => this.failJoin(new NetError('timeout', `no welcome within ${NET.helloTimeoutS} s`)), NET.helloTimeoutS * 1000);
+      this.joinWaiter = {
+        resolve: () => { clearTimeout(to); this.st.joinMs = performance.now() - t0; resolve(); },
+        reject: (e) => { clearTimeout(to); reject(e); },
+      };
+      this.send({ t: 'hello', version: PROTOCOL_VERSION, profile });
+    });
+  }
+
+  /** joinSession's AbortSignal fired: stop waiting for welcome, close everything, reject with `reason`. */
+  cancelJoin(reason: Error): void { if (this.joinWaiter) this.failJoin(reason); else this.shutdown(); }
+
+  private failJoin(e: Error): void {
+    const w = this.joinWaiter;
+    this.joinWaiter = null;
+    this.shutdown();
+    w?.reject(e);
+  }
+
+  private send(m: ClientMsg): void { if (!this.closedFlag) this.link.send(CHANNEL[m.t], encodeClient(m)); }
+
+  private onMessage(data: string): void {
+    const m = decodeHost(data);
+    const now = performance.now();
+    if (!m) { this.st.malformed++; return; }
+    this.lastHeard = now;
+    switch (m.t) {
+      case 'welcome':
+        if (m.version !== PROTOCOL_VERSION) { this.failJoin(new NetError('version_mismatch', `host ${m.version}, here ${PROTOCOL_VERSION}`)); return; }
+        this.localId = m.yourId;
+        this.lobbyState = m.lobby;
+        this.roundActive = m.inRound;
+        this.epoch = m.k;
+        this.welcomed = true;
+        this.joinWaiter?.resolve();
+        this.joinWaiter = null;
+        this.em.emit('lobby', m.lobby);
+        this.ping(now);
+        return;
+      case 'lobby':
+        this.lobbyState = m.lobby;
+        this.roundActive = m.inRound;
+        this.em.emit('lobby', m.lobby);
+        return;
+      case 'ev':
+        if (m.k !== this.epoch) { this.epoch = m.k; this.lastTick = -1; this.latest = null; }
+        for (const ev of m.events) {
+          this.st.events++;
+          if (ev.e === 'roundStart') { this.roundActive = true; this.ping(now); } else if (ev.e === 'phase' && ev.phase === 'lobby') this.roundActive = false;
+          this.em.emit('event', ev);
+        }
+        return;
+      case 'snap':
+        if (m.k !== this.epoch || m.snap.tick <= this.lastTick) { this.st.stale++; return; }
+        this.lastTick = m.snap.tick;
+        this.st.snapshots++;
+        if (this.st.snapFirst < 0) this.st.snapFirst = m.n;
+        this.st.snapLast = m.n;
+        this.latest = { time: m.snap.time, recvMs: now };
+        this.em.emit('snapshot', m.snap);
+        return;
+      case 'pong':
+        this.clock.add(m.c, now, m.s, m.k);
+        return;
+      case 'reject':
+        if (this.joinWaiter) this.failJoin(new NetError(m.code));
+        else { this.em.emit('error', { code: m.code }); this.shutdown(); this.em.emit('closed', { reason: 'kicked' }); }
+        return;
+      case 'bye':
+        this.hostGone('host_left');
+        return;
+    }
+  }
+
+  private ping(now: number): void {
+    this.lastPing = now;
+    this.send({ t: 'ping', c: now });
+  }
+
+  private heartbeat(): void {
+    if (this.closedFlag) return;
+    const now = performance.now();
+    if (this.role === 'client' && now - this.lastHeard > TIMEOUT_MS - CHECK_MS) {
+      if (this.joinWaiter) this.failJoin(new NetError('timeout', 'host silent'));
+      else this.hostGone('host_left');
+      return;
+    }
+    if (now - this.lastPing >= NET.pingIntervalS * 1000 - 1) this.ping(now);
+  }
+
+  private onLinkClosed(reason: LinkCloseReason): void {
+    if (this.joinWaiter) { this.failJoin(new NetError(reason === 'failed' ? 'ice_failed' : 'host_left')); return; }
+    this.hostGone(reason === 'failed' ? 'failed' : 'host_left');
+  }
+
+  private hostGone(reason: 'host_left' | 'failed'): void {
+    if (this.closedFlag) return;
+    this.shutdown();
+    if (this.welcomed) this.em.emit('event', { e: 'hostLeft' });
+    this.em.emit('closed', { reason });
+  }
+
+  private shutdown(): void {
+    if (this.closedFlag) return;
+    this.closedFlag = true;
+    clearInterval(this.timer);
+    if (isBrowser) window.removeEventListener('pagehide', this.onPageHide);
+    this.link.close();
+    if (this.core) this.core.close();
+    else this.transport?.close();
+  }
+
+  /** host only: take the core's lobby right away (the loopback copy arrives a microtask later) */
+  adoptLobby(l: LobbyState): void { this.lobbyState = l; }
+
+  // ── Session ──
+  lobby(): LobbyState { return this.lobbyState; }
+  /** Each handler is isolated: one that throws is logged and counted (netStats().handlerErrors); the other handlers
+   *  and the rest of the same event batch still run, so state cannot silently diverge after one bad handler. */
+  on<K extends keyof SessionEvents>(type: K, fn: (p: SessionEvents[K]) => void): () => void {
+    return this.em.on(type, (p) => {
+      try { fn(p); } catch (e) { this.st.handlerErrors++; console.error(`[net] session '${String(type)}' handler threw`, e); }
+    });
+  }
+  sendIntent(i: Intent): void { this.send({ t: 'intent', intent: i }); }
+  sendAction(a: Action): void { this.send({ t: 'action', action: a }); }
+  setProfile(p: Profile): void { if (this.core) this.core.setLocal({ profile: p }); else this.send({ t: 'profile', profile: p }); }
+  setReady(ready: boolean): void { if (this.core) this.core.setLocal({ ready }); else this.send({ t: 'ready', ready }); }
+  hostSetup(p: Partial<Pick<LobbyState, 'mode' | 'floor' | 'monster' | 'monsterPlayer'>>): void {
+    if (this.core) this.core.setup(p); else console.warn('[net] hostSetup on a client session ignored');
+  }
+  hostStart(): void { if (this.core) this.core.start(); else console.warn('[net] hostStart on a client session ignored'); }
+  hostReturnToLobby(): void { if (this.core) this.core.returnToLobby(); else console.warn('[net] hostReturnToLobby on a client session ignored'); }
+  /** host only. Over the 'local' transport the link keeps ?net=local (and simulated-condition params) so a second tab
+   *  that opens it joins over BroadcastChannel, not the PeerJS broker. */
+  joinLink(): string | null {
+    if (this.role !== 'host' || !this.core?.code) return null;
+    return roomLink(this.core.code.id, undefined, this.core.transport?.kind === 'local' ? localLinkQuery() : '');
+  }
+
+  serverTime(): number {
+    const now = performance.now();
+    if (this.core) return this.core.clockS(now);
+    if (this.clock.currentEpoch === this.epoch) { const t = this.clock.hostTime(now); if (t !== null) return t; }
+    return this.latest ? this.latest.time + (now - this.latest.recvMs) / 1000 : 0;
+  }
+
+  debugSim(): Sim | null { return (this.core?.sim ?? null) as Sim | null; }
+  inRound(): boolean { return this.roundActive; }
+
+  close(): void {
+    if (this.closedFlag) return;
+    if (!this.core) this.send({ t: 'leave' });
+    const link = this.link;
+    const transport = this.transport;
+    this.closedFlag = true;
+    clearInterval(this.timer);
+    if (isBrowser) window.removeEventListener('pagehide', this.onPageHide);
+    if (this.core) { this.core.close(); link.close(); } else setTimeout(() => { link.close(); transport?.close(); }, NET.byeCloseDelayS * 1000);
+    this.em.emit('closed', { reason: 'closed' });
+  }
+
+  netStats(): NetStats {
+    const st = this.st;
+    const span = st.snapLast - st.snapFirst + 1;
+    const core = this.core;
+    return {
+      role: this.role,
+      transport: this.transport?.kind ?? this.core?.transport?.kind ?? 'loopback',
+      roomId: this.roomId,
+      rttMs: this.clock.rttMs(),
+      clockSamples: this.clock.samples,
+      snapshotsReceived: st.snapshots,
+      snapshotSerialFirst: st.snapFirst,
+      snapshotSerialLast: st.snapLast,
+      snapshotLoss: span >= 2 ? 1 - st.snapshots / span : null,
+      staleSnapshots: st.stale,
+      eventsReceived: st.events,
+      malformed: st.malformed,
+      handlerErrors: st.handlerErrors,
+      joinMs: st.joinMs,
+      unordered: this.link.unordered,
+      link: this.link.describe?.() ?? null,
+      host: core ? { ticker: core.tickerKind, ...core.stats, players: core.playerCount, simTime: core.simTime } : null,
+    };
+  }
+
+  /** ICE round trip of the underlying connection (PeerTransport), seconds. */
+  iceRtt(): Promise<number | null> { return this.link.iceRtt?.() ?? Promise.resolve(null); }
+}
+
+// ───────────────────────────── factories ─────────────────────────────
+
+function urlNet(): string | null {
+  return typeof location !== 'undefined' ? new URLSearchParams(location.search).get('net') : null;
+}
+
+/** Query for a join link over the 'local' transport: net=local plus this page's simulated-condition params. */
+function localLinkQuery(): string {
+  const out = new URLSearchParams({ net: 'local' });
+  if (typeof location !== 'undefined') {
+    const q = new URLSearchParams(location.search);
+    for (const k of ['netLatency', 'netJitter', 'netLoss']) { const v = q.get(k); if (v !== null) out.set(k, v); }
+  }
+  return out.toString();
+}
+
+function abortReason(signal: AbortSignal): Error {
+  const r: unknown = signal.reason;
+  return r instanceof Error ? r : new DOMException('aborted', 'AbortError');
+}
+
+/** p, unless `signal` fires first: then `cleanup` runs and the result rejects with the abort reason. */
+function abortable<T>(p: Promise<T>, signal: AbortSignal | undefined, cleanup: () => void): Promise<T> {
+  if (!signal) return p;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => { cleanup(); reject(abortReason(signal)); };
+    if (signal.aborted) { onAbort(); p.catch(() => {}); return; }
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v); },
+      (e: unknown) => { signal.removeEventListener('abort', onAbort); reject(e); },
+    );
+  });
+}
+
+async function makeTransport(opts: SessionOptions): Promise<Transport> {
+  const t = opts.transport ?? (urlNet() === 'local' ? 'local' : 'peer');
+  if (typeof t === 'object') return t;
+  if (t === 'local') return new LocalTransport(opts.conditions ?? conditionsFromUrl());
+  const { PeerTransport } = await import('./peer');
+  return new PeerTransport({ turn: opts.turn, broker: opts.broker });
+}
+
+function buildHost(role: 'solo' | 'host', profile: Profile, opts: SessionOptions): { core: HostCore; session: ClientSession } {
+  const core = new HostCore(role === 'solo', opts);
+  const [hostSide, clientSide] = createLinkPair('host', 'p1');
+  core.addLocal(hostSide, profile);
+  const session = new ClientSession(role, clientSide, core, null, null);
+  return { core, session };
+}
+
+export function createSoloSession(profile: Profile, opts: Pick<SessionOptions, 'simHost' | 'simFactory' | 'ticker'> = {}): Session {
+  return buildHost('solo', profile, opts).session;
+}
+
+export async function createHostSession(profile: Profile, opts: SessionOptions = {}): Promise<Session> {
+  if (opts.signal?.aborted) throw abortReason(opts.signal);
+  const transport = await makeTransport(opts);
+  const { core, session } = buildHost('host', profile, opts);
+  core.transport = transport;
+  if ('onBroker' in transport) {
+    (transport as { onBroker: ((up: boolean) => void) | null }).onBroker = (up) => { if (!up) core.onError('broker_unreachable', 'lost the broker; reconnecting (players in the room stay connected)'); };
+  }
+  for (let i = 0; i < NET.hostCodeRetries; i++) {
+    const code = makeRoomCode();
+    try {
+      await abortable(transport.listen(code.id, (link) => core.addLink(link)), opts.signal, () => session.close());
+      core.setCode(code);
+      session.roomId = code.id;
+      session.adoptLobby(core.lobbyState());
+      return session;
+    } catch (e) {
+      if (e instanceof RoomTakenError) continue;
+      session.close();
+      if (opts.signal?.aborted) throw abortReason(opts.signal);
+      throw e instanceof NetError ? e : new NetError('broker_unreachable', String(e));
+    }
+  }
+  session.close();
+  throw new NetError('broker_unreachable', `no free room id after ${NET.hostCodeRetries} tries`);
+}
+
+export async function joinSession(code: string, profile: Profile, opts: SessionOptions = {}): Promise<Session> {
+  const id = normalizeRoomCode(code);
+  if (!id) throw new NetError('room_not_found', `not a room code: ${code}`);
+  const t0 = performance.now();
+  if (opts.signal?.aborted) throw abortReason(opts.signal);
+  const transport = await makeTransport(opts);
+  let link: Link;
+  try {
+    link = await abortable(transport.connect(id), opts.signal, () => transport.close());
+  } catch (e) {
+    transport.close();
+    if (opts.signal?.aborted) throw abortReason(opts.signal);
+    throw e instanceof NetError ? e : new NetError('broker_unreachable', String(e));
+  }
+  const session = new ClientSession('client', link, null, transport, id);
+  await abortable(session.join(profile, t0), opts.signal, () => session.cancelJoin(abortReason(opts.signal!)));
+  return session;
+}

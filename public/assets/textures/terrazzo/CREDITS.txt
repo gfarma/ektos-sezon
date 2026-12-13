@@ -1,0 +1,16 @@
+asset: ambientcg:Terrazzo019M
+page: https://ambientcg.com/a/Terrazzo019M
+download: https://ambientcg.com/get?file=Terrazzo019M_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: terrazzo
+process: {"stains":{"seed":23,"cells":2,"coverage":0.3,"strength":0.12,"color":"#6a5a48","rim":0.2}}
+orm_sources: ao=white roughness=map metalness=white(scalar decides)
+hash: 3ff18dd30011a14e
+file: color.ktx2 216368
+file: normal.ktx2 514840
+file: orm.ktx2 166299
+file: color_512.ktx2 72433
+file: normal_512.ktx2 143507
+file: orm_512.ktx2 56176

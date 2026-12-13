@@ -1,0 +1,392 @@
+{
+  "_doc": "Sound bank + every audio feel number. sounds: id -> files (variants; string or {file, offset s, duration s, gain dB, filters}) or synth (procedural, params in synths) or bed (ambience bed built by Ambience, replaceable through the override seam), volume (linear), bus, ref/max (m), rolloff, model (PannerNode distanceModel), rate [min,max] random pitch, priority 0..10 (voice stealing), loop, loopAs (id played instead when this one-shot is asked to loop), noDuck (plays through duck()), compose (build variants from single hits). Files live in public/assets/audio/. Provenance of every file is in assets/sources (tools/fetch_audio.mjs downloads from them and writes docs/licenses/audio.md). Override seam: public/assets/audio/override/manifest.json names ids whose files in that folder replace the built-in ones.",
+
+  "engine": {
+    "baseDir": "assets/audio/",
+    "overrideDir": "assets/audio/override/",
+    "overrideManifest": "assets/audio/override/manifest.json",
+    "maxVoices": 24,
+    "loadConcurrency": 8,
+    "buses": { "master": 0.9, "sfx": 1.0, "ui": 0.55, "amb": 0.75, "music": 0.7 },
+    "_settingsCurve": "setBus(bus, v01) gain = mix level * v01^settingsCurve",
+    "settingsCurve": 2,
+    "busSmoothS": 0.05,
+    "volumeSmoothS": 0.03,
+    "occlusion": { "evalHz": 10, "cutoffHz": [18000, 2800, 1500, 900, 900], "dbPerOccluder": -6, "maxOccluders": 4, "smoothS": 0.08, "q": 0.707 },
+    "_edgeFadeFrom": "positional voices fade to silence between edgeFadeFrom*max and max; culled beyond max*cullHysteresis",
+    "edgeFadeFrom": 0.75,
+    "cullHysteresis": 1.1,
+    "stealFadeS": 0.05,
+    "_stealMargin": "a new voice steals the weakest only if its score (priority + audibility 0..1) beats it by this margin; virtual loops retry every virtualRetryS",
+    "stealMargin": 0.05,
+    "virtualRetryS": 0.25,
+    "duck": { "attackS": 0.015, "releaseS": 1.4, "floor": 0.0 },
+    "process": { "targetPeakDb": -1, "silenceDb": -30, "tailDb": -50, "preRollMs": 2, "fadeInMs": 1, "fadeOutMs": 15, "loopXfadeMs": 120 },
+    "panningModel": "HRTF",
+    "_safety": "soft clipper on the master output: linear below kneeDb, bends smoothly into ceilingDb (never above), inputs up to +rangeDb over full scale are shaped, louder ones sit at the ceiling. Safety net for voice pile-ups; inaudible in a normal mix",
+    "safety": { "kneeDb": -3, "ceilingDb": -0.3, "rangeDb": 24, "points": 8193 },
+    "_lateDropS": "a one-shot scheduled (when) more than lateDropS in the past is dropped, not started late; minLoopS: warn when a sound shorter than this is played as a loop without loopAs",
+    "lateDropS": 0.1,
+    "minLoopS": 1.0,
+    "minStopFadeS": 0.005,
+    "cleanupPadS": 0.1
+  },
+
+  "defaults": { "volume": 1, "bus": "sfx", "ref": 1.5, "max": 30, "rolloff": 1, "rate": [0.96, 1.04], "model": "inverse", "priority": 5 },
+
+  "required": [
+    "step_carpet", "step_tile", "step_concrete", "step_wood", "door_open", "door_close", "door_slam", "door_locked", "door_creak",
+    "slap", "pickup", "fuse_insert", "panel_on", "exit_open", "bell", "elevator_ding", "elevator_move", "knock", "clerk_step",
+    "clerk_hum", "clerk_spot", "catch_sting", "breath_hold", "breath_release", "heartbeat", "cam_on", "cam_off", "flash_click",
+    "ping", "ui_click", "ui_hover", "static_burst", "item_drop", "body_fall", "wardrobe_open", "wardrobe_close", "radio_static",
+    "whisper", "glass_crack", "mannequin_creak", "wet_step", "drip", "creak", "tick", "thunder", "fluo_buzz"
+  ],
+
+  "sounds": {
+    "step_carpet": {
+      "files": [
+        { "file": "step_carpet_1.ogg", "filters": [{ "type": "lowpass", "hz": 900 }] },
+        { "file": "step_carpet_2.ogg", "filters": [{ "type": "lowpass", "hz": 900 }] },
+        { "file": "step_carpet_3.ogg", "filters": [{ "type": "lowpass", "hz": 900 }] },
+        { "file": "step_carpet_4.ogg", "filters": [{ "type": "lowpass", "hz": 900 }] },
+        { "file": "step_carpet_5.ogg", "filters": [{ "type": "lowpass", "hz": 900 }] },
+        { "file": "step_carpet_6.ogg", "filters": [{ "type": "lowpass", "hz": 900 }] }
+      ],
+      "volume": 0.32, "ref": 1, "max": 16, "rolloff": 1.2, "rate": [0.9, 1.05], "priority": 4
+    },
+    "step_concrete": {
+      "files": ["step_concrete_1.ogg", "step_concrete_2.ogg", "step_concrete_3.ogg", "step_concrete_4.ogg", "step_concrete_5.ogg"],
+      "volume": 0.5, "ref": 1, "max": 22, "rolloff": 1.2, "rate": [0.92, 1.08], "priority": 4
+    },
+    "step_tile": {
+      "files": [
+        { "file": "step_tile_1.ogg", "silenceDb": -8, "filters": [{ "type": "highpass", "hz": 150 }] },
+        { "file": "step_tile_2.ogg", "offset": 0.075, "silenceDb": -8, "filters": [{ "type": "highpass", "hz": 150 }] },
+        { "file": "step_tile_3.ogg", "silenceDb": -8, "filters": [{ "type": "highpass", "hz": 150 }] },
+        { "file": "step_tile_4.ogg", "silenceDb": -8, "filters": [{ "type": "highpass", "hz": 150 }] },
+        { "file": "step_tile_5.ogg", "offset": 0, "duration": 0.2, "silenceDb": -8, "filters": [{ "type": "highpass", "hz": 150 }] },
+        { "file": "step_tile_6.ogg", "silenceDb": -8, "filters": [{ "type": "highpass", "hz": 150 }] }
+      ],
+      "volume": 0.45, "ref": 1, "max": 22, "rolloff": 1.2, "rate": [0.92, 1.08], "priority": 4
+    },
+    "step_wood": {
+      "files": ["step_wood_1.ogg", "step_wood_2.ogg", "step_wood_3.ogg", "step_wood_4.ogg", "step_wood_5.ogg", "step_wood_6.ogg"],
+      "volume": 0.5, "ref": 1, "max": 22, "rolloff": 1.2, "rate": [0.92, 1.08], "priority": 4
+    },
+    "clerk_step": {
+      "files": [
+        { "file": "clerk_step.ogg", "offset": 0.12, "duration": 0.42 },
+        { "file": "clerk_step.ogg", "offset": 0.62, "duration": 0.42 },
+        { "file": "clerk_step.ogg", "offset": 1.15, "duration": 0.42 },
+        { "file": "clerk_step.ogg", "offset": 1.65, "duration": 0.42 },
+        { "file": "clerk_step.ogg", "offset": 2.18, "duration": 0.42 },
+        { "file": "clerk_step.ogg", "offset": 2.72, "duration": 0.42 },
+        { "file": "clerk_step.ogg", "offset": 3.24, "duration": 0.24 }
+      ],
+      "volume": 0.9, "ref": 1.5, "max": 35, "rate": [0.84, 0.94], "priority": 8
+    },
+    "wet_step": { "files": ["wet_step_1.ogg", "wet_step_2.ogg", "wet_step_3.ogg"], "volume": 0.6, "ref": 1, "max": 20, "rate": [0.88, 1.0], "priority": 7 },
+
+    "door_open": { "files": ["door_open_1.ogg", "door_open_2.ogg", "door_open_3.ogg"], "volume": 0.8, "max": 28, "priority": 6 },
+    "door_close": { "files": ["door_close_1.ogg", "door_close_2.ogg", "door_close_3.ogg", "door_close_4.ogg"], "volume": 0.8, "max": 28, "priority": 6 },
+    "door_slam": { "files": ["door_slam_1.ogg", "door_slam_2.ogg", "door_slam_3.ogg", "door_slam_4.ogg"], "volume": 1.0, "ref": 2, "max": 45, "rate": [0.92, 1.04], "priority": 8 },
+    "door_locked": { "files": ["door_locked.ogg"], "volume": 0.75, "ref": 1, "max": 20, "rate": [0.94, 1.06], "priority": 6 },
+    "door_creak": { "files": ["door_creak_1.ogg", "door_creak_2.ogg"], "volume": 0.6, "max": 25, "rate": [0.85, 1.05], "priority": 5 },
+    "door_lock": { "files": ["door_lock.ogg"], "volume": 0.7, "ref": 1, "max": 20, "priority": 6 },
+    "door_unlock": { "files": ["door_unlock.ogg"], "volume": 0.7, "ref": 1, "max": 20, "priority": 6 },
+    "wardrobe_open": { "files": ["wardrobe_open_1.ogg", "wardrobe_open_2.ogg"], "volume": 0.7, "ref": 1, "max": 18, "rate": [0.9, 1.05], "priority": 5 },
+    "wardrobe_close": { "files": ["wardrobe_close_1.ogg", "wardrobe_close_2.ogg"], "volume": 0.7, "ref": 1, "max": 18, "priority": 5 },
+    "cloth": { "files": ["cloth_1.ogg", "cloth_2.ogg", "cloth_3.ogg", "cloth_4.ogg"], "volume": 0.5, "ref": 0.8, "max": 10, "priority": 4 },
+
+    "slap": { "files": ["slap_1.ogg", "slap_2.ogg", "slap_3.ogg", "slap_4.ogg"], "volume": 1.0, "ref": 1.5, "max": 40, "rate": [0.9, 1.12], "priority": 8 },
+    "body_fall": { "files": ["body_fall_1.ogg", "body_fall_2.ogg", "body_fall_3.ogg"], "volume": 1.0, "ref": 1.5, "max": 30, "rate": [0.85, 1.0], "priority": 8 },
+    "pickup": {
+      "files": ["pickup_1.ogg", "pickup_2.ogg", { "file": "pickup_3.ogg", "offset": 0, "duration": 0.25 }],
+      "volume": 0.6, "ref": 0.8, "max": 10, "priority": 5
+    },
+    "item_drop": { "files": ["item_drop_1.ogg", "item_drop_2.ogg", "item_drop_3.ogg"], "volume": 0.8, "ref": 1, "max": 25, "rate": [0.9, 1.1], "priority": 6 },
+    "fuse_insert": {
+      "files": ["fuse_insert_1.ogg", { "file": "fuse_insert_2.ogg", "offset": 0.07, "duration": 0.15 }, { "file": "fuse_insert_2.ogg", "offset": 0.24, "duration": 0.18 }, "fuse_insert_3.ogg"],
+      "volume": 0.8, "ref": 1, "max": 18, "priority": 6
+    },
+    "panel_on": { "files": ["panel_on_1.ogg", "panel_on_2.ogg"], "volume": 1.0, "ref": 2, "max": 40, "rate": [0.95, 1.02], "priority": 8 },
+    "exit_open": { "files": ["exit_open_1.ogg", "exit_open_2.ogg"], "volume": 1.0, "ref": 2, "max": 45, "rate": [0.95, 1.02], "priority": 8 },
+    "glass_crack": { "files": ["glass_crack_1.ogg", "glass_crack_2.ogg", "glass_crack_3.ogg"], "volume": 0.9, "ref": 1.5, "max": 30, "rate": [0.9, 1.05], "priority": 7 },
+
+    "bell": { "files": ["bell_1.wav", "bell_2.ogg", "bell_3.ogg"], "volume": 0.9, "ref": 2, "max": 40, "rate": [0.98, 1.02], "priority": 8 },
+    "elevator_ding": { "files": ["elevator_ding.ogg"], "volume": 0.9, "ref": 2, "max": 45, "rate": [0.99, 1.01], "priority": 8 },
+    "elevator_move": { "files": ["elevator_move.ogg"], "loop": true, "volume": 0.6, "ref": 2, "max": 30, "rate": [0.97, 1.0], "priority": 6 },
+    "knock": {
+      "files": ["knock_hit_1.ogg", "knock_hit_2.ogg", "knock_hit_3.ogg", "knock_hit_4.ogg", "knock_hit_5.ogg"],
+      "compose": { "variants": 5, "count": [2, 4], "gapS": [0.19, 0.33], "gainJitterDb": 3 },
+      "volume": 0.9, "ref": 1.5, "max": 30, "rate": [0.94, 1.04], "priority": 8
+    },
+    "creak": {
+      "files": [
+        { "file": "creak.ogg", "offset": 0.2, "duration": 1.6 },
+        { "file": "creak.ogg", "offset": 2.25, "duration": 0.45 },
+        { "file": "creak.ogg", "offset": 3.02, "duration": 0.55 },
+        { "file": "creak.ogg", "offset": 3.85, "duration": 1.4 }
+      ],
+      "bus": "amb", "volume": 0.5, "ref": 2, "max": 30, "rate": [0.8, 1.1], "priority": 2
+    },
+    "mannequin_creak": { "files": ["mannequin_creak_1.ogg", "mannequin_creak_2.ogg"], "volume": 0.8, "ref": 1, "max": 22, "rate": [0.85, 1.1], "priority": 7 },
+    "thunder": { "files": [{ "file": "thunder.ogg", "offset": 0.6, "duration": 3.9, "filters": [{ "type": "lowpass", "hz": 2500 }] }], "bus": "amb", "volume": 0.5, "rate": [0.85, 1.05], "priority": 3 },
+
+    "clerk_hum": { "synth": "clerk_hum", "synthVariants": 3, "volume": 0.6, "ref": 1.5, "max": 25, "rate": [0.98, 1.02], "priority": 7 },
+    "clerk_spot": { "synth": "clerk_spot", "synthVariants": 2, "bus": "music", "volume": 0.75, "rate": [0.97, 1.03], "priority": 9 },
+    "catch_sting": { "synth": "catch_sting", "synthVariants": 2, "bus": "music", "volume": 1.0, "rate": [0.98, 1.02], "priority": 10, "noDuck": true },
+    "whisper": { "synth": "whisper", "synthVariants": 4, "volume": 0.6, "ref": 1, "max": 12, "rate": [0.9, 1.1], "priority": 7 },
+    "heartbeat": {
+      "files": [{ "file": "heartbeat.flac", "offset": 0.12, "duration": 0.62 }],
+      "synth": "heartbeat",
+      "volume": 0.8, "rate": [0.98, 1.02], "priority": 9
+    },
+    "breath_hold": {
+      "files": [
+        { "file": "breath.ogg", "offset": 0.66, "duration": 0.55, "fadeInS": 0.12, "fadeOutS": 0.18, "filters": [{ "type": "highpass", "hz": 120 }] },
+        { "file": "breath.ogg", "offset": 1.82, "duration": 0.55, "fadeInS": 0.12, "fadeOutS": 0.18, "filters": [{ "type": "highpass", "hz": 120 }] }
+      ],
+      "synth": "breath_in",
+      "volume": 0.5, "ref": 0.6, "max": 8, "priority": 7
+    },
+    "breath_release": {
+      "files": [
+        { "file": "breath.ogg", "offset": 0.12, "duration": 0.55, "filters": [{ "type": "highpass", "hz": 120 }] },
+        { "file": "breath.ogg", "offset": 1.27, "duration": 0.55, "filters": [{ "type": "highpass", "hz": 120 }] },
+        { "file": "breath.ogg", "offset": 2.42, "duration": 0.6, "filters": [{ "type": "highpass", "hz": 120 }] }
+      ],
+      "synth": "breath_out",
+      "volume": 0.55, "ref": 0.6, "max": 8, "priority": 7
+    },
+
+    "cam_on": { "synth": "cam_on", "bus": "ui", "volume": 0.5, "rate": [1, 1], "priority": 9 },
+    "cam_off": { "synth": "cam_off", "bus": "ui", "volume": 0.5, "rate": [1, 1], "priority": 9 },
+    "flash_click": { "files": ["flash_click_1.wav", "flash_click_2.wav"], "volume": 0.6, "ref": 0.8, "max": 8, "rate": [0.95, 1.05], "priority": 5 },
+    "static_burst": { "synth": "static_burst", "synthVariants": 3, "volume": 0.7, "rate": [0.9, 1.1], "priority": 9 },
+    "radio_static": { "synth": "radio_static", "loop": true, "volume": 0.4, "ref": 1, "max": 15, "rate": [0.97, 1.03], "priority": 5 },
+    "ping": { "files": ["ping_1.ogg", "ping_2.ogg"], "bus": "ui", "volume": 0.6, "rate": [0.98, 1.02], "priority": 9 },
+    "ui_click": { "files": ["ui_click_1.ogg", "ui_click_2.ogg"], "bus": "ui", "volume": 0.5, "rate": [0.97, 1.03], "priority": 10 },
+    "ui_hover": { "files": ["ui_hover_1.ogg", "ui_hover_2.ogg"], "bus": "ui", "volume": 0.3, "rate": [0.97, 1.03], "priority": 10 },
+
+    "fluo_buzz": { "synth": "fluo_buzz", "synthVariants": 2, "loop": true, "bus": "amb", "volume": 0.35, "ref": 0.8, "max": 9, "rolloff": 1.4, "rate": [0.99, 1.01], "priority": 1 },
+    "tick": { "synth": "tick", "synthVariants": 4, "bus": "amb", "volume": 0.4, "ref": 1, "max": 15, "rate": [0.9, 1.1], "priority": 2 },
+    "drip": { "synth": "drip", "synthVariants": 3, "loopAs": "drip_loop", "bus": "amb", "volume": 0.5, "ref": 1, "max": 15, "rate": [0.9, 1.1], "priority": 2 },
+    "drip_loop": { "synth": "drip_loop", "synthVariants": 2, "loop": true, "volume": 0.5, "ref": 1, "max": 15, "rate": [0.95, 1.05], "priority": 7 },
+    "light_die": { "synth": "light_die", "synthVariants": 2, "volume": 0.7, "ref": 1.5, "max": 25, "priority": 6 },
+
+    "_beds": "ambience beds: Ambience synthesises them; a file named in the override manifest replaces one (looped, matched to the synth bed's RMS)",
+    "amb_rain": { "bed": "rain", "loop": true, "bus": "amb", "priority": 0 },
+    "amb_sea": { "bed": "sea", "loop": true, "bus": "amb", "priority": 0 },
+    "amb_wind": { "bed": "wind", "loop": true, "bus": "amb", "priority": 0 },
+    "amb_hiss": { "bed": "hiss", "loop": true, "bus": "sfx", "priority": 0 }
+  },
+
+  "synths": {
+    "heartbeat": { "gen": "heartbeat", "durS": 0.7, "lubHz": 48, "dubHz": 42, "dubGain": 0.6, "gapS": 0.28, "drop": 0.8, "dropS": 0.03, "attackS": 0.004, "decayS": 0.07 },
+    "breath_in": { "gen": "breath_noise", "durS": 0.45, "startHz": 900, "endHz": 2200, "q": 1.5, "shape": 0.7 },
+    "breath_out": { "gen": "breath_noise", "durS": 0.7, "startHz": 1600, "endHz": 600, "q": 1.2, "shape": 1.4 },
+    "static_burst": { "gen": "static_burst", "durS": 0.6, "hpHz": 700, "lpHz": 6500, "gateHz": 35, "gateJitter": [0.5, 1.5], "gateDepth": 0.7, "attackS": 0.003, "releaseS": 0.2 },
+    "radio_static": { "gen": "radio_static", "durS": 4, "hpHz": 350, "lpHz": 4200, "cracklesPerS": 25, "crackleGain": 0.6, "wobbleHz": 0.37, "wobbleDepth": 0.35, "xfadeS": 0.3 },
+    "whisper": {
+      "gen": "whisper", "durS": 2.6, "f1Hz": [320, 900], "f2Hz": [1100, 2600], "f2Gain": 0.7, "q": 7, "formantGlideS": 0.01387847, "envSmoothS": 0.00519791,
+      "syllableHz": 5.5, "syllableJitter": [0.6, 1.4], "pauseChance": 0.25, "ampJitter": 0.6,
+      "sibilance": 0.35, "sibilantHz": 5200, "sibilantQ": 2, "sibilantGain": 0.6, "sibilantFrom": 0.55, "fadeInS": 0.05, "fadeOutS": 0.25
+    },
+    "clerk_hum": { "gen": "clerk_hum", "durS": 3.4, "f0Hz": 104, "notesSemis": [0, 3, 2, -2], "detuneCents": 14, "vibratoHz": 5.2, "vibratoCents": 9, "voice2Gain": 0.6, "formantHz": 260, "formantQ": 3, "formant2Hz": 2100, "formant2Q": 4, "formant2Gain": 0.5, "fadeS": 0.35, "pulseWidth": 0.08 },
+    "clerk_spot": { "gen": "cluster", "durS": 1.8, "semis": [0, 1, 6, 11, 13], "baseHz": 110, "attackS": 0.06, "decayS": 0.9, "bend": -0.03, "lpStartHz": 600, "lpEndHz": 3800, "lpQ": 1.2, "subHz": 46, "subDrop": 0.3, "subAttackS": 0.005, "subDecayS": 0.5, "subGain": 0.6, "noiseGain": 0.25, "noiseEnvScale": 0.5, "fadeInS": 0.002, "fadeOutS": 0.08 },
+    "catch_sting": { "gen": "cluster", "durS": 1.6, "semis": [0, 1, 2, 13, 14, 25], "baseHz": 180, "attackS": 0.01, "decayS": 0.6, "bend": 0.12, "lpStartHz": 6000, "lpEndHz": 1200, "lpQ": 1.2, "subHz": 38, "subDrop": 0.3, "subAttackS": 0.005, "subDecayS": 0.7, "subGain": 0.9, "noiseGain": 0.8, "noiseEnvScale": 0.5, "fadeInS": 0.002, "fadeOutS": 0.08 },
+    "cam_on": { "gen": "beeps", "toneHz": [2093, 2794], "toneS": [0.06, 0.09], "toneAttackS": 0.003, "toneReleaseS": 0.006, "toneGain": 0.6, "gapS": 0.04, "whirrS": 0.35, "whirrAtS": 0.05, "whirrHz": 900, "whirrQ": 3, "whirrGain": 0.25, "whirrWobbleHz": 23, "whirrWobbleDepth": 0.3 },
+    "cam_off": { "gen": "beeps", "toneHz": [2794, 2093], "toneS": [0.05, 0.08], "toneAttackS": 0.003, "toneReleaseS": 0.006, "toneGain": 0.6, "gapS": 0.03, "whirrS": 0.25, "whirrAtS": 0.0, "whirrHz": 700, "whirrQ": 3, "whirrGain": 0.2, "whirrWobbleHz": 19, "whirrWobbleDepth": 0.3 },
+    "fluo_buzz": { "gen": "fluo_buzz", "durS": 3, "f0Hz": 100, "harmonics": [1, 0.6, 0.45, 0.25, 0.15, 0.1], "clip": 2.2, "cracklesPerS": 3, "crackleGain": 0.5, "crackleDecayS": 0.0041562413, "noiseGain": 0.015, "whineHz": 9400, "whineGain": 0.01, "xfadeS": 0.15 },
+    "tick": { "gen": "tick", "durS": 0.08, "freqHz": [1400, 3800], "decayS": 0.012, "q": 12, "exciteS": 0.0000625, "residualGain": 0.02, "residualDecayS": 0.002, "fadeOutS": 0.005 },
+    "drip": { "gen": "drip", "durS": 0.25, "startHz": [600, 1100], "sweep": 2.2, "sweepS": 0.035, "attackS": 0.001, "decayS": 0.06, "fadeOutS": 0.03 },
+    "drip_loop": {
+      "_doc": "seamless loop of single drops at random gaps (loop length = sum of the gaps, tails wrap around): the pool lady's presence",
+      "gen": "drip_loop", "durS": 9, "gapS": [0.3, 1.25], "gain": [0.4, 1.0], "doubleChance": 0.2, "doubleGapS": [0.05, 0.12], "doubleGain": 0.55,
+      "drop": { "durS": 0.25, "startHz": [600, 1100], "sweep": 2.2, "sweepS": 0.035, "attackS": 0.001, "decayS": 0.06, "fadeOutS": 0.03 }
+    },
+    "light_die": { "gen": "light_die", "durS": 0.9, "f0Hz": 100, "drive": 3, "h2": 0.5, "buzzGain": 0.6, "stutterHz": 14, "stutterChance": 0.5, "stutterLow": 0.1, "stutterJitter": [0.3, 1.3], "buzzDecayS": 0.35, "popDecayS": 0.01, "popGain": 1.0, "fadeInS": 0.001, "fadeOutS": 0.05 }
+  },
+
+  "ambience": {
+    "_doc": "Procedural beds (rain, sea, wind, drone, tape hiss) + random positional events (creak, tick, thunder, drip) + heartbeat at high tension. Gains are linear on the amb bus (drone on music). floors/zones/phases multiply layer levels.",
+    "seed": "ambience",
+    "lookaheadS": 0.3,
+    "tensionSmoothS": 1.2,
+    "_droneGlideS": "per-frame drone glide time constant; droneSnapS when setTension(t, immediate)",
+    "droneGlideS": 0.1,
+    "droneSnapS": 0.01,
+    "zoneSmoothS": 2.5,
+    "startFadeS": 3,
+    "stopFadeS": 1.5,
+    "floors": {
+      "lobby":     { "rain": 1.0, "sea": 0.8, "wind": 0.6, "creaksPerMin": 4, "ticksPerMin": 6, "thunderPerMin": 0.5, "dripsPerMin": 0 },
+      "rooms":     { "rain": 1.0, "sea": 1.0, "wind": 0.8, "creaksPerMin": 5, "ticksPerMin": 6, "thunderPerMin": 0.5, "dripsPerMin": 0 },
+      "basement":  { "rain": 0.15, "sea": 0.25, "wind": 0.15, "creaksPerMin": 3, "ticksPerMin": 10, "thunderPerMin": 0.2, "dripsPerMin": 8 },
+      "pool":      { "rain": 0.7, "sea": 0.6, "wind": 0.5, "creaksPerMin": 2, "ticksPerMin": 4, "thunderPerMin": 0.4, "dripsPerMin": 12 },
+      "penthouse": { "rain": 1.2, "sea": 0.9, "wind": 1.2, "creaksPerMin": 6, "ticksPerMin": 5, "thunderPerMin": 0.8, "dripsPerMin": 0 },
+      "finale":    { "rain": 1.0, "sea": 1.0, "wind": 1.0, "creaksPerMin": 8, "ticksPerMin": 8, "thunderPerMin": 0.8, "dripsPerMin": 4 }
+    },
+    "zones": {
+      "default":    { "rain": 1.0, "sea": 1.0, "wind": 1.0 },
+      "reception":  { "rain": 1.1, "sea": 0.9, "wind": 0.9 },
+      "corridor":   { "rain": 0.55, "sea": 0.45, "wind": 0.7 },
+      "guest_room": { "rain": 1.0, "sea": 1.15, "wind": 0.8 },
+      "bath":       { "rain": 0.6, "sea": 0.7, "wind": 0.5 },
+      "electrical": { "rain": 0.25, "sea": 0.2, "wind": 0.3 },
+      "void":       { "rain": 1.2, "sea": 1.2, "wind": 1.2 }
+    },
+    "phases": {
+      "lobby":   { "level": 0, "droneFloor": 0, "tensionScale": 0, "eventMul": 0 },
+      "loading": { "level": 0, "droneFloor": 0, "tensionScale": 0, "eventMul": 0 },
+      "arrival": { "level": 1, "droneFloor": 0, "tensionScale": 0.4, "eventMul": 0.6 },
+      "play":    { "level": 1, "droneFloor": 0.05, "tensionScale": 1, "eventMul": 1 },
+      "escape":  { "level": 1, "droneFloor": 0.35, "tensionScale": 1, "eventMul": 1.3 },
+      "closing": { "level": 1, "droneFloor": 0.75, "tensionScale": 1, "eventMul": 2.2 },
+      "ended":   { "level": 0, "droneFloor": 0, "tensionScale": 0, "eventMul": 0 }
+    },
+    "rain": { "id": "amb_rain", "gain": 0.16, "loopS": 7, "bedGain": 0.6, "dropsPerS": 18, "dropHz": [2500, 7000], "dropDecayS": 0.004, "dropTailDecays": 6, "dropExciteS": 0.0000417, "dropQ": 4, "xfadeS": 0.4, "hpHz": 300, "lpHz": 5000, "gustS": [5, 12], "gustDepth": 0.35 },
+    "sea":  { "id": "amb_sea", "gain": 0.3, "loopS": 9, "xfadeS": 0.5, "lpMinHz": 140, "lpMaxHz": 750, "swellS": [7, 12], "riseFrac": 0.4, "floor": 0.2, "peak": [0.7, 1.0] },
+    "wind": { "id": "amb_wind", "gain": 0.45, "loopS": 8, "xfadeS": 0.5, "bpMinHz": 220, "bpMaxHz": 950, "q": 1.6, "changeS": [2.5, 7], "floor": 0.3 },
+    "drone": {
+      "gain": 0.12, "baseHz": 55,
+      "voices": [{ "type": "sawtooth", "cents": -9 }, { "type": "sine", "cents": 0 }, { "type": "sawtooth", "cents": 7 }, { "type": "triangle", "cents": 1207 }],
+      "lpMinHz": 110, "lpMaxHz": 1100, "noiseGain": 0.35, "noiseBpHz": 140, "noiseQ": 0.8, "curve": 1.7, "wobbleHz": 0.11, "wobbleCents": 6, "loopS": 6, "xfadeS": 0.4
+    },
+    "hiss": { "id": "amb_hiss", "gain": 0.035, "loopS": 3, "xfadeS": 0.2, "hpHz": 2500, "lpHz": 11000, "fadeS": 0.2 },
+    "heartbeat": { "id": "heartbeat", "threshold": 0.62, "bpm": [64, 132], "volume": [0.25, 0.9] },
+    "events": {
+      "creak":   { "id": "creak",   "perMinKey": "creaksPerMin",  "dist": [3, 12],  "height": [0.5, 2.6], "volume": [0.35, 0.9], "tensionMul": 1.5 },
+      "tick":    { "id": "tick",    "perMinKey": "ticksPerMin",   "dist": [1.2, 7], "height": [0.2, 2.7], "volume": [0.3, 0.8],  "tensionMul": 0.5 },
+      "thunder": { "id": "thunder", "perMinKey": "thunderPerMin", "dist": [0, 0],   "height": [0, 0],     "volume": [0.35, 0.8], "tensionMul": 0 },
+      "drip":    { "id": "drip",    "perMinKey": "dripsPerMin",   "dist": [1.5, 8], "height": [0.0, 0.1], "volume": [0.3, 0.7],  "tensionMul": 0 }
+    },
+    "hush": { "level": 0.05, "attackS": 1.0, "releaseS": 3.5 },
+    "buzz": { "id": "fluo_buzz", "volume": 0.5 }
+  },
+
+  "sources": {
+    "kenney_rpg": { "title": "50 RPG sound effects", "author": "Kenney (www.kenney.nl)", "license": "CC0 1.0", "page": "https://opengameart.org/content/50-rpg-sound-effects", "url": "https://opengameart.org/sites/default/files/RPGsounds_Kenney.zip", "licenseFile": "license.txt" },
+    "kenney_interface": { "title": "Interface Sounds", "author": "Kenney (www.kenney.nl)", "license": "CC0 1.0", "page": "https://opengameart.org/content/interface-sounds", "url": "https://opengameart.org/sites/default/files/kenney_interfaceSounds.zip", "licenseFile": "License.txt" },
+    "kenney_ui": { "title": "51 UI sound effects (buttons, switches and clicks)", "author": "Kenney (www.kenney.nl)", "license": "CC0 1.0", "page": "https://opengameart.org/content/51-ui-sound-effects-buttons-switches-and-clicks", "url": "https://opengameart.org/sites/default/files/UI_SFX_Set.zip", "licenseFile": null },
+    "rubberduck_100": { "title": "100 CC0 SFX", "author": "rubberduck", "license": "CC0 1.0", "page": "https://opengameart.org/content/100-cc0-sfx", "url": "https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip", "licenseFile": null },
+    "rubberduck_100v2": { "title": "100 CC0 SFX #2", "author": "rubberduck", "license": "CC0 1.0", "page": "https://opengameart.org/content/100-cc0-sfx-2", "url": "https://opengameart.org/sites/default/files/sfx_100_v2.zip", "licenseFile": null },
+    "rubberduck_woodmetal": { "title": "100 CC0 metal and wood SFX", "author": "rubberduck", "license": "CC0 1.0", "page": "https://opengameart.org/content/100-cc0-metal-and-wood-sfx", "url": "https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip", "licenseFile": null },
+    "rubberduck_bfh": { "title": "75 CC0 breaking / falling / hit sfx", "author": "rubberduck", "license": "CC0 1.0", "page": "https://opengameart.org/content/75-cc0-breaking-falling-hit-sfx", "url": "https://opengameart.org/sites/default/files/sfx_breaking_and_falling.zip", "licenseFile": null },
+    "coughe_doorlock": { "title": "Door Lock Sounds", "author": "Cough-E", "license": "CC0 1.0", "page": "https://opengameart.org/content/door-lock-sounds", "url": "https://opengameart.org/sites/default/files/DoorLockSounds.zip", "licenseFile": null },
+    "starninjas_ding": { "title": "4 Metal Dings/Rings", "author": "StarNinjas", "license": "CC0 1.0", "page": "https://opengameart.org/content/4-metal-dingsrings", "url": "https://opengameart.org/sites/default/files/ding_-_starninjas.zip", "licenseFile": null },
+    "starninjas_door": { "title": "4 Door Closes", "author": "StarNinjas", "license": "CC0 1.0", "page": "https://opengameart.org/content/4-door-closes", "url": "https://opengameart.org/sites/default/files/door_close_-_starninjas.zip", "licenseFile": null },
+    "antumdeluge_thwack": { "title": "Thwack Sounds", "author": "AntumDeluge (Jordan Irwin)", "license": "CC0 1.0", "page": "https://opengameart.org/content/thwack-sounds", "url": "https://opengameart.org/sites/default/files/thwack-1.0.zip", "licenseFile": "LICENSE.txt" },
+    "tinyworlds_steps": { "title": "Different steps on wood, stone, leaves, gravel and mud", "author": "TinyWorlds", "license": "CC0 1.0", "page": "https://opengameart.org/content/different-steps-on-wood-stone-leaves-gravel-and-mud", "url": "https://opengameart.org/sites/default/files/%5Bkdd%5DDifferentSteps_0.zip", "licenseFile": null },
+    "gboxmikefozzy_steps": { "title": "Footsteps", "author": "GboxMikeFozzy", "license": "CC0 1.0", "page": "https://opengameart.org/content/footsteps-0", "url": "https://opengameart.org/sites/default/files/", "licenseFile": null },
+    "mikeask_woodsteps": { "title": "Steps in wood floor", "author": "mikeask", "license": "CC0 1.0", "page": "https://opengameart.org/content/steps-in-wood-floor", "url": "https://opengameart.org/sites/default/files/", "licenseFile": null },
+    "mikeask_breathing": { "title": "Breathing Tired", "author": "mikeask", "license": "CC0 1.0", "page": "https://opengameart.org/content/breathing-tired", "url": "https://opengameart.org/sites/default/files/", "licenseFile": null },
+    "independentnu_heartbeat": { "title": "Heartbeat (single sound)", "author": "Independent.nu", "license": "CC0 1.0", "page": "https://opengameart.org/content/heartbeat-single-sound", "url": "https://opengameart.org/sites/default/files/", "licenseFile": null },
+    "antumdeluge_tree": { "title": "Tree Creaking", "author": "AntumDeluge", "license": "CC0 1.0", "page": "https://opengameart.org/content/tree-creaking", "url": "https://opengameart.org/sites/default/files/", "licenseFile": null },
+    "fvcalderan_elevator": { "title": "Elevator ding", "author": "fvcalderan", "license": "CC0 1.0", "page": "https://opengameart.org/content/elevator-ding", "url": "https://opengameart.org/sites/default/files/", "licenseFile": null },
+    "pwl_bells": { "title": "Bell dings/chimes", "author": "PWL", "license": "CC0 1.0", "page": "https://opengameart.org/content/bell-dingschimes", "url": "https://opengameart.org/sites/default/files/", "licenseFile": null }
+  },
+
+  "_assets": "file in public/assets/audio -> source id + path inside the zip (zip sources) or file name under the source url (direct files)",
+  "assets": {
+    "step_carpet_1.ogg": { "src": "kenney_rpg", "path": "OGG/footstep02.ogg" },
+    "step_carpet_2.ogg": { "src": "kenney_rpg", "path": "OGG/footstep04.ogg" },
+    "step_carpet_3.ogg": { "src": "kenney_rpg", "path": "OGG/footstep06.ogg" },
+    "step_carpet_4.ogg": { "src": "kenney_rpg", "path": "OGG/footstep09.ogg" },
+    "step_carpet_5.ogg": { "src": "kenney_rpg", "path": "OGG/footstep05.ogg" },
+    "step_carpet_6.ogg": { "src": "kenney_rpg", "path": "OGG/footstep00.ogg" },
+    "step_concrete_1.ogg": { "src": "kenney_rpg", "path": "OGG/footstep01.ogg" },
+    "step_concrete_2.ogg": { "src": "kenney_rpg", "path": "OGG/footstep03.ogg" },
+    "step_concrete_3.ogg": { "src": "kenney_rpg", "path": "OGG/footstep07.ogg" },
+    "step_concrete_4.ogg": { "src": "kenney_rpg", "path": "OGG/footstep08.ogg" },
+    "step_concrete_5.ogg": { "src": "tinyworlds_steps", "path": "stone01.ogg" },
+    "step_tile_1.ogg": { "src": "gboxmikefozzy_steps", "path": "01-footstep.ogg" },
+    "step_tile_2.ogg": { "src": "gboxmikefozzy_steps", "path": "02-footstep.ogg" },
+    "step_tile_3.ogg": { "src": "gboxmikefozzy_steps", "path": "03-footstep.ogg" },
+    "step_tile_4.ogg": { "src": "gboxmikefozzy_steps", "path": "04-footstep.ogg" },
+    "step_tile_5.ogg": { "src": "gboxmikefozzy_steps", "path": "05-footstep.ogg" },
+    "step_tile_6.ogg": { "src": "gboxmikefozzy_steps", "path": "06-footstep.ogg" },
+    "step_wood_1.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_footstep_wood_01.ogg" },
+    "step_wood_2.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_footstep_wood_02.ogg" },
+    "step_wood_3.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_footstep_wood_03.ogg" },
+    "step_wood_4.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_footstep_wood_04.ogg" },
+    "step_wood_5.ogg": { "src": "tinyworlds_steps", "path": "wood01.ogg" },
+    "step_wood_6.ogg": { "src": "tinyworlds_steps", "path": "wood03.ogg" },
+    "clerk_step.ogg": { "src": "mikeask_woodsteps", "path": "steps%20in%20wood%20floor.ogg" },
+    "wet_step_1.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_footstep_wet_01.ogg" },
+    "wet_step_2.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_footstep_wet_02.ogg" },
+    "wet_step_3.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_footstep_wet_03.ogg" },
+    "door_open_1.ogg": { "src": "kenney_rpg", "path": "OGG/doorOpen_1.ogg" },
+    "door_open_2.ogg": { "src": "kenney_rpg", "path": "OGG/doorOpen_2.ogg" },
+    "door_open_3.ogg": { "src": "rubberduck_woodmetal", "path": "door_open_01.ogg" },
+    "door_close_1.ogg": { "src": "kenney_rpg", "path": "OGG/doorClose_1.ogg" },
+    "door_close_2.ogg": { "src": "kenney_rpg", "path": "OGG/doorClose_2.ogg" },
+    "door_close_3.ogg": { "src": "kenney_rpg", "path": "OGG/doorClose_3.ogg" },
+    "door_close_4.ogg": { "src": "kenney_rpg", "path": "OGG/doorClose_4.ogg" },
+    "door_slam_1.ogg": { "src": "rubberduck_100", "path": "slam_01.ogg" },
+    "door_slam_2.ogg": { "src": "rubberduck_100", "path": "slam_05.ogg" },
+    "door_slam_3.ogg": { "src": "rubberduck_100", "path": "slam_06.ogg" },
+    "door_slam_4.ogg": { "src": "starninjas_door", "path": "door.2.ogg" },
+    "door_locked.ogg": { "src": "coughe_doorlock", "path": "DoorLockSounds/LockedDoorHandleJiggle.ogg" },
+    "door_creak_1.ogg": { "src": "kenney_rpg", "path": "OGG/creak1.ogg" },
+    "door_creak_2.ogg": { "src": "kenney_rpg", "path": "OGG/creak2.ogg" },
+    "door_lock.ogg": { "src": "coughe_doorlock", "path": "DoorLockSounds/DoorLock.ogg" },
+    "door_unlock.ogg": { "src": "coughe_doorlock", "path": "DoorLockSounds/UnlockDoor.ogg" },
+    "wardrobe_open_1.ogg": { "src": "rubberduck_100", "path": "wooded_box_open.ogg" },
+    "wardrobe_open_2.ogg": { "src": "rubberduck_woodmetal", "path": "wood_squeak_02.ogg" },
+    "wardrobe_close_1.ogg": { "src": "rubberduck_woodmetal", "path": "wood_close_01.ogg" },
+    "wardrobe_close_2.ogg": { "src": "rubberduck_woodmetal", "path": "wood_close_02.ogg" },
+    "cloth_1.ogg": { "src": "kenney_rpg", "path": "OGG/cloth1.ogg" },
+    "cloth_2.ogg": { "src": "kenney_rpg", "path": "OGG/cloth2.ogg" },
+    "cloth_3.ogg": { "src": "kenney_rpg", "path": "OGG/cloth3.ogg" },
+    "cloth_4.ogg": { "src": "kenney_rpg", "path": "OGG/cloth4.ogg" },
+    "slap_1.ogg": { "src": "antumdeluge_thwack", "path": "Vorbis/thwack-01.oga" },
+    "slap_2.ogg": { "src": "antumdeluge_thwack", "path": "Vorbis/thwack-04.oga" },
+    "slap_3.ogg": { "src": "antumdeluge_thwack", "path": "Vorbis/thwack-06.oga" },
+    "slap_4.ogg": { "src": "antumdeluge_thwack", "path": "Vorbis/thwack-10.oga" },
+    "body_fall_1.ogg": { "src": "rubberduck_bfh", "path": "bfh1_hit_02.ogg" },
+    "body_fall_2.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_wood_hit_01.ogg" },
+    "body_fall_3.ogg": { "src": "rubberduck_woodmetal", "path": "wood_hit_07.ogg" },
+    "pickup_1.ogg": { "src": "kenney_rpg", "path": "OGG/handleSmallLeather.ogg" },
+    "pickup_2.ogg": { "src": "kenney_rpg", "path": "OGG/handleSmallLeather2.ogg" },
+    "pickup_3.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_items_01.ogg" },
+    "item_drop_1.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_hit_02.ogg" },
+    "item_drop_2.ogg": { "src": "rubberduck_bfh", "path": "bfh1_wood_hit_03.ogg" },
+    "item_drop_3.ogg": { "src": "rubberduck_bfh", "path": "bfh1_metal_hit_05.ogg" },
+    "fuse_insert_1.ogg": { "src": "kenney_rpg", "path": "OGG/metalLatch.ogg" },
+    "fuse_insert_2.ogg": { "src": "kenney_rpg", "path": "OGG/metalClick.ogg" },
+    "fuse_insert_3.ogg": { "src": "rubberduck_100", "path": "switch_01.ogg" },
+    "panel_on_1.ogg": { "src": "rubberduck_100", "path": "switch_02.ogg" },
+    "panel_on_2.ogg": { "src": "rubberduck_woodmetal", "path": "metal_close_01.ogg" },
+    "exit_open_1.ogg": { "src": "rubberduck_woodmetal", "path": "lock_open_01.ogg" },
+    "exit_open_2.ogg": { "src": "rubberduck_woodmetal", "path": "metal_open_01.ogg" },
+    "glass_crack_1.ogg": { "src": "rubberduck_bfh", "path": "bfh1_glass_hit_01.ogg" },
+    "glass_crack_2.ogg": { "src": "rubberduck_bfh", "path": "bfh1_glass_hit_02.ogg" },
+    "glass_crack_3.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_glass_04.ogg" },
+    "bell_1.wav": { "src": "pwl_bells", "path": "bell_ding2.wav" },
+    "bell_2.ogg": { "src": "starninjas_ding", "path": "ding.4.ogg" },
+    "bell_3.ogg": { "src": "rubberduck_100", "path": "bell_02.ogg" },
+    "elevator_ding.ogg": { "src": "fvcalderan_elevator", "path": "elevatording.ogg" },
+    "elevator_move.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_loop_machine_01.ogg" },
+    "knock_hit_1.ogg": { "src": "rubberduck_woodmetal", "path": "wood_hit_05.ogg" },
+    "knock_hit_2.ogg": { "src": "rubberduck_woodmetal", "path": "wood_hit_08.ogg" },
+    "knock_hit_3.ogg": { "src": "rubberduck_woodmetal", "path": "wood_hit_09.ogg" },
+    "knock_hit_4.ogg": { "src": "rubberduck_bfh", "path": "bfh1_wood_hit_01.ogg" },
+    "knock_hit_5.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_wood_hit_02.ogg" },
+    "creak.ogg": { "src": "antumdeluge_tree", "path": "tree_creak.ogg" },
+    "mannequin_creak_1.ogg": { "src": "kenney_rpg", "path": "OGG/creak3.ogg" },
+    "mannequin_creak_2.ogg": { "src": "rubberduck_woodmetal", "path": "wood_squeak_01.ogg" },
+    "thunder.ogg": { "src": "rubberduck_100v2", "path": "sfx100v2_thunder_01.ogg" },
+    "heartbeat.flac": { "src": "independentnu_heartbeat", "path": "heartbeat.mp3_.flac" },
+    "breath.ogg": { "src": "mikeask_breathing", "path": "breathing%20tired.ogg" },
+    "flash_click_1.wav": { "src": "kenney_ui", "path": "switch2.wav" },
+    "flash_click_2.wav": { "src": "kenney_ui", "path": "switch7.wav" },
+    "ping_1.ogg": { "src": "kenney_interface", "path": "Audio/pluck_002.ogg" },
+    "ping_2.ogg": { "src": "kenney_interface", "path": "Audio/pluck_001.ogg" },
+    "ui_click_1.ogg": { "src": "kenney_interface", "path": "Audio/click_001.ogg" },
+    "ui_click_2.ogg": { "src": "kenney_interface", "path": "Audio/click_002.ogg" },
+    "ui_hover_1.ogg": { "src": "kenney_interface", "path": "Audio/tick_001.ogg" },
+    "ui_hover_2.ogg": { "src": "kenney_interface", "path": "Audio/tick_002.ogg" }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "_doc": "Round objectives (BRIEF §5): an exit kind (find N items, insert at the panel, the exit opens) and a shot kind (film something). Both are chosen from these pools with the round seed. Exit 'spare' = extra real items spawned beyond 'required' (all candidates the layout offers up to required+spare are real, the rest are hidden as used). Shot 'target' selects a finder in sim/objective.ts (monster | room | elevator | bell | anomaly | zone). Shot 'params' are [min,max] ranges rolled per round. 'camcorder' is the frame used for shots and clip scoring: its vertical FOV is NOT here, it is client.json camera.fovCamcorder (the one value the client renders with), the aspect is fixed (the client should letterbox the camcorder view to it). shotEval: paramStep rounds rolled params (whole metres read naturally), film* = a reachable filming point with line of sight must exist for elevator/bell/anomaly targets, anomalyMinSpawnPathM keeps anomaly shots away from the spawn. 'rules' are round-rule numbers tuning.json does not carry yet (contract request: move to tuning.json). Units: metres, seconds.",
+  "exits": {
+    "fuses":         { "weight": 1, "itemKind": "fuse",        "required": 3, "spare": 1, "panelKind": "fuse_panel",  "textKey": "obj.exit.fuses" },
+    "keycards":      { "weight": 1, "itemKind": "keycard",     "required": 2, "spare": 1, "panelKind": "card_reader", "textKey": "obj.exit.keycards" },
+    "key_generator": { "weight": 1, "itemKind": "manager_key", "required": 1, "spare": 0, "panelKind": "generator",   "textKey": "obj.exit.key_generator" }
+  },
+  "shots": {
+    "monster_close":   { "weight": 3, "target": "monster",  "params": { "seconds": [1.5, 2.0], "dist": [3, 4] }, "textKey": "obj.shot.monster_close",   "perMonster": true },
+    "monster_in_room": { "weight": 2, "target": "room",     "params": { "seconds": [1.5, 2.0] },                "textKey": "obj.shot.monster_in_room", "perMonster": true },
+    "elevator_moving": { "weight": 2, "target": "elevator", "params": { "seconds": [2.0, 2.5] },                "textKey": "obj.shot.elevator_moving", "perMonster": false },
+    "anomaly":         { "weight": 2, "target": "anomaly",  "params": { "seconds": [1.5, 2.5], "dist": [7, 8] }, "textKey": "obj.shot.anomaly",         "perMonster": false, "roomVariant": true },
+    "bell_ringing":    { "weight": 2, "target": "bell",     "params": { "seconds": [1.5, 2.0] },                "textKey": "obj.shot.bell_ringing",    "perMonster": false },
+    "zone_video":      { "weight": 0, "target": "zone",     "params": { "seconds": [5, 5] },                    "textKey": "obj.shot.zone_video",      "perMonster": false }
+  },
+  "shotEval": {
+    "hz": 10, "holdDecayPerS": 0.6, "monsterPointsFrac": [0.9, 0.6], "targetRangeM": 14, "progressStep": 0.1,
+    "targetMinY": { "elevator": 1.2, "bell": 1.0, "anomaly": 0.6 },
+    "paramStep": { "default": 0.5, "seconds": 0.5, "dist": 1 }, "defaultSeconds": 2,
+    "filmSampleM": 0.5, "filmMinM": 1.5, "filmPathTries": 24, "anomalyMinSpawnPathM": 15
+  },
+  "camcorder": { "aspect": 1.7778, "rangeM": 18, "losSlackM": 0.45, "nearM": 0.05 },
+  "text": { "decimalSeparator": "," },
+  "rules": {
+    "validateRadiusFactor": 0.9,
+    "moveBudgetStartS": 0.25,
+    "moveBudgetCapS": 0.4,
+    "maxStepUpM": 0.3,
+    "moveMinSpeed": 0.35,
+    "speedWindowS": 0.4,
+    "interactSlackM": 0.6,
+    "interactLosSlackM": 0.25,
+    "interactTargetMinY": 0.4,
+    "hideViewPortFrac": 0.8,
+    "breathIntervalS": 2.2,
+    "reviveDrainDelayS": 0.6,
+    "pingCooldownS": 0.6,
+    "escapeRadiusM": 1.4,
+    "doorBlockCheckM": 1.5,
+    "chestStand": 1.2,
+    "chestCrouch": 0.75,
+    "headOffsetM": 0.12,
+    "catchWindowS": 1.0,
+    "closingDoors": "lock_in_place",
+    "usableProps": { "bell": { "scare": "bell_ring", "noise": "item_drop" } }
+  }
+}

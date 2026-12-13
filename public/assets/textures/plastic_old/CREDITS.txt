@@ -1,0 +1,16 @@
+asset: ambientcg:Plastic013A
+page: https://ambientcg.com/a/Plastic013A
+download: https://ambientcg.com/get?file=Plastic013A_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: mannequin_plastic, plastic_old, plastic_white
+process: {}
+orm_sources: ao=white roughness=map metalness=white(scalar decides)
+hash: 171743402bb12e12
+file: color.ktx2 125132
+file: normal.ktx2 931924
+file: orm.ktx2 161509
+file: color_512.ktx2 10088
+file: normal_512.ktx2 149326
+file: orm_512.ktx2 26057

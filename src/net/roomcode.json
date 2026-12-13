@@ -1,0 +1,12 @@
+{
+  "_doc": "Room codes: 3 letters + 3 digits. The id (PeerJS peer id, #join= link) is Latin; the display uses Greek capitals through this fixed map. 'generate' leaves out R and C: their Greek capitals (Rho, Chi) look like the Latin letters P and X, which map to Pi and Xi, so a code read off the screen and typed on a Latin keyboard would name a different room. Every other mapped Greek capital either looks like its own Latin letter or like no Latin letter.",
+  "letters": {
+    "A": "Α", "B": "Β", "G": "Γ", "D": "Δ", "E": "Ε", "Z": "Ζ", "H": "Η", "K": "Κ", "L": "Λ", "M": "Μ",
+    "N": "Ν", "X": "Ξ", "P": "Π", "R": "Ρ", "S": "Σ", "T": "Τ", "F": "Φ", "C": "Χ", "W": "Ω"
+  },
+  "generate": "ABGDEZHKLMNXPSTFW",
+  "letterCount": 3,
+  "digitCount": 3,
+  "separator": "-",
+  "linkKey": "join"
+}

@@ -1,0 +1,23 @@
+{
+  "_doc": "Persisted-data defaults and slider ranges (owner: ui). FOV default comes from client.json camera.fov, key bindings from controls.json, the name length limit from net.json profile.maxNameChars (not copied here). sensitivity multiplies client.json look.radPerPixel. brightness is a display gamma g, applied by render GradeEffect as out = in^(1/g) on sRGB-encoded display values (the curve the calibration screen previews); 1 = neutral, > 1 brighter. Ranges are [min, max, step] (brightness matches render.json post.brightness). bindings: how many keys an action can hold, and actions that cannot be rebound (Esc belongs to the browser for pointer lock).",
+  "version": 1,
+  "keys": { "settings": "es.settings", "profile": "es.profile", "progress": "es.progress", "aiMemory": "es.aimem" },
+  "settings": {
+    "sensitivity": 1,
+    "invertY": false,
+    "volumes": { "master": 0.9, "sfx": 1, "amb": 0.85, "music": 0.7, "ui": 0.6 },
+    "quality": "auto",
+    "brightness": 1,
+    "showFps": false,
+    "turn": { "url": "", "user": "", "pass": "" },
+    "calibrated": false
+  },
+  "ranges": {
+    "sensitivity": [0.2, 3, 0.05],
+    "fov": [60, 100, 1],
+    "volume": [0, 1, 0.01],
+    "brightness": [0.5, 2.2, 0.01]
+  },
+  "bindings": { "maxKeysPerAction": 2, "fixedActions": ["menu"] },
+  "progress": { "startPoints": 0 }
+}

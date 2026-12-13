@@ -1,0 +1,23 @@
+{
+  "_doc": "Hotel signage (owner: level). SignDef.textKey points here; 'raw:<text>' keys are room numbers. '\\n' = new line. {roomsFrom}/{roomsTo} are filled by the level view from the layout's guest-room numbers.",
+  "sign.reception": "ΡΕΣΕΨΙΟΝ",
+  "sign.exit": "ΕΞΟΔΟΣ ΚΙΝΔΥΝΟΥ",
+  "sign.exit_left": "← ΕΞΟΔΟΣ ΚΙΝΔΥΝΟΥ",
+  "sign.exit_right": "ΕΞΟΔΟΣ ΚΙΝΔΥΝΟΥ →",
+  "sign.exit_ahead": "↑ ΕΞΟΔΟΣ ΚΙΝΔΥΝΟΥ",
+  "sign.no_entry": "ΑΠΑΓΟΡΕΥΕΤΑΙ\nΗ ΕΙΣΟΔΟΣ",
+  "sign.electrical": "ΗΛΕΚΤΡΟΣΤΑΣΙΟ",
+  "sign.staff_only": "ΜΟΝΟ ΠΡΟΣΩΠΙΚΟ",
+  "sign.elevator": "ΑΣΑΝΣΕΡ",
+  "sign.out_of_order": "ΕΚΤΟΣ\nΛΕΙΤΟΥΡΓΙΑΣ",
+  "sign.stairs": "ΚΛΙΜΑΚΟΣΤΑΣΙΟ",
+  "sign.pool": "ΠΙΣΙΝΑ · ΣΠΑ ↓",
+  "sign.bar": "ΜΠΑΡ «ΑΛΚΥΟΝΗ»",
+  "sign.tv_room": "ΣΑΛΟΝΙ ΤΗΛΕΟΡΑΣΗΣ",
+  "sign.linen": "ΛΙΝΟΘΗΚΗ",
+  "sign.office": "ΓΡΑΦΕΙΟ",
+  "sign.hotel_name": "ΑΛΚΥΟΝΙΣ ΜΠΙΤΣ",
+  "sign.price_list": "ΤΙΜΕΣ ΔΩΜΑΤΙΩΝ\nΣΕΖΟΝ 1998\n\nΜονόκλινο ........ 9.500 δρχ.\nΔίκλινο ......... 14.000 δρχ.\nΤρίκλινο ........ 17.500 δρχ.\nΠρωινό .......... 1.500 δρχ.\nΟμπρέλα-ξαπλώστρα 1.000 δρχ.\n\nΗ ρεσεψιόν λειτουργεί όλο το 24ωρο",
+  "sign.poster_summer": "ΚΑΛΟ\nΚΑΛΟΚΑΙΡΙ\n\nΧαλκιδική '98",
+  "sign.directory": "ΚΑΤΑΛΟΓΟΣ ΟΡΟΦΩΝ\n\nΡΕΤΙΡΕ · Σουίτα\nΑ' ΟΡΟΦΟΣ · Δωμάτια 201–232\nΙΣΟΓΕΙΟ · Ρεσεψιόν · Μπαρ\n      Δωμάτια {roomsFrom}–{roomsTo}\nΥΠΟΓΕΙΟ · Κουζίνες · Πλυντήρια\nΠΙΣΙΝΑ · ΣΠΑ"
+}

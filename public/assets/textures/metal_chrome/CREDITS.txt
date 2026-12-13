@@ -1,0 +1,16 @@
+asset: ambientcg:Metal032
+page: https://ambientcg.com/a/Metal032
+download: https://ambientcg.com/get?file=Metal032_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: metal_chrome
+process: {}
+orm_sources: ao=white roughness=map metalness=map
+hash: b971a9b6bd9d64b2
+file: color.ktx2 141650
+file: normal.ktx2 433320
+file: orm.ktx2 96880
+file: color_512.ktx2 17754
+file: normal_512.ktx2 87422
+file: orm_512.ktx2 10764

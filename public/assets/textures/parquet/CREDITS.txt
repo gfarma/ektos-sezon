@@ -1,0 +1,16 @@
+asset: polyhaven:herringbone_parquet
+page: https://polyhaven.com/a/herringbone_parquet
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/herringbone_parquet/herringbone_parquet_diff_1k.jpg
+author: Jenelle van Heerden, Sergej Majboroda
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: parquet
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: e23ed0cf30acec73
+file: color.ktx2 211528
+file: normal.ktx2 497751
+file: orm.ktx2 162275
+file: color_512.ktx2 69292
+file: normal_512.ktx2 132223
+file: orm_512.ktx2 39423

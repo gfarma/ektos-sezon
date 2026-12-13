@@ -1,0 +1,13 @@
+{
+  "_doc": "Fallback outfit table (owner: characters), used only for ids that src/config/unlocks.json 'outfits' (owner: ui) does not define, and when that file is missing. Same shape as unlocks.json outfits: sRGB hex colours per material slot (M_<slot>), optional parts (CHR_survivor_part_<name>). 'skin' absent = the model's default skin; 'skins'/'hairs' are the per-player variety palettes picked by a seed when the outfit gives none.",
+  "outfits": [
+    { "id": "default", "colours": { "jacket": "#2b3a4f", "pants": "#34425a", "shoes": "#3a3836", "accent": "#9c2b2b" }, "parts": [] },
+    { "id": "red_jacket", "colours": { "jacket": "#8e2a22", "pants": "#2e3540", "shoes": "#2a2724", "accent": "#222428" }, "parts": ["beanie"] },
+    { "id": "yellow_raincoat", "colours": { "jacket": "#c9a227", "pants": "#3a3f47", "shoes": "#2f2c29", "accent": "#c9a227" }, "parts": ["hood"] },
+    { "id": "tracksuit", "colours": { "jacket": "#2a4d8f", "pants": "#2a4d8f", "shoes": "#e8e6e0", "accent": "#e8e8e8" }, "parts": ["cap"] },
+    { "id": "hoodie", "colours": { "jacket": "#555b61", "pants": "#2f3b52", "shoes": "#d8d6d0", "accent": "#8a8f96" }, "parts": ["hood", "backpack"] },
+    { "id": "winter", "colours": { "jacket": "#3d4a3a", "pants": "#34302c", "shoes": "#1f1a16", "accent": "#7d2f2f" }, "parts": ["beanie", "scarf", "backpack"] }
+  ],
+  "skins": ["#c99a7c", "#e0b394", "#a8714f", "#8d5a3b", "#f0c8a8", "#6e4430"],
+  "hairs": ["#2a1d15", "#16110d", "#5a3a22", "#8a6a42", "#0f0d0c", "#6b4a2b"]
+}

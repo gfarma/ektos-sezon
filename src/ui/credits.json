@@ -1,0 +1,12 @@
+{
+  "_doc": "Software shown in the credits (owner: ui). Licences are checked against node_modules/<pkg>/package.json by src/ui/credits.test.ts; every runtime dependency in package.json must be listed.",
+  "software": [
+    { "pkg": "three", "name": "three.js", "licence": "MIT", "url": "https://threejs.org/" },
+    { "pkg": "postprocessing", "name": "postprocessing", "licence": "Zlib", "url": "https://github.com/pmndrs/postprocessing" },
+    { "pkg": "three-mesh-bvh", "name": "three-mesh-bvh", "licence": "MIT", "url": "https://github.com/gkjohnson/three-mesh-bvh" },
+    { "pkg": "peerjs", "name": "PeerJS", "licence": "MIT", "url": "https://peerjs.com" },
+    { "pkg": "vite", "name": "Vite", "licence": "MIT", "url": "https://vite.dev" },
+    { "pkg": "typescript", "name": "TypeScript", "licence": "Apache-2.0", "url": "https://www.typescriptlang.org/" }
+  ],
+  "tools": ["Blender", "Web Audio"]
+}

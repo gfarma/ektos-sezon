@@ -1,0 +1,16 @@
+asset: polyhaven:terlenka
+page: https://polyhaven.com/a/terlenka
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/terlenka/terlenka_diff_1k.jpg
+author: colormass, Rico Cilliers
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: curtain
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: b7c35597d5d924d2
+file: color.ktx2 156522
+file: normal.ktx2 708078
+file: orm.ktx2 201998
+file: color_512.ktx2 35118
+file: normal_512.ktx2 125146
+file: orm_512.ktx2 65598

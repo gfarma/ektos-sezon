@@ -1,0 +1,16 @@
+asset: polyhaven:quatrefoil_jacquard_fabric
+page: https://polyhaven.com/a/quatrefoil_jacquard_fabric
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/quatrefoil_jacquard_fabric/quatrefoil_jacquard_fabric_diff_1k.jpg
+author: colormass, Rico Cilliers
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: fabric_carpet_red
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: 3939c72df56efc3d
+file: color.ktx2 155313
+file: normal.ktx2 1112777
+file: orm.ktx2 229703
+file: color_512.ktx2 23461
+file: normal_512.ktx2 250222
+file: orm_512.ktx2 74559

@@ -1,0 +1,16 @@
+asset: polyhaven:fabric_leather_02
+page: https://polyhaven.com/a/fabric_leather_02
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/fabric_leather_02/fabric_leather_02_diff_1k.jpg
+author: Rob Tuytel
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: leather_old
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: 3c815a283d4a0fb7
+file: color.ktx2 217562
+file: normal.ktx2 805536
+file: orm.ktx2 257505
+file: color_512.ktx2 70664
+file: normal_512.ktx2 189258
+file: orm_512.ktx2 86192

@@ -1,0 +1,135 @@
+// Solo autostart smoke: boots to a round with zero console errors, the flashlight lights what it points at, the HUD
+// shows the objective, keys move the body, the camcorder changes the image, F3 shows the debug overlay.
+// Every check prints its number (test annotations) so a PASS can be read back, not just trusted.
+import { expect, test } from '@playwright/test';
+import { collect, es, greenBias, meanDiff, meanLuma, shot, sleep, waitReady } from './helpers';
+
+const URL = '/?autostart=solo&debug=1&quality=low&seed=1234&nomonster=1';
+
+test('solo round: boot, light, HUD, walk, camcorder, F3', async ({ page }, info) => {
+  const c = collect(page);
+  const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[smoke] ${type}: ${description}`); };
+  await page.goto(URL);
+  await waitReady(page);
+  await sleep(1500);
+
+  // ── HUD objective: two lines, resolved strings (not raw keys), visible in the DOM
+  const st = await es(page, 'ES.state()');
+  note('objective', JSON.stringify(st.objectiveText));
+  expect(st.objectiveText.length).toBe(2);
+  for (const line of st.objectiveText as string[]) {
+    expect(line).not.toMatch(/^obj\./);
+    await expect(page.getByText(line, { exact: false }).first()).toBeVisible();
+  }
+
+  // ── flashlight: look a bit down at the floor in front; centre lit vs flashlight off
+  await es(page, `ES.setLook(ES.state().yaw, -0.35)`);
+  await sleep(300);
+  const lit = await shot(page);
+  const litC = meanLuma(lit, 0.38, 0.38, 0.62, 0.62);
+  await page.screenshot({ path: info.outputPath('flashlight-on.png') });
+  await page.keyboard.press('KeyF');
+  await sleep(500);
+  const off = await shot(page);
+  const offC = meanLuma(off, 0.38, 0.38, 0.62, 0.62);
+  await page.screenshot({ path: info.outputPath('flashlight-off.png') });
+  await page.keyboard.press('KeyF');
+  await sleep(200);
+  note('flashlight', `centre luma on ${litC.toFixed(2)} off ${offC.toFixed(2)} (flashOn after toggle back: ${(await es(page, 'ES.state().flashOn'))})`);
+  expect(litC).toBeGreaterThan(6);
+  expect(litC - offC).toBeGreaterThan(2);
+
+  // ── walking with real key events: try the four directions, keep the largest displacement (spawn may face a wall)
+  await es(page, `ES.setLook(ES.state().yaw, 0)`);
+  let best = 0;
+  for (const key of ['KeyW', 'KeyS', 'KeyA', 'KeyD']) {
+    const a = (await es(page, 'ES.state().pos')) as { x: number; z: number };
+    await page.keyboard.down(key);
+    await sleep(1200);
+    await page.keyboard.up(key);
+    await sleep(300);
+    const b = (await es(page, 'ES.state().pos')) as { x: number; z: number };
+    const d = Math.hypot(b.x - a.x, b.z - a.z);
+    note(`walk ${key}`, `${d.toFixed(2)} m`);
+    best = Math.max(best, d);
+    if (best > 1.5) break;
+  }
+  const hostPos = await es(page, 'ES.state()');
+  note('walk', `best ${best.toFixed(2)} m; predicted ${JSON.stringify(hostPos.pos)} host ${JSON.stringify(hostPos.hostPos)} corrections ${hostPos.stats.corrections}`);
+  expect(best).toBeGreaterThan(1.0);
+
+  // ── camcorder: hold RMB on the canvas, compare frames
+  const before = await shot(page);
+  const box = await page.locator('canvas').first().boundingBox();
+  await page.mouse.move((box?.x ?? 0) + (box?.width ?? 1280) / 2, (box?.y ?? 0) + (box?.height ?? 720) / 2);
+  await page.mouse.down({ button: 'right' });
+  await sleep(800);
+  const during = await shot(page);
+  const mode = await es(page, 'ES.state().camMode');
+  await page.screenshot({ path: info.outputPath('camcorder.png') });
+  await page.mouse.up({ button: 'right' });
+  await sleep(500);
+  const diff = meanDiff(before, during);
+  const g0 = greenBias(before), g1 = greenBias(during);
+  note('camcorder', `mean abs diff ${diff.toFixed(2)}; green bias ${g0.toFixed(2)} -> ${g1.toFixed(2)}; mode ${mode}`);
+  expect(mode).toBe('camcorder');
+  expect(diff).toBeGreaterThan(3);
+  expect(await es(page, 'ES.state().camMode')).toBe('eye');
+
+  // ── ping: hold Q, push the mouse up (segment 0), release → marker in the world
+  await es(page, `ES.setLook(ES.state().yaw, -0.2)`);
+  await page.keyboard.down('KeyQ');
+  await sleep(150);
+  await es(page, 'ES.mouse(0, -160)');
+  await sleep(200);
+  await page.keyboard.up('KeyQ');
+  await sleep(600);
+  const markers = await es(page, 'ES.state().markers');
+  await page.screenshot({ path: info.outputPath('ping-marker.png') });
+  note('ping', `markers ${markers}`);
+  expect(markers).toBeGreaterThanOrEqual(1);
+
+  // ── hiding: walk up to the nearest hide spot (debug move next to it), face it, real E press, look, E again
+  const lv = await es(page, 'ES.level()');
+  const me0 = (await es(page, 'ES.state().pos')) as { x: number; z: number };
+  const spots = (lv.hideSpots as Array<{ id: string; kind: string; eye: { x: number; y: number; z: number }; exit: { x: number; z: number } }>)
+    .map((h) => ({ ...h, d: Math.hypot(h.exit.x - me0.x, h.exit.z - me0.z) })).sort((a, b) => a.d - b.d);
+  const kinds = new Map<string, (typeof spots)[number]>();
+  for (const h of spots) if (!kinds.has(h.kind)) kinds.set(h.kind, h);
+  note('hide kinds in level', [...kinds.keys()].join(','));
+  expect(kinds.size).toBeGreaterThan(0);
+  for (const [kind, h] of kinds) {
+    await es(page, `ES.debugMove(${h.exit.x}, ${h.exit.z})`);
+    await sleep(400);
+    await es(page, `(() => { const s = ES.state(); const e = { x: ${h.eye.x}, y: ${h.eye.y}, z: ${h.eye.z} }; const dx = e.x - s.eye.x, dy = e.y - s.eye.y, dz = e.z - s.eye.z; ES.setLook(Math.atan2(-dx, -dz), Math.atan2(dy, Math.hypot(dx, dz))); })()`);
+    await sleep(300);
+    await page.keyboard.press('KeyE');
+    await sleep(900);
+    const hid = await es(page, 'ES.state().hiddenIn');
+    await page.screenshot({ path: info.outputPath(`hide-${kind}.png`) });
+    note(`hide ${kind}`, `${h.id}: hiddenIn ${hid}`);
+    expect(hid).toBe(h.id);
+    await page.keyboard.press('KeyE');
+    await sleep(700);
+    expect(await es(page, 'ES.state().hiddenIn')).toBeNull();
+  }
+
+  // ── F3 overlay
+  await page.keyboard.press('F3');
+  await sleep(600);
+  const ov = await es(page, 'ES.overlay()');
+  await page.screenshot({ path: info.outputPath('overlay.png') });
+  note('overlay', JSON.stringify(ov));
+  expect(ov.visible).toBe(true);
+  expect(ov.frames).toBeGreaterThan(5);
+  expect(ov.navPoints).toBeGreaterThan(50);
+  await expect(page.locator('#es-debug')).toBeVisible();
+  await page.keyboard.press('F3');
+
+  // ── zero console errors (and report missing strings, which only warn)
+  const missing = await es(page, 'ES.missingStrings()');
+  note('missingStrings', JSON.stringify(missing));
+  note('console errors', String(c.errors.length));
+  for (const e of c.errors) console.log('  ' + e);
+  expect(c.errors).toEqual([]);
+});

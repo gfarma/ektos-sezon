@@ -1,0 +1,27 @@
+{
+  "_doc": "UI presentation numbers (owner: ui). Seconds, 0..1 fractions, px only where noted. Balance numbers live in tuning.json; the player limit comes from net.json maxPlayers. hud.downedRingRadius is in the ring's 100-unit SVG viewBox; pingWheel.gapDeg is the gap between wheel segments in degrees, wrapAboveChars = labels longer than this split over two lines.",
+  "toast": { "seconds": 3.2, "fadeS": 0.5, "max": 4 },
+  "menu": { "deadLetter": 8 },
+  "loading": { "flavourEveryS": 5.5 },
+  "hud": {
+    "barQuantum": 0.004,
+    "timerWarnBelowS": 60,
+    "staminaHideAboveFull": 0.995,
+    "ringQuantum": 0.0025,
+    "abilityQuantum": 0.01,
+    "flashCells": 5,
+    "downedRingRadius": 44
+  },
+  "cam": { "lowBatteryBelow": 0.15, "batteryBars": 4, "dateYear": 1998, "clockStart": [23, 41] },
+  "brightness": { "symbolLevel": 0.035 },
+  "lobby": { "huntMinPlayers": 2, "copiedS": 2.2 },
+  "pingWheel": { "innerFrac": 0.42, "gapDeg": 1.4, "wrapAboveChars": 10 },
+  "bindTailMs": 600,
+  "controlGroups": [
+    { "key": "controls.group.move", "actions": ["forward", "back", "left", "right", "run", "crouch"] },
+    { "key": "controls.group.tools", "actions": ["flashlight", "camcorder"] },
+    { "key": "controls.group.act", "actions": ["use", "hit", "ping", "drop", "scoreboard", "menu"] },
+    { "key": "controls.group.hunt", "actions": ["ability1", "ability2", "ability3", "ability4"] }
+  ],
+  "clipTagPriority": ["catch", "monster_close", "monster_in_room", "elevator_moving", "bell_ringing", "zone_video", "objective", "anomaly", "monster"]
+}

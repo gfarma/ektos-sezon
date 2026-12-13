@@ -1,0 +1,1321 @@
+// Level view (render side, the only three-render file of src/level): turns a LevelLayout into batched meshes.
+// - kit.glb / props.glb / items.glb nodes (KIT_* / PROP_* / ITEM_*), material slots 'M_<id>' resolved through
+//   render/materials.ts (baked AO atlas on uv1 kept as aoMap). One THREE.BatchedMesh per (material, casts shadow,
+//   layer) holds every placement of every part with that material: one multi-draw call, and every instance is
+//   culled on its own against the camera frustum (and the shadow camera's) and beyond the distance where the
+//   scene's fog leaves less than view.cull.fogTransmittance of it. Per-instance emissive fixtures and the CAM_ONLY
+//   anomalies stay InstancedMeshes. A missing GLB or node is built from boxes of the right size, so the level is
+//   always playable.
+// - doors are hinged leaves on the kit's ANCHOR_hinge_* (animated per instance), elevator leaves slide, the bell
+//   shakes, fixture emissives follow LightMode through render/flicker.ts (the same function as the pool lights),
+//   signs are one canvas atlas (Greek text from t()), anomalies live on the CAM_ONLY layer.
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { initAssets, loadGLB, assetUrl, sharedKTX2, type GLTF } from '../core/assets';
+import { PROPS, propConfig, type QualityPreset } from '../core/config';
+import { Rng, hashString } from '../core/rng';
+import { t } from '../core/strings';
+import type { DoorStateMsg, EntityId, ItemKind, ItemStateMsg, LightMode, LightStateMsg, Vec3 } from '../sim/types';
+import type { DoorDef, LevelLayout, LightDef, SignDef } from './layout';
+import {
+  CELL, DOOR_H, DOOR_W, DOUBLE_W, ELEVATOR_W, FLOORS, PILLAR, WALL_H, WALL_T, WINDOW_H, WINDOW_SILL, WINDOW_W,
+  edgeKey, halfWallBoxes, interactWorld, lightAnchorWorld, pillarVertices, portraitFaceWorld, propLocalBounds, propLocalColBoxes, sideYaw,
+  type SolidBox,
+} from './catalog';
+
+// ───────────────────────────── API types (docs/API.md) ─────────────────────────────
+
+export interface FixtureInfo { id: EntityId; pos: Vec3; color: number; intensity: number; range: number; mode: LightMode; kind: string }
+export interface Interactable {
+  id: EntityId;
+  kind: 'door' | 'item' | 'hide' | 'panel' | 'exit' | 'note' | 'elevator' | 'bell' | 'drawer';
+  pos: Vec3;
+  radius: number;
+  object: THREE.Object3D;
+}
+export interface LevelView {
+  root: THREE.Group;
+  update(dt: number, time: number, camera: THREE.Camera): void;
+  setDoor(msg: DoorStateMsg): void;
+  setLight(msg: LightStateMsg): void;
+  setItem(msg: ItemStateMsg): void;
+  setHideOccupied(id: EntityId, occupied: boolean): void;
+  fixtures(): FixtureInfo[];
+  interactables(): Interactable[];
+  playScare(kind: string, id?: EntityId, params?: Record<string, number | string>): void;
+  dispose(): void;
+  /** draw-object counts for budgets / debug overlay */
+  stats(): ViewStats;
+  /** world matrix of a door's first leaf part (debug / tests) */
+  debugDoorLeaf(id: EntityId): number[] | null;
+  /** which scare objects are showing: portrait eyes (prop ids, wide open) and made beds (bed prop ids) (debug / tests) */
+  debugScares(): { eyes: string[]; beds: string[] };
+  /** lowest world-space vertex over every visible instance of every level mesh (floor rule; debug / tests) */
+  debugMinY(): { minY: number; mesh: string; checked: number };
+  /** Compile every level material with all render layers visible (CAM_ONLY anomalies included), so raising the
+   *  camcorder later never compiles a shader mid-round; with `scene`, also every shadow-depth variant (one offscreen
+   *  1x1 frame with all instances drawn). Call once after the scene (lights included) is assembled. */
+  compile(renderer: THREE.WebGLRenderer, camera: THREE.Camera, scene?: THREE.Object3D): void;
+}
+export interface ViewStats {
+  batchedMeshes: number; instancedMeshes: number; meshes: number; drawObjects: number; materials: number; instances: number; triangles: number;
+  /** current fog cull distance (m, Infinity = no fog) */
+  cullDistance: number;
+  fallbackNodes: string[];
+}
+
+// ───────────────────────────── optional render modules (parallel workstreams) ─────────────────────────────
+
+interface MaterialsMod {
+  getMaterial(id: string, q: QualityPreset): THREE.MeshStandardMaterial;
+  getMaterialWithAO(id: string, q: QualityPreset, ao: THREE.Texture, strength: number): THREE.MeshStandardMaterial;
+  initMaterials(r: THREE.WebGLRenderer, shared?: unknown): void;
+  preloadMaterials(ids: string[], q: QualityPreset, onProgress?: (f: number) => void): Promise<void>;
+  materialDef(id: string): unknown;
+}
+interface FlickerMod { fixtureFlicker(seed: number, mode: LightMode, t: number): number; flickerSeed(id: string): number }
+interface LayersMod { LAYER: { CAM_ONLY: number } }
+const RENDER_MODS = import.meta.glob(['../render/materials.ts', '../render/flicker.ts', '../render/layers.ts'], { eager: true }) as Record<string, unknown>;
+const MATS = RENDER_MODS['../render/materials.ts'] as MaterialsMod | undefined;
+const FLICK = RENDER_MODS['../render/flicker.ts'] as FlickerMod | undefined;
+const CAM_ONLY = (RENDER_MODS['../render/layers.ts'] as LayersMod | undefined)?.LAYER.CAM_ONLY ?? 1;
+let materialsInited = false;
+
+interface ViewCfg {
+  doorSwingS: number; ajarRad: number; hideAjarRad: number; hideAjarRadPerS: number; doubleDoorAngle: number;
+  elevator: { openS: number; holdS: number; closeS: number; needleRad: number; needleRate: number };
+  bell: { seconds: number; amp: number; hz: number; tiltRatio: number };
+  ambient: { sky: string; ground: string; intensity: number };
+  moonGlass: { color: string; intensity: number };
+  fuseGlow: { color: string; intensity: number };
+  emissiveGain: number;
+  signGlowGain: number;
+  signs: { pxPerM: number; dpr: number; atlas: number };
+  plaque: { w: number; h: number; y: number; offsetM: number };
+  cull: { fogTransmittance: number; marginM: number };
+  figure: { height: number; color: string; unit: number; limbs: number[][]; head: { r: number; scaleY: number; y: number; z: number } };
+  eyes: { color: string; size: number; sep: number; idle: number; seconds: number; heightFrac: number; lookShiftM: number; faceOffsetM: number };
+  madeBed: { color: string; overhangM: number; sheetM: number; sinkM: number; pillow: number[]; pillowGapM: number; pillowFromHeadM: number };
+  handprint: { color: string; size: number[] };
+  chain: { material: string; links: number; linkR: number; wireR: number; spanM: number; sagM: number; yM: number; offsetM: number; padlock: number[]; padlockMaterial: string };
+}
+const VIEW = (FLOORS as unknown as { view: ViewCfg }).view;
+
+// ───────────────────────────── piece library ─────────────────────────────
+
+interface Part { geo: THREE.BufferGeometry; slot: string; child: string | null }
+interface Piece {
+  name: string;
+  parts: Part[];
+  /** animated child origin relative to the piece root */
+  childLocal: Map<string, THREE.Matrix4>;
+  anchors: Map<string, THREE.Matrix4>;
+  ao: THREE.Texture | null;
+  fallback: boolean;
+  box: THREE.Box3;
+}
+
+const ANIMATED_CHILDREN = new Set(['PROP_wardrobe_door', 'PROP_locker_door', 'KIT_elevator_leaf_L', 'KIT_elevator_leaf_R', 'KIT_elevator_needle']);
+
+/** Plain Float32 copy of an attribute (de-quantised, de-interleaved): every BatchedMesh part must share layouts. */
+function floatAttr(a: THREE.BufferAttribute | THREE.InterleavedBufferAttribute): THREE.BufferAttribute {
+  const n = a.count, k = a.itemSize;
+  const out = new Float32Array(n * k);
+  for (let i = 0; i < n; i++) {
+    out[i * k] = a.getX(i);
+    if (k > 1) out[i * k + 1] = a.getY(i);
+    if (k > 2) out[i * k + 2] = a.getZ(i);
+    if (k > 3) out[i * k + 3] = a.getW(i);
+  }
+  return new THREE.BufferAttribute(out, k);
+}
+
+/** Non-indexed geometry with exactly position, normal, uv, uv1 as Float32 (the BatchedMesh attribute layout). */
+function normaliseGeo(g: THREE.BufferGeometry): THREE.BufferGeometry {
+  const src = g.index ? g.toNonIndexed() : g;
+  const geo = new THREE.BufferGeometry();
+  for (const k of ['position', 'normal', 'uv', 'uv1']) {
+    const a = src.getAttribute(k) as THREE.BufferAttribute | THREE.InterleavedBufferAttribute | undefined;
+    if (a) geo.setAttribute(k, floatAttr(a));
+  }
+  const n = geo.attributes.position.count;
+  if (!geo.attributes.normal) geo.computeVertexNormals();
+  if (!geo.attributes.uv) geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(n * 2), 2));
+  if (!geo.attributes.uv1) geo.setAttribute('uv1', (geo.attributes.uv as THREE.BufferAttribute).clone());
+  if (src !== g) src.dispose();
+  return geo;
+}
+
+function pieceFromNode(root: THREE.Object3D): Piece {
+  root.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  const buckets = new Map<string, { slot: string; child: string | null; geos: THREE.BufferGeometry[] }>();
+  const childLocal = new Map<string, THREE.Matrix4>();
+  const anchors = new Map<string, THREE.Matrix4>();
+  let ao: THREE.Texture | null = null;
+  root.traverse((o) => {
+    if (o !== root && o.name.startsWith('ANCHOR_')) anchors.set(o.name, new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld));
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    // animated child ancestor?
+    let child: THREE.Object3D | null = null;
+    for (let p: THREE.Object3D | null = mesh; p && p !== root; p = p.parent) if (ANIMATED_CHILDREN.has(p.name)) { child = p; break; }
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const mat = mats[0] as THREE.MeshStandardMaterial;
+    if (!ao && mat.aoMap) ao = mat.aoMap;
+    let m: THREE.Matrix4;
+    if (child) {
+      if (!childLocal.has(child.name)) childLocal.set(child.name, new THREE.Matrix4().multiplyMatrices(inv, child.matrixWorld));
+      m = new THREE.Matrix4().copy(child.matrixWorld).invert().multiply(mesh.matrixWorld);
+    } else m = new THREE.Matrix4().multiplyMatrices(inv, mesh.matrixWorld);
+    const geo = normaliseGeo(mesh.geometry);
+    geo.applyMatrix4(m);
+    const key = `${child?.name ?? ''}|${mat.name}`;
+    let b = buckets.get(key);
+    if (!b) { b = { slot: mat.name, child: child?.name ?? null, geos: [] }; buckets.set(key, b); }
+    b.geos.push(geo);
+  });
+  const parts: Part[] = [];
+  const box = new THREE.Box3();
+  for (const b of [...buckets.values()].sort((p, q) => (p.child ?? '').localeCompare(q.child ?? '') || p.slot.localeCompare(q.slot))) {
+    const geo = b.geos.length === 1 ? b.geos[0] : mergeGeometries(b.geos, false);
+    if (!geo) continue;
+    geo.computeBoundingBox();
+    if (!b.child) box.union(geo.boundingBox!);
+    parts.push({ geo, slot: b.slot, child: b.child });
+  }
+  return { name: root.name, parts, childLocal, anchors, ao, fallback: false, box };
+}
+
+function boxGeo(min: number[], max: number[]): THREE.BufferGeometry {
+  const g = new THREE.BoxGeometry(max[0] - min[0], max[1] - min[1], max[2] - min[2]).toNonIndexed();
+  g.translate((min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2);
+  g.setAttribute('uv1', (g.attributes.uv as THREE.BufferAttribute).clone());
+  return g;
+}
+function fallbackPiece(name: string, parts: Array<{ slot: string; boxes: number[][]; child?: string }>, anchors: Array<[string, THREE.Matrix4]> = []): Piece {
+  const out: Part[] = [];
+  const box = new THREE.Box3();
+  for (const p of parts) {
+    const geos = p.boxes.map((b) => boxGeo(b.slice(0, 3), b.slice(3, 6)));
+    const geo = geos.length === 1 ? geos[0] : mergeGeometries(geos, false)!;
+    geo.computeBoundingBox();
+    box.union(geo.boundingBox!);
+    out.push({ geo, slot: p.slot, child: p.child ?? null });
+  }
+  return { name, parts: out, childLocal: new Map(), anchors: new Map(anchors), ao: null, fallback: true, box };
+}
+
+/** Box stand-ins in the kit/prop node frames (see blender/kit.py and blender/props.py headers). */
+function kitFallback(name: string): Piece {
+  const hx = CELL / 2;
+  const wall = (kind: 'wall' | 'window' | 'doorway' | 'double' | 'exit' | 'arch' | 'elevator' | 'damaged'): number[][] => {
+    // half-wall boxes of a north edge of cell (0, 0) shifted so the edge midpoint is the origin (x in [-hx, hx], z in [0, T])
+    const ek = kind === 'double' ? 'doorway' : kind === 'damaged' ? 'wall' : kind;
+    const door = kind === 'double' ? ({ kind: 'double' } as DoorDef) : null;
+    return halfWallBoxes(0, 0, 0, ek, door).map((b: SolidBox) => [b.cx - b.hx - hx, b.cy - b.hy, b.cz - b.hz, b.cx + b.hx - hx, b.cy + b.hy, b.cz + b.hz]);
+  };
+  const hingeAnchors = (w: number, tag: string): Array<[string, THREE.Matrix4]> => [
+    [`ANCHOR_hinge_L_${tag}`, new THREE.Matrix4().makeTranslation(-w / 2 + 0.02, 0, 0)],
+    [`ANCHOR_hinge_R_${tag}`, new THREE.Matrix4().makeRotationY(Math.PI).setPosition(w / 2 - 0.02, 0, 0)],
+  ];
+  switch (name) {
+    case 'KIT_floor': return fallbackPiece(name, [{ slot: 'M_floor', boxes: [[-hx, 0, -hx, hx, 0.001, hx]] }]);
+    case 'KIT_ceiling': return fallbackPiece(name, [{ slot: 'M_ceiling', boxes: [[-hx, WALL_H, -hx, hx, WALL_H + 0.02, hx]] }]);
+    case 'KIT_wall': return fallbackPiece(name, [{ slot: 'M_wall', boxes: wall('wall') }]);
+    case 'KIT_wall_damaged': return fallbackPiece(name, [{ slot: 'M_wall', boxes: wall('damaged') }]);
+    case 'KIT_wall_window': {
+      const a = -WINDOW_W / 2, b = WINDOW_W / 2, y0 = WINDOW_SILL, y1 = WINDOW_SILL + WINDOW_H;
+      return fallbackPiece(name, [
+        { slot: 'M_wall', boxes: [[-hx, 0, 0, a, WALL_H, WALL_T], [b, 0, 0, hx, WALL_H, WALL_T], [a, 0, 0, b, y0, WALL_T], [a, y1, 0, b, WALL_H, WALL_T]] },
+        { slot: 'M_glass', boxes: [[a, y0, WALL_T / 2 - 0.005, b, y1, WALL_T / 2 + 0.005]] },
+      ]);
+    }
+    case 'KIT_wall_doorway': return fallbackPiece(name, [{ slot: 'M_wall', boxes: wall('doorway') }], hingeAnchors(DOOR_W, 'doorway'));
+    case 'KIT_wall_double': return fallbackPiece(name, [{ slot: 'M_wall', boxes: wall('double') }], hingeAnchors(DOUBLE_W, 'double'));
+    case 'KIT_wall_exit': return fallbackPiece(name, [{ slot: 'M_wall', boxes: wall('exit') }], hingeAnchors(DOOR_W, 'exit'));
+    case 'KIT_wall_arch': return fallbackPiece(name, [{ slot: 'M_wall', boxes: wall('arch') }]);
+    case 'KIT_wall_elevator': {
+      const p = fallbackPiece(name, [
+        { slot: 'M_wall', boxes: wall('wall') },
+        { slot: 'M_metal_chrome', child: 'KIT_elevator_leaf_L', boxes: [[-ELEVATOR_W / 4, 0, 0, ELEVATOR_W / 4, DOOR_H, 0.03]] },
+        { slot: 'M_metal_chrome', child: 'KIT_elevator_leaf_R', boxes: [[-ELEVATOR_W / 4, 0, 0, ELEVATOR_W / 4, DOOR_H, 0.03]] },
+      ]);
+      p.childLocal.set('KIT_elevator_leaf_L', new THREE.Matrix4().makeTranslation(-ELEVATOR_W / 4, 0, WALL_T + 0.01));
+      p.childLocal.set('KIT_elevator_leaf_R', new THREE.Matrix4().makeTranslation(ELEVATOR_W / 4, 0, WALL_T + 0.01));
+      return p;
+    }
+    case 'KIT_pillar': return fallbackPiece(name, [{ slot: 'M_wall', boxes: [[-PILLAR / 2, 0, -PILLAR / 2, PILLAR / 2, WALL_H, PILLAR / 2]] }]);
+    case 'KIT_door_leaf': case 'KIT_door_exit_leaf': {
+      const w = DOOR_W - 0.04;
+      return fallbackPiece(name, [{ slot: name === 'KIT_door_exit_leaf' ? 'M_metal_painted' : 'M_wood_dark', boxes: [[0, 0.01, -0.0225, w, 0.01 + DOOR_H - 0.02, 0.0225]] }]);
+    }
+    case 'KIT_door_double_leaf': {
+      const w = (DOUBLE_W - 0.04) / 2 - 0.005;
+      return fallbackPiece(name, [{ slot: 'M_wood_dark', boxes: [[0, 0.01, -0.0225, w, 0.01 + DOOR_H - 0.02, 0.0225]] }]);
+    }
+    default: return fallbackPiece(name, [{ slot: 'M_wall', boxes: [[-0.2, 0, 0, 0.2, 0.4, 0.4]] }]);
+  }
+}
+
+function propFallback(kind: string): Piece {
+  const cfg = propConfig(kind);
+  const lb = propLocalBounds(kind);
+  return fallbackPiece(cfg.node, [{ slot: `M_${cfg.mats[0]}`, boxes: [lb] }]);
+}
+function itemFallback(size: number[], mats: string[], node: string): Piece {
+  return fallbackPiece(node, [{ slot: `M_${mats[0]}`, boxes: [[-size[0] / 2, 0, -size[2] / 2, size[0] / 2, size[1], size[2] / 2]] }]);
+}
+
+// ───────────────────────────── batching ─────────────────────────────
+
+interface Inst { part: string; m: THREE.Matrix4; visible: boolean }
+/** Draw group: a BatchedMesh (many part geometries, one material) or an InstancedMesh (one geometry). */
+interface Group {
+  key: string;
+  batched: boolean;
+  mat: THREE.Material;
+  layer: number;
+  cast: boolean;
+  dynamic: boolean;
+  parts: Map<string, THREE.BufferGeometry>;
+  insts: Inst[];
+  emit?: number[];
+  bm?: THREE.BatchedMesh;
+  im?: THREE.InstancedMesh;
+  /** BatchedMesh instance id of each inst */
+  ids?: number[];
+}
+interface Ref { g: Group; i: number }
+interface ElevatorRt { refs: Map<string, Ref[]>; world: THREE.Matrix4; pc: Piece; t: number; slide: Map<string, number> }
+
+const _m = new THREE.Matrix4();
+const _m2 = new THREE.Matrix4();
+const _m3 = new THREE.Matrix4();
+const _v = new THREE.Vector3();
+const _sphere = new THREE.Sphere();
+const ZERO = new THREE.Matrix4().makeScale(0, 0, 0);
+
+function poseMatrix(pos: Vec3, yaw: number, out = new THREE.Matrix4()): THREE.Matrix4 {
+  return out.makeRotationY(yaw).setPosition(pos.x, pos.y, pos.z);
+}
+
+type DrawItem = { start: number; count: number; z: number; index: number };
+/** BatchedMesh custom sort: drop instances whose nearest point is deeper than the view's cull distance (fully
+ *  fogged), then sort front-to-back (opaque) or back-to-front (transparent). Runs for the camera and every shadow
+ *  camera, after three's per-instance frustum culling. */
+function cullSort(this: THREE.BatchedMesh, list: DrawItem[]): void {
+  const radius = this.userData.radius as Float32Array;
+  const lim = (this.userData.cull as { dist: number }).dist;
+  let n = 0;
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    if (it.z - radius[it.index] > lim) continue;
+    list[n++] = it;
+  }
+  list.length = n;
+  if ((this.material as THREE.Material).transparent) list.sort((a, b) => b.z - a.z);
+  else list.sort((a, b) => a.z - b.z);
+}
+
+// ───────────────────────────── signs atlas ─────────────────────────────
+
+const FONTS: Record<string, string> = {
+  serif: "Georgia, 'Times New Roman', 'DejaVu Serif', serif",
+  sans: "'Arial Narrow', Arial, Helvetica, 'DejaVu Sans', sans-serif",
+  mono: "'Courier New', Courier, 'DejaVu Sans Mono', monospace",
+};
+
+interface AtlasRect { x: number; y: number; w: number; h: number }
+
+function signText(s: SignDef, params: Record<string, string | number>): string {
+  if (s.textKey.startsWith('raw:')) return s.textKey.slice(4);
+  return t(s.textKey, params);
+}
+
+function drawSign(ctx: CanvasRenderingContext2D, r: AtlasRect, s: { style: string; text: string; seed: number }): void {
+  const st = FLOORS.signStyles[s.style] ?? FLOORS.signStyles.plaque;
+  const rng = new Rng(s.seed);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(r.x, r.y, r.w, r.h);
+  ctx.clip();
+  ctx.fillStyle = st.bg;
+  ctx.fillRect(r.x, r.y, r.w, r.h);
+  // ageing: blotches, speckle, fade
+  for (let i = 0; i < 6 + Math.floor(st.age * 14); i++) {
+    const cx = r.x + rng.next() * r.w, cy = r.y + rng.next() * r.h, rad = (0.1 + rng.next() * 0.5) * Math.min(r.w, r.h);
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
+    const a = 0.08 + st.age * 0.22 * rng.next();
+    g.addColorStop(0, `rgba(60,45,25,${a.toFixed(3)})`);
+    g.addColorStop(1, 'rgba(60,45,25,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(r.x, r.y, r.w, r.h);
+  }
+  const bw = Math.max(2, Math.round(Math.min(r.w, r.h) * 0.06));
+  ctx.strokeStyle = st.border;
+  ctx.lineWidth = bw;
+  ctx.strokeRect(r.x + bw / 2, r.y + bw / 2, r.w - bw, r.h - bw);
+  // text: largest size that fits every line
+  const lines = s.text.split('\n');
+  const pad = bw * 2.2;
+  const availW = r.w - pad * 2, availH = r.h - pad * 2;
+  const lineGap = 1.18;
+  let size = availH / (lines.length * lineGap);
+  ctx.font = `${st.weight} ${size}px ${FONTS[st.font]}`;
+  const widest = Math.max(1, ...lines.map((l) => ctx.measureText(l).width));
+  if (widest > availW) size *= availW / widest;
+  ctx.font = `${st.weight} ${size}px ${FONTS[st.font]}`;
+  ctx.fillStyle = st.fg;
+  ctx.textBaseline = 'middle';
+  const left = st.font === 'mono' || lines.length > 3;
+  ctx.textAlign = left ? 'left' : 'center';
+  const total = lines.length * size * lineGap;
+  lines.forEach((l, i) => {
+    const y = r.y + r.h / 2 - total / 2 + (i + 0.5) * size * lineGap;
+    ctx.fillText(l, left ? r.x + pad : r.x + r.w / 2, y);
+  });
+  // fade + scratches over everything
+  ctx.fillStyle = `rgba(235,225,200,${(st.age * 0.28).toFixed(3)})`;
+  ctx.fillRect(r.x, r.y, r.w, r.h);
+  ctx.strokeStyle = `rgba(30,25,20,${(0.15 + st.age * 0.25).toFixed(3)})`;
+  ctx.lineWidth = 1;
+  for (let i = 0; i < Math.floor(st.age * 18); i++) {
+    const x = r.x + rng.next() * r.w, y = r.y + rng.next() * r.h, l = rng.float(0.05, 0.3) * r.w;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + l * rng.float(-1, 1), y + l * rng.float(-0.2, 0.2));
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+interface SignJob { key: string; style: string; text: string; wPx: number; hPx: number; seed: number }
+
+function packAtlas(jobs: SignJob[], size: number): Map<string, AtlasRect> | null {
+  const out = new Map<string, AtlasRect>();
+  const sorted = jobs.slice().sort((a, b) => b.hPx - a.hPx || b.wPx - a.wPx || (a.key < b.key ? -1 : 1));
+  let x = 0, y = 0, rowH = 0;
+  const gap = 4;
+  for (const j of sorted) {
+    if (out.has(j.key)) continue;
+    if (j.wPx > size) return null;
+    if (x + j.wPx > size) { x = 0; y += rowH + gap; rowH = 0; }
+    if (y + j.hPx > size) return null;
+    out.set(j.key, { x, y, w: j.wPx, h: j.hPx });
+    x += j.wPx + gap;
+    rowH = Math.max(rowH, j.hPx);
+  }
+  return out;
+}
+
+// ───────────────────────────── build ─────────────────────────────
+
+/**
+ * ctx.ambient (default true): add the level's one very low cold HemisphereLight at build time (never added or removed
+ * afterwards). Pass false if render/lights.ts owns the ambient (floors.json view.ambient holds its numbers).
+ */
+export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE.WebGLRenderer; quality: QualityPreset; onProgress?(f: number): void; ambient?: boolean }): Promise<LevelView> {
+  const q = ctx.quality;
+  const progress = (f: number): void => ctx.onProgress?.(Math.max(0, Math.min(1, f)));
+  initAssets(ctx.renderer);
+  if (MATS && !materialsInited) { MATS.initMaterials(ctx.renderer, sharedKTX2() ?? undefined); materialsInited = true; }
+  progress(0.02);
+
+  // GLBs (missing = boxes)
+  const glbs: Record<string, GLTF | null> = {};
+  let done = 0;
+  await Promise.all(['kit', 'props', 'items'].map(async (k) => {
+    try { glbs[k] = await loadGLB(assetUrl(`assets/models/${k}.glb`)); } catch (e) { glbs[k] = null; console.warn(`[level] ${k}.glb missing, using box stand-ins`, e); }
+    progress(0.02 + 0.3 * (++done / 3));
+  }));
+  const fallbackNodes: string[] = [];
+  const pieceCache = new Map<string, Piece>();
+  const piece = (glb: 'kit' | 'props' | 'items', name: string, make: () => Piece): Piece => {
+    const key = `${glb}:${name}`;
+    let p = pieceCache.get(key);
+    if (p) return p;
+    const node = glbs[glb]?.scene.getObjectByName(name);
+    if (node) p = pieceFromNode(node);
+    else { p = make(); fallbackNodes.push(name); }
+    pieceCache.set(key, p);
+    return p;
+  };
+  const kitPiece = (name: string): Piece => piece('kit', name, () => kitFallback(name));
+  const propPiece = (kind: string): Piece => piece('props', propConfig(kind).node, () => propFallback(kind));
+
+  // ── materials ──
+  const slotId = (slot: string, cellMats?: { wall: string; floor: string; ceil: string }, pillar = false): string => {
+    if (slot === 'M_wall') return pillar ? FLOORS.kitSlots.M_pillar ?? 'paint_service' : cellMats?.wall ?? 'plaster_damp';
+    if (slot === 'M_floor') return cellMats?.floor ?? 'concrete';
+    if (slot === 'M_ceiling') return cellMats?.ceil ?? 'plaster_ceiling';
+    return FLOORS.kitSlots[slot] ?? slot.replace(/^M_/, '');
+  };
+  const matCache = new Map<string, THREE.Material>();
+  const ownedMats = new Set<THREE.Material>();
+  const stdMat = (id: string, ao: THREE.Texture | null): THREE.Material => {
+    const key = `std|${id}|${ao?.uuid ?? '-'}`;
+    let m = matCache.get(key);
+    if (m) return m;
+    if (MATS) m = ao ? MATS.getMaterialWithAO(id, q, ao, q.aoStrength) : MATS.getMaterial(id, q);
+    else {
+      const sm = new THREE.MeshStandardMaterial({ color: FLOORS.fallbackColors[id] ?? FLOORS.fallbackColors.default, roughness: 0.85, metalness: 0 });
+      if (ao) { sm.aoMap = ao; sm.aoMap.channel = 1; sm.aoMapIntensity = q.aoStrength; }
+      ownedMats.add(sm);
+      m = sm;
+    }
+    if (id === FLOORS.kitSlots.M_glass) {
+      // moonlit glass: an owned copy, so the shared render/materials material is never changed
+      const src = m as THREE.MeshStandardMaterial;
+      const sm = src.clone();
+      sm.onBeforeCompile = src.onBeforeCompile;
+      sm.customProgramCacheKey = src.customProgramCacheKey;
+      sm.emissive = new THREE.Color(VIEW.moonGlass.color);
+      sm.emissiveIntensity = VIEW.moonGlass.intensity;
+      ownedMats.add(sm);
+      m = sm;
+    }
+    matCache.set(key, m);
+    return m;
+  };
+  // fixture emissive: per-instance emission factor in attribute aEmit
+  const emitMats = new Map<string, THREE.MeshStandardMaterial>();
+  const emitMat = (fixtureKind: string, color: number): THREE.MeshStandardMaterial => {
+    let m = emitMats.get(fixtureKind);
+    if (m) return m;
+    m = new THREE.MeshStandardMaterial({ color: new THREE.Color(color).lerp(new THREE.Color(0xffffff), 0.6).multiplyScalar(0.7), roughness: 0.45, emissive: new THREE.Color(color), emissiveIntensity: VIEW.emissiveGain });
+    m.onBeforeCompile = (sh) => {
+      sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute float aEmit;\nvarying float vEmit;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvEmit = aEmit;');
+      sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying float vEmit;').replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance *= vEmit;');
+    };
+    m.customProgramCacheKey = () => 'es-fixture-emit';
+    emitMats.set(fixtureKind, m);
+    ownedMats.add(m);
+    return m;
+  };
+
+  // material ids to preload (no shader/texture changes mid-round)
+  const needIds = new Set<string>();
+  for (const c of layout.cells) if (c.zone !== 'void') { needIds.add(c.wallMat); needIds.add(c.floorMat); needIds.add(c.ceilMat); }
+  for (const [slot, id] of Object.entries(FLOORS.kitSlots)) if (!slot.startsWith('_')) needIds.add(id);
+  for (const p of layout.props) for (const m of propConfig(p.kind).mats) needIds.add(m);
+  if (MATS) await MATS.preloadMaterials([...needIds].filter(Boolean), q, (f) => progress(0.35 + 0.45 * f));
+  progress(0.82);
+
+  // ── draw groups ──
+  const groups = new Map<string, Group>();
+  /**
+   * Add one placement of a part. Default: the BatchedMesh of (material, casts shadow, layer). instanced = an
+   * InstancedMesh of this part alone (per-instance emissive attribute, CAM_ONLY anomalies).
+   */
+  const add = (part: string, geo: THREE.BufferGeometry, mat: THREE.Material, m: THREE.Matrix4, o: { layer?: number; cast?: boolean; dynamic?: boolean; emit?: number; instanced?: boolean; visible?: boolean } = {}): Ref => {
+    const layer = o.layer ?? 0, cast = o.cast ?? true;
+    const instanced = !!o.instanced || o.emit !== undefined;
+    const key = instanced ? `i|${part}|${mat.uuid}|${layer}` : `b|${mat.uuid}|${cast ? 1 : 0}|${layer}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = { key, batched: !instanced, mat, layer, cast, dynamic: false, parts: new Map(), insts: [] };
+      groups.set(key, g);
+    }
+    if (o.dynamic) g.dynamic = true;
+    if (!g.parts.has(part)) g.parts.set(part, geo);
+    g.insts.push({ part, m: m.clone(), visible: o.visible ?? true });
+    if (o.emit !== undefined) (g.emit ??= []).push(o.emit);
+    return { g, i: g.insts.length - 1 };
+  };
+  /** Move one placement (before or after the meshes exist). */
+  const setRef = (r: Ref, m: THREE.Matrix4): void => {
+    const it = r.g.insts[r.i];
+    it.m.copy(m);
+    if (r.g.bm) r.g.bm.setMatrixAt(r.g.ids![r.i], m);
+    else if (r.g.im && it.visible) { r.g.im.setMatrixAt(r.i, m); r.g.im.instanceMatrix.needsUpdate = true; }
+  };
+  const showRef = (r: Ref, v: boolean): void => {
+    const it = r.g.insts[r.i];
+    if (it.visible === v) return;
+    it.visible = v;
+    if (r.g.bm) r.g.bm.setVisibleAt(r.g.ids![r.i], v);
+    else if (r.g.im) { r.g.im.setMatrixAt(r.i, v ? it.m : ZERO); r.g.im.instanceMatrix.needsUpdate = true; }
+  };
+  /** Place every part of a piece; animated children get their own refs. */
+  const placePiece = (glb: string, pc: Piece, world: THREE.Matrix4, matOf: (slot: string) => THREE.Material, o: { cast?: boolean; dynamic?: boolean; layer?: number } = {}): Map<string, Ref[]> => {
+    const refs = new Map<string, Ref[]>();
+    for (let k = 0; k < pc.parts.length; k++) {
+      const part = pc.parts[k];
+      const mat = matOf(part.slot);
+      const m = part.child ? new THREE.Matrix4().multiplyMatrices(world, pc.childLocal.get(part.child) ?? new THREE.Matrix4()) : world;
+      const r = add(`${glb}:${pc.name}:${k}`, part.geo, mat, m, { ...o, dynamic: o.dynamic || !!part.child });
+      const list = refs.get(part.child ?? '') ?? [];
+      list.push(r);
+      refs.set(part.child ?? '', list);
+    }
+    return refs;
+  };
+
+  // ── kit: floors, ceilings, half-walls, pillars ──
+  const elevatorRefs = new Map<EntityId, ElevatorRt>();
+  const doorByEdge = new Map(layout.doors.map((d) => [edgeKey(d.cx, d.cz, d.side), d]));
+  const pieceWorld = new Map<string, { world: THREE.Matrix4; pc: Piece }>(); // edgeKey|cx,cz → placed wall piece
+  for (const c of layout.cells) {
+    if (c.zone === 'void') continue;
+    const mats = { wall: c.wallMat, floor: c.floorMat, ceil: c.ceilMat };
+    const centre = new THREE.Matrix4().makeTranslation((c.cx + 0.5) * CELL, 0, (c.cz + 0.5) * CELL);
+    const fl = kitPiece('KIT_floor');
+    placePiece('kit', fl, centre, (s) => stdMat(slotId(s, mats), fl.ao), { cast: false });
+    const ce = kitPiece('KIT_ceiling');
+    placePiece('kit', ce, centre, (s) => stdMat(slotId(s, mats), ce.ao), { cast: false });
+    for (let s = 0; s < 4; s++) {
+      const k = c.edges[s];
+      if (k === 'open') continue;
+      const door = doorByEdge.get(edgeKey(c.cx, c.cz, s as 0 | 1 | 2 | 3));
+      const name = k === 'wall' ? 'KIT_wall' : k === 'window' ? 'KIT_wall_window' : k === 'damaged' ? 'KIT_wall_damaged'
+        : k === 'elevator' ? 'KIT_wall_elevator' : k === 'arch' ? 'KIT_wall_arch' : k === 'exit' ? 'KIT_wall_exit'
+          : door && door.kind === 'double' ? 'KIT_wall_double' : 'KIT_wall_doorway';
+      const pc = kitPiece(name);
+      const f = [[0, -1], [1, 0], [0, 1], [-1, 0]][s];
+      const mx = (c.cx + 0.5) * CELL + f[0] * CELL / 2, mz = (c.cz + 0.5) * CELL + f[1] * CELL / 2;
+      const world = poseMatrix({ x: mx, y: 0, z: mz }, sideYaw(s as 0 | 1 | 2 | 3));
+      const refs = placePiece('kit', pc, world, (sl) => stdMat(slotId(sl, mats), pc.ao), { dynamic: false });
+      pieceWorld.set(`${edgeKey(c.cx, c.cz, s as 0 | 1 | 2 | 3)}|${c.cx},${c.cz}`, { world, pc });
+      if (k === 'elevator' && door) {
+        // each leaf slides its own width (measured on the piece) into the wall pocket
+        const slide = new Map<string, number>();
+        for (const part of pc.parts) {
+          if (!part.child?.startsWith('KIT_elevator_leaf')) continue;
+          part.geo.computeBoundingBox();
+          const bb = part.geo.boundingBox!;
+          slide.set(part.child, Math.max(slide.get(part.child) ?? 0, bb.max.x - bb.min.x));
+        }
+        elevatorRefs.set(door.id, { refs, world, pc, t: -1, slide });
+      }
+    }
+  }
+  for (const [vx, vz] of pillarVertices(layout)) {
+    const pc = kitPiece('KIT_pillar');
+    placePiece('kit', pc, new THREE.Matrix4().makeTranslation(vx * CELL, 0, vz * CELL), (sl) => stdMat(slotId(sl, undefined, true), pc.ao));
+  }
+  progress(0.86);
+
+  // ── doors ──
+  interface DoorRt { def: DoorDef; leaves: Array<{ refs: Ref[]; base: THREE.Matrix4; sign: number }>; angle: number; target: number; locked: boolean; proxy: THREE.Object3D }
+  const doors = new Map<EntityId, DoorRt>();
+  const plaqueJobs: Array<{ door: DoorDef; base: THREE.Matrix4; leafW: number; leafT: number }> = [];
+  for (const d of layout.doors) {
+    if (d.kind === 'elevator') continue;
+    const cell = layout.cells[d.cz * layout.w + d.cx];
+    const placed = pieceWorld.get(`${edgeKey(d.cx, d.cz, d.side)}|${d.cx},${d.cz}`);
+    if (!placed || !['doorway', 'exit'].includes(cell.edges[d.side])) continue;
+    const tag = placed.pc.name === 'KIT_wall_double' ? 'double' : placed.pc.name === 'KIT_wall_exit' ? 'exit' : 'doorway';
+    const leafName = d.kind === 'double' ? 'KIT_door_double_leaf' : d.kind === 'exit' ? 'KIT_door_exit_leaf' : 'KIT_door_leaf';
+    const leafPc = kitPiece(leafName);
+    const findAnchor = (side: 'L' | 'R'): THREE.Matrix4 | null => {
+      for (const [n, m] of placed.pc.anchors) if (n.startsWith(`ANCHOR_hinge_${side}`)) return m;
+      return null;
+    };
+    const sides: Array<'L' | 'R'> = d.kind === 'double' ? ['L', 'R'] : [d.hinge === 'right' ? 'R' : 'L'];
+    const rt: DoorRt = { def: d, leaves: [], angle: d.openAtStart ? 1 : 0, target: d.openAtStart ? 1 : 0, locked: d.lockedAtStart, proxy: new THREE.Object3D() };
+    for (const sd of sides) {
+      const w = tag === 'double' ? DOUBLE_W : DOOR_W;
+      const anchor = findAnchor(sd) ?? (sd === 'L' ? new THREE.Matrix4().makeTranslation(-w / 2 + 0.02, 0, 0) : new THREE.Matrix4().makeRotationY(Math.PI).setPosition(w / 2 - 0.02, 0, 0));
+      const base = new THREE.Matrix4().multiplyMatrices(placed.world, anchor);
+      const sign = sd === 'L' ? -1 : 1;
+      const refs = [...placePiece('kit', leafPc, base, (sl) => stdMat(slotId(sl), leafPc.ao), { dynamic: true }).values()].flat();
+      rt.leaves.push({ refs, base, sign });
+      if (d.label && leafName === 'KIT_door_leaf') {
+        plaqueJobs.push({ door: d, base, leafW: leafPc.box.max.x - leafPc.box.min.x, leafT: leafPc.box.max.z - leafPc.box.min.z });
+      }
+    }
+    rt.proxy.name = d.id;
+    rt.proxy.position.set(d.pos.x, 1.0, d.pos.z);
+    doors.set(d.id, rt);
+  }
+  const leafAngle = (rt: DoorRt, sign: number): number => sign * rt.angle * Math.PI / 2 * (rt.def.kind === 'double' ? VIEW.doubleDoorAngle : 1);
+  const setLeafMatrices = (rt: DoorRt): void => {
+    for (const lf of rt.leaves) {
+      _m.multiplyMatrices(lf.base, _m2.makeRotationY(leafAngle(rt, lf.sign)));
+      for (const r of lf.refs) setRef(r, _m);
+    }
+  };
+  for (const rt of doors.values()) setLeafMatrices(rt);
+
+  // ── chained main entrance (dressing on the inside face of the closed double door) ──
+  {
+    const ent = layout.doors.find((d) => d.id === 'door:entrance');
+    if (ent) {
+      const C = VIEW.chain;
+      const links: THREE.BufferGeometry[] = [];
+      const yAt = (x: number): number => C.yM - C.sagM * (1 - (2 * x / C.spanM) ** 2);
+      for (let k = 0; k < C.links; k++) {
+        const x = -C.spanM / 2 + (k + 0.5) * C.spanM / C.links;
+        const slope = (yAt(x + 0.01) - yAt(x - 0.01)) / 0.02;
+        const g = new THREE.TorusGeometry(C.linkR, C.wireR, 5, 10).toNonIndexed();
+        g.scale(1.55, 1, 1);
+        if (k % 2) g.rotateX(Math.PI / 2);
+        g.rotateZ(Math.atan(slope));
+        g.translate(x, yAt(x), C.offsetM);
+        links.push(normaliseGeo(g));
+        g.dispose();
+      }
+      const chainGeo = mergeGeometries(links, false)!;
+      for (const g of links) g.dispose();
+      const [pw, ph, pd] = C.padlock;
+      const lockGeo = boxGeo([-pw / 2, C.yM - C.sagM - C.linkR - ph, C.offsetM - pd / 2], [pw / 2, C.yM - C.sagM - C.linkR, C.offsetM + pd / 2]);
+      const world = poseMatrix(ent.pos, ent.yaw);
+      add('chain:links', chainGeo, stdMat(C.material, null), world, { cast: true });
+      add('chain:padlock', lockGeo, stdMat(C.padlockMaterial, null), world, { cast: true });
+    }
+  }
+
+  // ── props ──
+  const fixtureByProp = new Map<string, LightDef>();
+  const fixtureProps = new Map<string, string>(); // prop kind → fixture key
+  for (const [fk, fd] of Object.entries(FLOORS.fixtures)) if (fd.prop) fixtureProps.set(fd.prop, fk);
+  {
+    const lightsByKind = new Map<string, LightDef[]>();
+    for (const l of layout.lights) { const a = lightsByKind.get(l.kind) ?? []; a.push(l); lightsByKind.set(l.kind, a); }
+    for (const p of layout.props) {
+      const fk = fixtureProps.get(p.kind);
+      if (!fk) continue;
+      const a = lightAnchorWorld(p);
+      if (!a) continue;
+      const l = (lightsByKind.get(FLOORS.fixtures[fk].light) ?? []).find((x) => Math.abs(x.pos.x - a.x) < 0.01 && Math.abs(x.pos.y - a.y) < 0.01 && Math.abs(x.pos.z - a.z) < 0.01);
+      if (l) fixtureByProp.set(p.id, l);
+    }
+  }
+  interface FixRt { def: LightDef; mode: LightMode; seed: number; refs: Ref[]; always: boolean }
+  const fixRt = new Map<EntityId, FixRt>();
+  for (const l of layout.lights) {
+    const fd = Object.values(FLOORS.fixtures).find((f) => f.light === l.kind);
+    fixRt.set(l.id, { def: l, mode: l.working ? (l.flicker ? 'flicker' : 'on') : 'off', seed: FLICK ? FLICK.flickerSeed(l.id) : hashString(l.id), refs: [], always: !!fd?.always });
+  }
+  const propRefs = new Map<EntityId, Map<string, Ref[]>>();
+  for (const p of layout.props) {
+    const pc = propPiece(p.kind);
+    const world = poseMatrix(p.pos, p.yaw);
+    const light = fixtureByProp.get(p.id);
+    const fk = fixtureProps.get(p.kind);
+    const emissiveSlot = fk ? `M_${FLOORS.fixtures[fk].emissiveMat}` : null;
+    const flat = propConfig(p.kind).size[1] < 0.05;
+    const dynamic = p.kind === 'bell';
+    const refs = new Map<string, Ref[]>();
+    for (let k = 0; k < pc.parts.length; k++) {
+      const part = pc.parts[k];
+      const isEmit = !!light && part.slot === emissiveSlot;
+      const mat = isEmit ? emitMat(fk!, light!.color) : stdMat(slotId(part.slot), pc.ao);
+      const m = part.child ? new THREE.Matrix4().multiplyMatrices(world, pc.childLocal.get(part.child) ?? new THREE.Matrix4()) : world;
+      const r = add(`props:${pc.name}:${k}`, part.geo, mat, m, { cast: !flat && propConfig(p.kind).placement !== 'ceiling', dynamic: dynamic || !!part.child, emit: isEmit ? 1 : undefined });
+      if (isEmit) fixRt.get(light!.id)!.refs.push(r);
+      const list = refs.get(part.child ?? '') ?? [];
+      list.push(r);
+      refs.set(part.child ?? '', list);
+    }
+    propRefs.set(p.id, refs);
+  }
+  // emergency lights (no prop): small boxes flat on the wall, emissive per instance
+  {
+    const efd = Object.values(FLOORS.fixtures).find((f) => f.light === 'emergency');
+    const size = efd?.size ?? [0.3, 0.08, 0.06];
+    const geo = boxGeo([-size[0] / 2, -size[1] / 2, -size[2] / 2], [size[0] / 2, size[1] / 2, size[2] / 2]);
+    for (const l of layout.lights) {
+      if (l.kind !== 'emergency') continue;
+      // the wall it sits on is the grid line nearest to it: along X when z is near a multiple of CELL
+      const dz = Math.abs(l.pos.z / CELL - Math.round(l.pos.z / CELL)), dx = Math.abs(l.pos.x / CELL - Math.round(l.pos.x / CELL));
+      const yaw = dz < dx ? 0 : Math.PI / 2;
+      const r = add('emergency', geo, emitMat('emergency', l.color), poseMatrix(l.pos, yaw), { cast: false, emit: 1 });
+      fixRt.get(l.id)!.refs.push(r);
+    }
+  }
+  progress(0.9);
+
+  // ── items ──
+  interface ItemRt { id: EntityId; kind: ItemKind; refs: Ref[]; yaw: number; pos: Vec3; visible: boolean; proxy: THREE.Object3D }
+  const items = new Map<EntityId, ItemRt>();
+  {
+    const ITEMS = PROPS.items as Record<string, { node: string; size: number[]; mats: string[] }>;
+    const glow = new Map<string, THREE.Material>();
+    for (const it of layout.items) {
+      const ic = ITEMS[it.kind];
+      if (!ic) continue;
+      const pc = piece('items', ic.node, () => itemFallback(ic.size, ic.mats, ic.node));
+      const yaw = (hashString(it.id) % 628) / 100;
+      const world = poseMatrix(it.pos, yaw);
+      const refs: Ref[] = [];
+      pc.parts.forEach((part, k) => {
+        let mat = stdMat(slotId(part.slot), pc.ao);
+        if (it.kind === 'fuse') {
+          let gm = glow.get(mat.uuid);
+          if (!gm) {
+            const src = mat as THREE.MeshStandardMaterial;
+            const c = src.clone();
+            c.onBeforeCompile = src.onBeforeCompile;
+            c.customProgramCacheKey = src.customProgramCacheKey;
+            c.emissive = new THREE.Color(VIEW.fuseGlow.color);
+            c.emissiveIntensity = VIEW.fuseGlow.intensity;
+            ownedMats.add(c);
+            gm = c;
+            glow.set(mat.uuid, gm);
+          }
+          mat = gm;
+        }
+        refs.push(add(`items:${pc.name}:${k}`, part.geo, mat, world, { dynamic: true, cast: false }));
+      });
+      const proxy = new THREE.Object3D();
+      proxy.name = it.id;
+      proxy.position.set(it.pos.x, it.pos.y + 0.05, it.pos.z);
+      items.set(it.id, { id: it.id, kind: it.kind, refs, yaw, pos: { ...it.pos }, visible: true, proxy });
+    }
+  }
+
+  // ── anomalies (CAM_ONLY) + scripted scare objects ──
+  // Portrait eyes exist on EVERY portrait and a made-bed overlay on EVERY bed, so a scare id may be the anomaly id or
+  // the prop id (the director picks props); an unknown id shows nothing.
+  interface EyesRt { propId: EntityId; anomId: EntityId | null; refs: Ref[]; pos: Vec3; yaw: number; until: number; state: number }
+  const eyes: EyesRt[] = [];
+  interface BedRt { propId: EntityId; anomId: EntityId | null; refs: Ref[]; shown: boolean }
+  const madeBeds: BedRt[] = [];
+  let hpTex: THREE.CanvasTexture | null = null;
+  {
+    const F = VIEW.figure;
+    const s = F.height / F.unit;
+    const parts: THREE.BufferGeometry[] = [];
+    for (const [r0, r1, h, x, y, z, rz] of F.limbs) {
+      const g = new THREE.CylinderGeometry(r1 * s, r0 * s, h * s, 8).toNonIndexed();
+      g.rotateZ(rz);
+      g.translate(x * s, y * s, z * s);
+      parts.push(normaliseGeo(g));
+      g.dispose();
+    }
+    const head = new THREE.SphereGeometry(F.head.r * s, 10, 8).toNonIndexed();
+    head.scale(0.9, F.head.scaleY, 1);
+    head.translate(0, F.head.y * s, F.head.z * s);
+    parts.push(normaliseGeo(head));
+    head.dispose();
+    const figGeo = mergeGeometries(parts, false)!;
+    for (const g of parts) g.dispose();
+    const figMat = new THREE.MeshBasicMaterial({ color: F.color });
+    ownedMats.add(figMat);
+    // handprints texture
+    const hp = document.createElement('canvas');
+    hp.width = 256; hp.height = 256;
+    const hctx = hp.getContext('2d')!;
+    const hr = new Rng(layout.seed ^ 0x4a4d);
+    for (let k = 0; k < 6; k++) {
+      const cx = 40 + hr.next() * 176, cy = 50 + hr.next() * 150, rot = hr.float(-0.6, 0.6), sc = hr.float(0.7, 1.1);
+      hctx.save();
+      hctx.translate(cx, cy);
+      hctx.rotate(rot);
+      hctx.scale(sc, sc);
+      hctx.fillStyle = `rgba(255,255,255,${hr.float(0.35, 0.75).toFixed(2)})`;
+      hctx.beginPath(); hctx.ellipse(0, 10, 16, 20, 0, 0, Math.PI * 2); hctx.fill();
+      for (let f = 0; f < 5; f++) {
+        const a = -0.9 + f * 0.42, len = f === 0 ? 18 : 26;
+        hctx.save(); hctx.rotate(a); hctx.beginPath(); hctx.ellipse(0, -16 - len / 2, 4.5, len / 2, 0, 0, Math.PI * 2); hctx.fill(); hctx.restore();
+      }
+      hctx.restore();
+    }
+    hpTex = new THREE.CanvasTexture(hp);
+    hpTex.colorSpace = THREE.SRGBColorSpace;
+    const hpMat = new THREE.MeshBasicMaterial({ map: hpTex, color: VIEW.handprint.color, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 });
+    ownedMats.add(hpMat);
+    const [hw, hh] = VIEW.handprint.size;
+    const hpGeo = new THREE.PlaneGeometry(hw, hh).toNonIndexed();
+    hpGeo.setAttribute('uv1', (hpGeo.attributes.uv as THREE.BufferAttribute).clone());
+    const eyeGeo = new THREE.SphereGeometry(VIEW.eyes.size, 8, 6).toNonIndexed();
+    const eyeMat = new THREE.MeshBasicMaterial({ color: VIEW.eyes.color });
+    ownedMats.add(eyeMat);
+    const bedMat = new THREE.MeshStandardMaterial({ color: VIEW.madeBed.color, roughness: 0.9 });
+    ownedMats.add(bedMat);
+    // made-bed overlay per bed kind: a sheet over the mattress collision box (largest footprint), pillows at the head
+    const bedGeos = new Map<string, THREE.BufferGeometry>();
+    const bedGeo = (kind: string): THREE.BufferGeometry => {
+      let g = bedGeos.get(kind);
+      if (g) return g;
+      const B = VIEW.madeBed;
+      const cols = propLocalColBoxes(kind);
+      const mat = cols.reduce((a, b) => ((b[3] - b[0]) * (b[5] - b[2]) > (a[3] - a[0]) * (a[5] - a[2]) ? b : a));
+      const top = mat[4];
+      // the head end: a taller collision box at the -Z end (headboard), else the mattress end
+      let head = mat[2];
+      for (const c of cols) if (c !== mat && c[4] > top && c[2] <= mat[2] + 1e-6) head = Math.max(head, c[5]);
+      const [pw, ph, pd] = B.pillow;
+      const wdt = mat[3] - mat[0];
+      const nP = Math.max(1, Math.min(2, Math.floor((wdt + B.pillowGapM) / (pw + B.pillowGapM))));
+      const boxes = [boxGeo([mat[0] - B.overhangM, top - B.sinkM, head], [mat[3] + B.overhangM, top + B.sheetM, mat[5] + B.overhangM])];
+      for (let k = 0; k < nP; k++) {
+        const x0 = -((nP * pw + (nP - 1) * B.pillowGapM) / 2) + k * (pw + B.pillowGapM) + (mat[0] + mat[3]) / 2;
+        const z0 = head + B.pillowFromHeadM;
+        boxes.push(boxGeo([x0, top + B.sheetM - B.sinkM, z0], [x0 + pw, top + B.sheetM - B.sinkM + ph, z0 + pd]));
+      }
+      g = mergeGeometries(boxes, false)!;
+      for (const b of boxes) b.dispose();
+      bedGeos.set(kind, g);
+      return g;
+    };
+    const anomAt = (kind: string, p: Vec3, r: number): EntityId | null => layout.anomalies.find((a) => a.kind === kind && Math.hypot(a.pos.x - p.x, a.pos.z - p.z) < r && Math.abs(a.pos.y - p.y) < r)?.id ?? null;
+    for (const p of layout.props) {
+      if (p.kind === 'portrait') {
+        const face = portraitFaceWorld(p);
+        const refs: Ref[] = [];
+        const anomId = anomAt('portrait_eyes', face, 0.05);
+        for (const sx of [-1, 1]) {
+          const m = new THREE.Matrix4().makeRotationY(p.yaw).setPosition(face.x, face.y, face.z).multiply(_m2.makeTranslation(sx * VIEW.eyes.sep / 2, 0, 0));
+          refs.push(add('anom:eyes', eyeGeo, eyeMat, m, { layer: CAM_ONLY, cast: false, dynamic: true, instanced: true, visible: false }));
+        }
+        eyes.push({ propId: p.id, anomId, refs, pos: face, yaw: p.yaw, until: -1, state: -1 });
+      } else if (p.kind.startsWith('bed')) {
+        const r = add(`anom:bed:${p.kind}`, bedGeo(p.kind), bedMat, poseMatrix(p.pos, p.yaw), { cast: false, visible: false });
+        madeBeds.push({ propId: p.id, anomId: anomAt('made_bed', p.pos, 0.05), refs: [r], shown: false });
+      }
+    }
+    for (const a of layout.anomalies) {
+      const world = poseMatrix(a.pos, a.yaw);
+      if (a.kind === 'standing_figure') add('anom:figure', figGeo, figMat, world, { layer: CAM_ONLY, cast: false, instanced: true });
+      else if (a.kind === 'handprints') add('anom:hand', hpGeo, hpMat, world, { layer: CAM_ONLY, cast: false, instanced: true });
+    }
+  }
+
+  // ── signs atlas (+ door plaques) ──
+  const guestNums = layout.rooms.filter((r) => r.number).map((r) => Number(r.number)).sort((a, b) => a - b);
+  const signParams = { roomsFrom: guestNums[0] ?? '', roomsTo: guestNums[guestNums.length - 1] ?? '' };
+  const ppm = VIEW.signs.pxPerM * VIEW.signs.dpr;
+  const jobs: SignJob[] = [];
+  for (const s of layout.signs) {
+    jobs.push({ key: s.id, style: s.style, text: signText(s, signParams), wPx: Math.max(8, Math.round(s.width * ppm)), hPx: Math.max(8, Math.round(s.height * ppm)), seed: hashString(s.id) });
+  }
+  const PL = VIEW.plaque;
+  for (const pj of plaqueJobs) jobs.push({ key: `plaque:${pj.door.id}`, style: 'room_number', text: pj.door.label!, wPx: Math.round(PL.w * ppm), hPx: Math.round(PL.h * ppm), seed: hashString(pj.door.id) });
+  let atlasSize = VIEW.signs.atlas;
+  let scale = 1;
+  let rects = packAtlas(jobs, atlasSize);
+  while (!rects && scale > 0.2) {
+    scale *= 0.85;
+    for (const j of jobs) { j.wPx = Math.max(8, Math.round(j.wPx * 0.85)); j.hPx = Math.max(8, Math.round(j.hPx * 0.85)); }
+    rects = packAtlas(jobs, atlasSize);
+  }
+  if (!rects) { atlasSize *= 2; rects = packAtlas(jobs, atlasSize)!; }
+  const canvas = document.createElement('canvas');
+  canvas.width = atlasSize; canvas.height = atlasSize;
+  const c2d = canvas.getContext('2d')!;
+  for (const j of jobs) drawSign(c2d, rects.get(j.key)!, j);
+  const atlas = new THREE.CanvasTexture(canvas);
+  atlas.colorSpace = THREE.SRGBColorSpace;
+  atlas.anisotropy = Math.min(ctx.renderer.capabilities.getMaxAnisotropy(), Math.max(1, q.anisotropy));
+  atlas.generateMipmaps = true;
+  const signMat = new THREE.MeshStandardMaterial({ map: atlas, roughness: 0.8, metalness: 0, polygonOffset: true, polygonOffsetFactor: -1 });
+  const glowMat = new THREE.MeshBasicMaterial({ map: atlas, polygonOffset: true, polygonOffsetFactor: -1 });
+  glowMat.color.setScalar(VIEW.signGlowGain);
+  ownedMats.add(signMat); ownedMats.add(glowMat);
+  const quad = (w: number, h: number, r: AtlasRect, m: THREE.Matrix4): THREE.BufferGeometry => {
+    const g = new THREE.PlaneGeometry(w, h).toNonIndexed();
+    const uv = g.attributes.uv as THREE.BufferAttribute;
+    for (let i = 0; i < uv.count; i++) {
+      const u = uv.getX(i), v = uv.getY(i);
+      uv.setXY(i, (r.x + u * r.w) / atlasSize, 1 - (r.y + (1 - v) * r.h) / atlasSize);
+    }
+    g.setAttribute('uv1', uv.clone());
+    g.applyMatrix4(m);
+    return g;
+  };
+  const normalSigns: THREE.BufferGeometry[] = [], glowSigns: THREE.BufferGeometry[] = [];
+  for (const s of layout.signs) {
+    const g = quad(s.width, s.height, rects.get(s.id)!, poseMatrix(s.pos, s.yaw));
+    (FLOORS.signStyles[s.style]?.glow ? glowSigns : normalSigns).push(g);
+  }
+  const signMeshes: THREE.Mesh[] = [];
+  for (const [list, mat] of [[normalSigns, signMat], [glowSigns, glowMat]] as const) {
+    if (!list.length) continue;
+    const geo = mergeGeometries(list, false)!;
+    for (const g of list) g.dispose();
+    geo.computeBoundingSphere();
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = mat === glowMat ? 'signs:glow' : 'signs';
+    mesh.receiveShadow = true;
+    signMeshes.push(mesh);
+  }
+  // door plaques: instanced quads with per-instance atlas rects (attribute aRect)
+  let plaqueMesh: THREE.InstancedMesh | null = null;
+  if (plaqueJobs.length) {
+    const pg = new THREE.PlaneGeometry(PL.w, PL.h);
+    const rectAttr = new Float32Array(plaqueJobs.length * 4);
+    plaqueJobs.forEach((pj, i) => {
+      const r = rects.get(`plaque:${pj.door.id}`)!;
+      rectAttr.set([r.x / atlasSize, 1 - (r.y + r.h) / atlasSize, r.w / atlasSize, r.h / atlasSize], i * 4);
+    });
+    pg.setAttribute('aRect', new THREE.InstancedBufferAttribute(rectAttr, 4));
+    const pm = new THREE.MeshStandardMaterial({ map: atlas, roughness: 0.6, metalness: 0.3 });
+    pm.onBeforeCompile = (sh) => {
+      sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute vec4 aRect;').replace('#include <uv_vertex>', '#include <uv_vertex>\n#ifdef USE_MAP\nvMapUv = aRect.xy + uv * aRect.zw;\n#endif');
+    };
+    pm.customProgramCacheKey = () => 'es-plaque';
+    ownedMats.add(pm);
+    plaqueMesh = new THREE.InstancedMesh(pg, pm, plaqueJobs.length);
+    plaqueMesh.name = 'door:plaques';
+    plaqueMesh.frustumCulled = false;
+  }
+  /** Plaque on the leaf face that looks OUT of the owner cell (the corridor side), whichever anchor holds the leaf. */
+  const plaqueLocal = plaqueJobs.map((pj) => {
+    const e = pj.base.elements;
+    const inward = { x: Math.sin(pj.door.yaw), z: Math.cos(pj.door.yaw) };
+    const plusZInside = e[8] * inward.x + e[10] * inward.z > 0;
+    const z = (pj.leafT / 2 + PL.offsetM) * (plusZInside ? -1 : 1);
+    return new THREE.Matrix4().makeRotationY(plusZInside ? Math.PI : 0).setPosition(pj.leafW / 2, PL.y, z);
+  });
+  const plaqueIdx = new Map<EntityId, number>(plaqueJobs.map((pj, i) => [pj.door.id, i]));
+  const updatePlaque = (i: number): void => {
+    if (!plaqueMesh) return;
+    const rt = doors.get(plaqueJobs[i].door.id)!;
+    const lf = rt.leaves[0];
+    _m.multiplyMatrices(lf.base, _m2.makeRotationY(leafAngle(rt, lf.sign))).multiply(plaqueLocal[i]);
+    plaqueMesh.setMatrixAt(i, _m);
+    plaqueMesh.instanceMatrix.needsUpdate = true;
+  };
+
+  // ── assemble scene graph ──
+  const root = new THREE.Group();
+  root.name = `level:${layout.floor}:${layout.seed}`;
+  if (ctx.ambient !== false) {
+    const amb = new THREE.HemisphereLight(new THREE.Color(VIEW.ambient.sky), new THREE.Color(VIEW.ambient.ground), VIEW.ambient.intensity);
+    amb.name = 'level:ambient';
+    root.add(amb);
+  }
+  const cull = { dist: Infinity };
+  const bms: THREE.BatchedMesh[] = [];
+  const ims: THREE.InstancedMesh[] = [];
+  for (const g of [...groups.values()].sort((p, q2) => (p.key < q2.key ? -1 : 1))) {
+    if (g.batched) {
+      let verts = 0;
+      for (const geo of g.parts.values()) verts += geo.attributes.position.count;
+      const bm = new THREE.BatchedMesh(g.insts.length, verts, 0, g.mat);
+      bm.name = `${(g.mat as THREE.MeshStandardMaterial).name || g.mat.type}|${g.cast ? 'cast' : 'nocast'}|L${g.layer}`;
+      const gid = new Map<string, number>();
+      const radiusOfGeo = new Map<number, number>();
+      for (const [k, geo] of [...g.parts.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+        const id = bm.addGeometry(geo);
+        gid.set(k, id);
+        radiusOfGeo.set(id, bm.getBoundingSphereAt(id, _sphere)!.radius);
+      }
+      const radius = new Float32Array(g.insts.length);
+      g.ids = g.insts.map((it) => {
+        const geoId = gid.get(it.part)!;
+        const id = bm.addInstance(geoId);
+        bm.setMatrixAt(id, it.m);
+        if (!it.visible) bm.setVisibleAt(id, false);
+        radius[id] = radiusOfGeo.get(geoId)!;
+        return id;
+      });
+      bm.userData.radius = radius;
+      bm.userData.cull = cull;
+      bm.perObjectFrustumCulled = true;
+      bm.sortObjects = true;
+      bm.setCustomSort(cullSort as unknown as Parameters<THREE.BatchedMesh['setCustomSort']>[0]);
+      bm.castShadow = g.cast;
+      bm.receiveShadow = true;
+      bm.layers.set(g.layer);
+      if (g.dynamic) bm.frustumCulled = false;
+      else bm.computeBoundingSphere();
+      g.bm = bm;
+      bms.push(bm);
+      root.add(bm);
+    } else {
+      const geo0 = [...g.parts.values()][0];
+      const im = new THREE.InstancedMesh(g.emit ? geo0.clone() : geo0, g.mat, g.insts.length);
+      im.name = g.key;
+      g.insts.forEach((it, i) => im.setMatrixAt(i, it.visible ? it.m : ZERO));
+      if (g.emit) im.geometry.setAttribute('aEmit', new THREE.InstancedBufferAttribute(new Float32Array(g.emit), 1));
+      im.castShadow = g.cast;
+      im.receiveShadow = true;
+      im.layers.set(g.layer);
+      if (g.dynamic) { im.instanceMatrix.setUsage(THREE.DynamicDrawUsage); im.frustumCulled = false; }
+      else im.computeBoundingSphere();
+      g.im = im;
+      ims.push(im);
+      root.add(im);
+    }
+  }
+  for (const m of signMeshes) root.add(m);
+  if (plaqueMesh) { plaqueJobs.forEach((_, i) => updatePlaque(i)); root.add(plaqueMesh); }
+  const proxies = new THREE.Group();
+  proxies.name = 'level:proxies';
+  root.add(proxies);
+  for (const rt of doors.values()) proxies.add(rt.proxy);
+  for (const it of items.values()) proxies.add(it.proxy);
+  progress(0.97);
+
+  // ── interactables ──
+  const inter: Interactable[] = [];
+  const mkProxy = (id: string, p: Vec3): THREE.Object3D => { const o = new THREE.Object3D(); o.name = id; o.position.set(p.x, p.y, p.z); proxies.add(o); return o; };
+  for (const rt of doors.values()) {
+    if (rt.def.kind === 'exit') continue;
+    inter.push({ id: rt.def.id, kind: 'door', pos: { x: rt.def.pos.x, y: 1.0, z: rt.def.pos.z }, radius: rt.def.kind === 'double' ? 0.95 : 0.6, object: rt.proxy });
+  }
+  inter.push({ id: layout.exit.id, kind: 'exit', pos: { ...layout.exit.pos, y: 1.0 }, radius: 0.6, object: doors.get(layout.exit.doorId)?.proxy ?? mkProxy(layout.exit.id, layout.exit.pos) });
+  inter.push({ id: layout.panel.id, kind: 'panel', pos: layout.panel.pos, radius: 0.45, object: mkProxy(layout.panel.id, layout.panel.pos) });
+  const propById = new Map(layout.props.map((p) => [p.id, p]));
+  for (const h of layout.hideSpots) {
+    const prop = propById.get(h.propId);
+    const ip = (prop && interactWorld(prop)) ?? { x: (h.eye.x + h.exit.x) / 2, y: Math.max(0.5, h.eye.y), z: (h.eye.z + h.exit.z) / 2 };
+    inter.push({ id: h.id, kind: 'hide', pos: ip, radius: 0.5, object: mkProxy(h.id, ip) });
+  }
+  for (const it of items.values()) inter.push({ id: it.id, kind: it.kind === 'note' ? 'note' : 'item', pos: { ...it.pos, y: it.pos.y + 0.05 }, radius: 0.3, object: it.proxy });
+  for (const [id, e] of elevatorRefs) {
+    const f = e.world.elements;
+    const n = { x: f[8], z: f[10] };
+    const p = { x: f[12] + n.x * 0.35 + f[0] * (ELEVATOR_W / 2 + 0.2), y: 1.2, z: f[14] + n.z * 0.35 + f[2] * (ELEVATOR_W / 2 + 0.2) };
+    inter.push({ id, kind: 'elevator', pos: p, radius: 0.35, object: mkProxy(`${id}:call`, p) });
+  }
+  const bellProp = layout.props.find((p) => p.kind === 'bell');
+  if (bellProp) inter.push({ id: bellProp.id, kind: 'bell', pos: { ...bellProp.pos, y: bellProp.pos.y + 0.05 }, radius: 0.25, object: mkProxy(bellProp.id, bellProp.pos) });
+
+  // ── runtime state ──
+  let bellUntil = -1, bellStart = 0;
+  let lastTime = 0;
+  const bellWorld = bellProp ? poseMatrix(bellProp.pos, bellProp.yaw) : null;
+  interface HideRt { world: THREE.Matrix4; children: Array<{ local: THREE.Matrix4; refs: Ref[] }>; occ: boolean; angle: number }
+  const hides = new Map<EntityId, HideRt>();
+  for (const h of layout.hideSpots) {
+    const prop = propById.get(h.propId);
+    const refs = prop && propRefs.get(prop.id);
+    if (!prop || !refs) continue;
+    const pc = propPiece(prop.kind);
+    const children = [...refs.entries()].filter(([c]) => !!c).map(([c, list]) => ({ local: pc.childLocal.get(c) ?? new THREE.Matrix4(), refs: list }));
+    if (children.length) hides.set(h.id, { world: poseMatrix(prop.pos, prop.yaw), children, occ: false, angle: 0 });
+  }
+  const movingHides = new Set<HideRt>();
+  const swingRate = 1 / Math.max(0.05, VIEW.doorSwingS);
+  const eyesByProp = new Map(eyes.map((e) => [e.propId, e]));
+  const eyesByAnom = new Map(eyes.filter((e) => e.anomId).map((e) => [e.anomId!, e]));
+  const bedByProp = new Map(madeBeds.map((b) => [b.propId, b]));
+  const bedByAnom = new Map(madeBeds.filter((b) => b.anomId).map((b) => [b.anomId!, b]));
+  let fogRef: THREE.Fog | THREE.FogExp2 | null | undefined;
+  let fogParam = NaN;
+  /** Cull distance from the fog of the scene the view is in: beyond it less than view.cull.fogTransmittance remains. */
+  const updateCull = (): void => {
+    let o: THREE.Object3D | null = root;
+    while (o && !(o as THREE.Scene).isScene) o = o.parent;
+    const fog = o ? (o as THREE.Scene).fog : null;
+    const param = !fog ? -1 : (fog as THREE.FogExp2).isFogExp2 ? (fog as THREE.FogExp2).density : (fog as THREE.Fog).far;
+    if (fog === fogRef && param === fogParam) return;
+    fogRef = fog;
+    fogParam = param;
+    if (!fog) cull.dist = Infinity;
+    else if ((fog as THREE.FogExp2).isFogExp2) cull.dist = param > 0 ? Math.sqrt(-Math.log(VIEW.cull.fogTransmittance)) / param + VIEW.cull.marginM : Infinity;
+    else cull.dist = (fog as THREE.Fog).far + VIEW.cull.marginM;
+  };
+
+  const view: LevelView = {
+    root,
+    update(dt, time, camera) {
+      lastTime = time;
+      updateCull();
+      // doors
+      for (const rt of doors.values()) {
+        if (rt.angle === rt.target) continue;
+        const d = rt.target - rt.angle;
+        rt.angle += Math.sign(d) * Math.min(Math.abs(d), dt * swingRate);
+        setLeafMatrices(rt);
+        const pi = plaqueIdx.get(rt.def.id);
+        if (pi !== undefined) updatePlaque(pi);
+      }
+      // hide spot doors (wardrobe / locker ajar while occupied)
+      for (const h of movingHides) {
+        const tgt = h.occ ? VIEW.hideAjarRad : 0;
+        h.angle += Math.sign(tgt - h.angle) * Math.min(Math.abs(tgt - h.angle), dt * VIEW.hideAjarRadPerS);
+        for (const c of h.children) {
+          _m.multiplyMatrices(h.world, c.local).multiply(_m2.makeRotationY(h.angle));
+          for (const r of c.refs) setRef(r, _m);
+        }
+        if (Math.abs(h.angle - tgt) < 1e-6) movingHides.delete(h);
+      }
+      // elevator
+      for (const e of elevatorRefs.values()) {
+        if (e.t < 0) continue;
+        e.t += dt;
+        const E = VIEW.elevator;
+        const open = e.t < E.openS ? e.t / E.openS : e.t < E.openS + E.holdS ? 1 : Math.max(0, 1 - (e.t - E.openS - E.holdS) / E.closeS);
+        const ease = open * open * (3 - 2 * open);
+        for (const [child, list] of e.refs) {
+          if (!child) continue;
+          const local = e.pc.childLocal.get(child);
+          if (!local) continue;
+          if (child === 'KIT_elevator_needle') _m.multiplyMatrices(e.world, local).multiply(_m2.makeRotationZ(Math.sin(e.t * E.needleRate) * E.needleRad));
+          else if (child.startsWith('KIT_elevator_leaf')) _m.multiplyMatrices(e.world, local).multiply(_m2.makeTranslation((child.endsWith('_L') ? -1 : 1) * ease * (e.slide.get(child) ?? ELEVATOR_W / 2), 0, 0));
+          else continue;
+          for (const r of list) setRef(r, _m);
+        }
+        if (e.t > E.openS + E.holdS + E.closeS) e.t = -1;
+      }
+      // bell
+      if (bellProp && bellWorld && bellUntil > 0) {
+        const k = time < bellUntil ? (bellUntil - time) / VIEW.bell.seconds : 0;
+        const a = Math.sin((time - bellStart) * VIEW.bell.hz * Math.PI * 2) * VIEW.bell.amp * k;
+        _m.copy(bellWorld).multiply(_m2.makeRotationZ(a)).multiply(_m3.makeRotationX(a * VIEW.bell.tiltRatio));
+        for (const list of propRefs.get(bellProp.id)!.values()) for (const r of list) setRef(r, _m);
+        if (k <= 0) bellUntil = -1;
+      }
+      // portrait eyes: hidden, idle dim pinpoints (anomaly portraits), or wide open and turned to the camera
+      if (eyes.length) {
+        let camDone = false;
+        for (const e of eyes) {
+          const state = time < e.until ? 2 : e.anomId ? 1 : 0;
+          if (state === e.state && state !== 2) continue;
+          if (state === 0) { for (const r of e.refs) showRef(r, false); e.state = 0; continue; }
+          if (!camDone) { camera.getWorldPosition(_v); camDone = true; }
+          const sc = state === 2 ? 1 : VIEW.eyes.idle;
+          const look = state === 2 ? Math.atan2(_v.x - e.pos.x, _v.z - e.pos.z) - e.yaw : 0;
+          e.refs.forEach((r, k) => {
+            const sx = k === 0 ? -1 : 1;
+            _m.makeRotationY(e.yaw).setPosition(e.pos.x, e.pos.y, e.pos.z);
+            _m.multiply(_m2.makeTranslation(sx * VIEW.eyes.sep / 2 + Math.sin(look) * VIEW.eyes.lookShiftM, 0, 0)).multiply(_m3.makeScale(sc, sc, sc));
+            setRef(r, _m);
+            showRef(r, true);
+          });
+          e.state = state;
+        }
+      }
+      // fixture emissives
+      for (const f of fixRt.values()) {
+        if (!f.refs.length) continue;
+        const b = f.always ? 1 : f.mode === 'off' ? FLOORS.flicker.deadEmissive : FLICK ? FLICK.fixtureFlicker(f.seed, f.mode, time) : f.mode === 'on' ? 1 : (Math.sin(time * 37 + f.seed) > 0 ? 1 : 0.1);
+        for (const r of f.refs) {
+          const attr = r.g.im?.geometry.getAttribute('aEmit') as THREE.InstancedBufferAttribute | undefined;
+          if (!attr) continue;
+          if (attr.getX(r.i) !== b) { attr.setX(r.i, b); attr.needsUpdate = true; }
+        }
+      }
+    },
+    setDoor(msg) {
+      const rt = doors.get(msg.id);
+      if (rt) { rt.target = msg.open ? 1 : 0; rt.locked = msg.locked; }
+    },
+    setLight(msg) {
+      const f = fixRt.get(msg.id);
+      if (f) f.mode = msg.mode;
+    },
+    setItem(msg) {
+      const it = items.get(msg.id);
+      if (!it) return;
+      it.visible = !msg.used && msg.heldBy === null;
+      it.pos = { ...msg.pos };
+      poseMatrix(it.pos, it.yaw, _m);
+      for (const r of it.refs) { setRef(r, _m); showRef(r, it.visible); }
+      it.proxy.position.set(it.pos.x, it.pos.y + 0.05, it.pos.z);
+      it.proxy.visible = it.visible;
+    },
+    setHideOccupied(id, occupied) {
+      const h = hides.get(id);
+      if (!h || h.occ === occupied) return;
+      h.occ = occupied;
+      movingHides.add(h);
+    },
+    fixtures() {
+      return layout.lights.map((l) => {
+        const f = fixRt.get(l.id)!;
+        return { id: l.id, pos: { ...l.pos }, color: l.color, intensity: l.intensity, range: l.range, mode: f.always ? 'on' : f.mode, kind: l.kind };
+      });
+    },
+    interactables() { return inter; },
+    playScare(kind, id, params) {
+      if (kind === 'elevator' || kind === 'elevator_move') {
+        const e = (id && elevatorRefs.get(id)) || elevatorRefs.values().next().value;
+        if (e) e.t = 0;
+      } else if (kind === 'bell' || kind === 'bell_ring') {
+        bellStart = lastTime;
+        bellUntil = lastTime + VIEW.bell.seconds;
+      } else if (kind === 'portrait_eyes') {
+        const secs = typeof params?.seconds === 'number' ? params.seconds : VIEW.eyes.seconds;
+        const targets = id ? [eyesByAnom.get(id) ?? eyesByProp.get(id)].filter((e): e is EyesRt => !!e) : eyes.filter((e) => e.anomId);
+        for (const e of targets) e.until = lastTime + secs;
+      } else if (kind === 'made_bed') {
+        const bed = id ? bedByAnom.get(id) ?? bedByProp.get(id) : madeBeds.find((b) => b.anomId);
+        if (bed && !bed.shown) { bed.shown = true; for (const r of bed.refs) showRef(r, true); }
+      }
+    },
+    dispose() {
+      for (const bm of bms) bm.dispose();
+      for (const im of ims) { im.geometry.dispose(); im.dispose(); }
+      for (const g of groups.values()) for (const geo of g.parts.values()) geo.dispose();
+      for (const m of signMeshes) m.geometry.dispose();
+      plaqueMesh?.geometry.dispose();
+      plaqueMesh?.dispose();
+      for (const m of ownedMats) m.dispose();
+      atlas.dispose();
+      hpTex?.dispose();
+      root.removeFromParent();
+    },
+    compile(renderer, camera, scene) {
+      const mask = camera.layers.mask;
+      camera.layers.enableAll();
+      renderer.compile(scene ?? root, camera);
+      camera.layers.mask = mask;
+      if (!scene) return;
+      // Shadow-depth programs compile on a caster's first shadow render, and culling delays that until the caster
+      // enters a shadow frustum: one offscreen frame with every instance drawn and every shadow map refreshed.
+      const dist = cull.dist;
+      cull.dist = Infinity;
+      const keep = bms.map((bm) => bm.frustumCulled);
+      for (const bm of bms) { bm.perObjectFrustumCulled = false; bm.frustumCulled = false; }
+      const refresh = (): void => scene.traverse((o) => {
+        const l = o as THREE.Light & { shadow?: THREE.LightShadow };
+        if (l.isLight && l.castShadow && l.shadow) l.shadow.needsUpdate = true;
+      });
+      refresh();
+      const rt = new THREE.WebGLRenderTarget(1, 1);
+      const prev = renderer.getRenderTarget();
+      renderer.setRenderTarget(rt);
+      renderer.render(scene, camera);
+      renderer.setRenderTarget(prev);
+      rt.dispose();
+      bms.forEach((bm, i) => { bm.perObjectFrustumCulled = true; bm.frustumCulled = keep[i]; });
+      cull.dist = dist;
+      refresh();
+    },
+    debugDoorLeaf(id: EntityId): number[] | null {
+      const rt = doors.get(id);
+      if (!rt) return null;
+      const r = rt.leaves[0].refs[0];
+      return r.g.insts[r.i].m.elements.slice();
+    },
+    debugScares() {
+      return {
+        eyes: eyes.filter((e) => e.state === 2).map((e) => e.propId).sort(),
+        beds: madeBeds.filter((b) => b.shown).map((b) => b.propId).sort(),
+      };
+    },
+    debugMinY() {
+      let minY = Infinity, mesh = '', checked = 0;
+      for (const g of groups.values()) {
+        for (const it of g.insts) {
+          if (!it.visible) continue;
+          const pos = g.parts.get(it.part)!.attributes.position;
+          for (let i = 0; i < pos.count; i++) {
+            _v.fromBufferAttribute(pos, i).applyMatrix4(it.m);
+            checked++;
+            if (_v.y < minY) { minY = _v.y; mesh = it.part; }
+          }
+        }
+      }
+      for (const m of signMeshes) {
+        const pos = m.geometry.attributes.position;
+        for (let i = 0; i < pos.count; i++) { checked++; if (pos.getY(i) < minY) { minY = pos.getY(i); mesh = m.name; } }
+      }
+      return { minY, mesh, checked };
+    },
+    stats() {
+      let instances = 0, triangles = 0;
+      const mats = new Set<string>();
+      for (const g of groups.values()) {
+        mats.add(g.mat.uuid);
+        for (const it of g.insts) { instances++; triangles += g.parts.get(it.part)!.attributes.position.count / 3; }
+      }
+      for (const m of signMeshes) { triangles += m.geometry.attributes.position.count / 3; mats.add((m.material as THREE.Material).uuid); }
+      if (plaqueMesh) { instances += plaqueMesh.count; triangles += 2 * plaqueMesh.count; mats.add((plaqueMesh.material as THREE.Material).uuid); }
+      const instanced = ims.length + (plaqueMesh ? 1 : 0);
+      return {
+        batchedMeshes: bms.length, instancedMeshes: instanced, meshes: signMeshes.length, drawObjects: bms.length + instanced + signMeshes.length,
+        materials: mats.size, instances, triangles: Math.round(triangles), cullDistance: cull.dist, fallbackNodes: [...new Set(fallbackNodes)].sort(),
+      };
+    },
+  };
+  progress(1);
+  return view;
+}

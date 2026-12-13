@@ -1,0 +1,16 @@
+asset: ambientcg:Fabric048
+page: https://ambientcg.com/a/Fabric048
+download: https://ambientcg.com/get?file=Fabric048_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: mattress
+process: {"stains":{"seed":3,"cells":2,"coverage":0.35,"strength":0.4,"color":"#a08050","rim":0.5}}
+orm_sources: ao=map roughness=map metalness=white(scalar decides)
+hash: 6d366f89167c55f7
+file: color.ktx2 148837
+file: normal.ktx2 1145861
+file: orm.ktx2 186258
+file: color_512.ktx2 55234
+file: normal_512.ktx2 264342
+file: orm_512.ktx2 62126

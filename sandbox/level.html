@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="el">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>level viewer</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #000; overflow: hidden; color: #cfc; font: 12px monospace; }
+      #app { position: fixed; inset: 0; }
+      #hud { position: fixed; top: 6px; left: 8px; z-index: 10; white-space: pre; text-shadow: 0 0 3px #000; pointer-events: none; }
+      #help { position: fixed; bottom: 6px; left: 8px; z-index: 10; color: #9a9; pointer-events: none; }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <div id="hud"></div>
+    <div id="help">click: mouse look · WASD move · Shift fast · Space/C up/down (fly) · G walk/fly · L flashlight · V eye/camcorder layers · N next seed</div>
+    <script type="module" src="/src/sandbox/level.ts"></script>
+  </body>
+</html>

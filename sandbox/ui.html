@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="el">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ΕΚΤΟΣ ΣΕΖΟΝ — UI sandbox</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+      /* stand-in for the 3D view behind the HUD */
+      #scene { position: fixed; inset: 0; }
+      #scene.dark {
+        background:
+          radial-gradient(ellipse 22% 30% at 50% 47%, rgba(255, 236, 200, 0.10), transparent 70%),
+          linear-gradient(to bottom, #07080a 0%, #0d0c0b 42%, #0a0908 58%, #050505 100%);
+      }
+      #scene.dark::before { content: ""; position: absolute; left: 38%; right: 38%; top: 30%; bottom: 30%; border: 1px solid #141210; background: #0b0a09; }
+      #scene.lit {
+        background:
+          radial-gradient(ellipse 38% 46% at 50% 50%, #d8cdb5 0%, #a2957c 35%, #4a4238 70%, #141210 100%);
+      }
+      #scene.nv {
+        background:
+          radial-gradient(ellipse 45% 55% at 50% 50%, #9fb59a 0%, #5d7058 45%, #26301f 85%, #121810 100%);
+      }
+      #scene.nv::after { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(to bottom, rgba(0,0,0,.18) 0 1px, transparent 1px 3px); }
+      #reelstub { position: absolute; inset: 0; background: radial-gradient(ellipse at 50% 55%, #6f8269 0%, #2d3a28 60%, #10160d 100%); }
+      #reelstub::after { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(to bottom, rgba(0,0,0,.2) 0 1px, transparent 1px 3px); }
+    </style>
+  </head>
+  <body>
+    <div id="scene"></div>
+    <!-- Greek mock data for the sandbox (no Greek is allowed in .ts files). -->
+    <script type="application/json" id="mock">
+      {
+        "names": ["Γιώργος", "Μαρία", "Νίκος", "Ελένη-Χριστίνα"],
+        "longNames": ["ΜΜΜΜΜΜΜΜΜΜΜΜΜΜΜΜΜΜΜΜ", "Παναγιωτοπουλόπουλος", "xXDarkLordXx12345678", "Κωνσταντινίδης-Ρήγα"],
+        "code": "ΚΡΒ-482",
+        "objective": [
+          { "text": "Ασφάλειες 1/3", "done": false },
+          { "text": "Τράβηξε τον υπάλληλο στο δωμάτιο 214", "done": false, "progress": 0.4 }
+        ],
+        "objectiveDone": [
+          { "text": "Ασφάλειες 3/3", "done": true },
+          { "text": "Βίντεο 5 δευτερολέπτων από την πισίνα", "done": false, "progress": 0.65 },
+          { "text": "Η έξοδος άνοιξε: βγες από την πίσω πόρτα", "done": false }
+        ],
+        "items": ["Ασφάλεια", "Ασφάλεια", "Μπαταρία"],
+        "prompt": "[{key}] Πάρε την ασφάλεια",
+        "abilities": ["Σβήσε τα φώτα", "Κλείσε πόρτα", "Εφόρμηση", "Το κουδούνι"],
+        "toasts": [
+          ["Μαρία: Το τέρας!", "ping"],
+          ["Βρέθηκε ασφάλεια (2/3)", "good"],
+          ["Η μπαταρία του φακού τελειώνει", "warn"],
+          ["Ο Νίκος έπεσε", "bad"]
+        ],
+        "joinBad": "ΧΧ-12",
+        "ccbyFixture": [
+          { "file": "fixture.md", "title": "Fixture: long door creak recorded in an empty corridor", "author": "Fixture Author A", "source": "https://example.org/fixture/1", "licence": "CC-BY 4.0" },
+          { "file": "fixture.md", "title": "Fixture: ventilation hum", "author": "Fixture Author B", "source": "https://example.org/fixture/2", "licence": "CC-BY 3.0" },
+          { "file": "fixture.md", "title": "Fixture: wallpaper scan", "author": "Fixture Author C", "source": "", "licence": "CC-BY-SA 4.0" },
+          { "file": "fixture.md", "title": "Fixture: carpet", "author": "", "source": "https://example.org/fixture/4", "licence": "CC0" }
+        ]
+      }
+    </script>
+    <script type="module" src="/src/sandbox/ui.ts"></script>
+  </body>
+</html>

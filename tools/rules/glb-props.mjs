@@ -1,0 +1,495 @@
+// GLB kit/props/items/held vs src/config/kit.json + props.json, read with @gltf-transform/core (not Blender's report).
+// Per root node (KIT_/PROP_/ITEM_/HELD_): present; bbox incl. children in the node's own frame within TOL of the
+// config (size AND origin convention); floor-standing pieces have no vertex below -FLOOR_TOL; kit + big props carry
+// TEXCOORD_1; every material has an occlusionTexture on texCoord 1; material names are known ids (and a prop uses
+// only its own props.json "mats"); config anchors (lightAnchor, lensAnchor) exist where the config puts them;
+// triangle budgets; root transforms are identity; the four GLBs together stay under the size budget.
+// Also: wall props standing on the floor (no mount) have no vertex under the floor either; every KIT_wall* slab
+// (its M_wall faces) is exactly [-cell/2, cell/2] x [0, wallH] x [0, wallT] and its trims stand proud by at most
+// TRIM_PROUD_MAX; the KIT_pillar body is 2..5 mm wider per side than wallT (a body flush with the walls' room face
+// z-fights at every T-junction, wall end and convex corner); decal materials (0..1 image fit) are upright and not
+// mirrored when seen from their front (u grows to the right, glTF v grows downward).
+//
+// Origin conventions checked here (written by blender/props.py, documented there):
+//   floor / surface props and items: origin at the floor contact centre, bottom at y = 0, front +Z.
+//   wall props: origin at the centre of the BACK face, at the BOTTOM: x centred, y in [0, h], z in [0, d].
+//   ceiling props: origin at the TOP centre (on the ceiling), hanging down: y in [-h, 0].
+//   handheld: centred on all axes, front +Z.
+//   kit: as kit.json "pieces"; door leaves: hinge axis at the origin on the leaf's -X edge, leaf x in [0, w],
+//        bottom 1 cm above the floor (y in [gapH/2, gapH/2 + h]); z is the leaf thickness plus handles (not checked).
+import { NodeIO, Document } from '@gltf-transform/core';
+import { readFileSync, existsSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+
+export const name = 'glb-props (GLB nodes vs kit.json/props.json: bbox 2 cm, floor, UV1, AO, mats, anchors, tris, wall slab, pillar z-fight, decal UV)';
+
+const MODELS = 'public/assets/models';
+const GLBS = ['kit', 'props', 'items', 'held'];
+const TOL = 0.02; // m, bbox tolerance (SPEC ACCEPTANCE: prop sizes within 2 cm)
+const FLOOR_TOL = 0.005; // m, lowest allowed vertex under the floor (GAME.md 6)
+const ANCHOR_TOL = 0.01; // m
+const TRI_BUDGET = 3000; // per prop/item/held node
+const TRI_BUDGET_BIG = 6000; // per kit piece and big prop
+const BIG_VOLUME = 0.5; // m^3 of the props.json size box: "big" prop
+const EYE_CLEARANCE = 0.06; // m, free space around props.json hide.eye (camera near plane + head)
+const SIZE_BUDGET_BYTES = 25 * 1024 * 1024;
+const SLAB_TOL = 0.002; // m, KIT_wall* M_wall faces vs [-cell/2, cell/2] x [0, wallH] x [0, wallT]
+const TRIM_PROUD_MAX = 0.0185; // m, trims beyond the wall face (kit.py: <= 1.8 cm; wall props are placed past them)
+const PILLAR_PROUD = [0.002, 0.005]; // m, KIT_pillar body half-extent minus wallT (never coplanar with a wall face)
+// Decal materials: the face the image is seen on, and the image "up" seen from there (three-space, node frame).
+const DECALS = {
+  M_paper_poster: { front: [0, 0, 1], up: [0, 1, 0] },
+  M_portrait_canvas: { front: [0, 0, 1], up: [0, 1, 0] },
+  M_crt_screen: { front: [0, 0, 1], up: [0, 1, 0] },
+  M_exit_sign_emissive: { front: [0, 0, 1], up: [0, 1, 0] },
+  M_paper_note: { front: [0, 1, 0], up: [0, 0, -1] }, // lying flat, read from its +Z side
+};
+const DECAL_CORR = 0.95; // |corr| of u with "right" and of v with "up" over the front faces
+const DECAL_SPAN = 0.9; // the image fit covers at least this much of 0..1 in u and v on the front
+// Door leaf geometry not in kit.json yet (contract request): prefer kit.json keys when they appear.
+const LEAF = (kit) => ({ gapW: kit.doorLeafGapW ?? 0.04, gapH: kit.doorLeafGapH ?? 0.02, t: kit.doorLeafT ?? 0.045 });
+
+// ------------------------------------------------------------------------------------------- math
+
+function mat4Mul(a, b) {
+  const o = new Array(16).fill(0);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
+  return o;
+}
+const IDENT = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+function xform(m, p) {
+  return [
+    m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+    m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+    m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+  ];
+}
+
+// ------------------------------------------------------------------------------------------- inspection
+
+/** Inspect a gltf-transform Document: every scene root and named node with bbox (own frame, incl. children),
+ * tris, UV1 coverage, materials, children names and positions in the root frame. */
+export function inspectDoc(doc) {
+  const root = doc.getRoot();
+  const nodes = new Map();
+  const scene = root.getDefaultScene() ?? root.listScenes()[0];
+  const roots = scene ? scene.listChildren() : root.listNodes().filter((n) => !n.getParentNode?.());
+  for (const r of roots) {
+    const info = {
+      name: r.getName(), matrix: r.getMatrix(), min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity],
+      tris: 0, prims: 0, primsUV1: 0, mats: new Set(), children: new Map(), verts: 0, triPos: [],
+      matBox: new Map(), decals: new Map(),
+    };
+    const walk = (n, m) => {
+      const mesh = n.getMesh();
+      if (mesh) {
+        for (const prim of mesh.listPrimitives()) {
+          info.prims++;
+          if (prim.getAttribute('TEXCOORD_1')) info.primsUV1++;
+          const mat = prim.getMaterial();
+          const mname = mat ? mat.getName() : '';
+          if (mat) info.mats.add(mname);
+          const pos = prim.getAttribute('POSITION');
+          const el = [0, 0, 0];
+          const mb = info.matBox.get(mname) ?? { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+          info.matBox.set(mname, mb);
+          for (let i = 0; i < pos.getCount(); i++) {
+            pos.getElement(i, el);
+            const w = xform(m, el);
+            for (let k = 0; k < 3; k++) { if (w[k] < info.min[k]) info.min[k] = w[k]; if (w[k] > info.max[k]) info.max[k] = w[k]; }
+            for (let k = 0; k < 3; k++) { if (w[k] < mb.min[k]) mb.min[k] = w[k]; if (w[k] > mb.max[k]) mb.max[k] = w[k]; }
+          }
+          const uv0 = prim.getAttribute('TEXCOORD_0');
+          if (DECALS[mname] && uv0) {
+            const list = info.decals.get(mname) ?? [];
+            info.decals.set(mname, list);
+            const idx0 = prim.getIndices();
+            const n0 = idx0 ? idx0.getCount() : pos.getCount();
+            const uvEl = [0, 0];
+            for (let i = 0; i + 2 < n0; i += 3) {
+              const t = { p: [], uv: [] };
+              for (let j = 0; j < 3; j++) {
+                const vi = idx0 ? idx0.getScalar(i + j) : i + j;
+                pos.getElement(vi, el);
+                t.p.push(xform(m, el));
+                uv0.getElement(vi, uvEl);
+                t.uv.push([uvEl[0], uvEl[1]]);
+              }
+              list.push(t);
+            }
+          }
+          info.verts += pos.getCount();
+          const idx = prim.getIndices();
+          info.tris += Math.floor((idx ? idx.getCount() : pos.getCount()) / 3);
+          const nIdx = idx ? idx.getCount() : pos.getCount();
+          for (let i = 0; i < nIdx; i++) {
+            pos.getElement(idx ? idx.getScalar(i) : i, el);
+            info.triPos.push(...xform(m, el));
+          }
+        }
+      }
+      for (const c of n.listChildren()) {
+        const cm = mat4Mul(m, c.getMatrix());
+        info.children.set(c.getName(), { pos: xform(cm, [0, 0, 0]), matrix: cm });
+        walk(c, cm);
+      }
+    };
+    walk(r, IDENT);
+    nodes.set(info.name, info);
+  }
+  const materials = root.listMaterials().map((m) => {
+    const occ = m.getOcclusionTexture();
+    const occInfo = m.getOcclusionTextureInfo();
+    return { name: m.getName(), occlusion: !!occ, occTexCoord: occInfo ? occInfo.getTexCoord() : null };
+  });
+  const extensions = root.listExtensionsUsed().map((e) => e.extensionName);
+  return { nodes, materials, extensions };
+}
+
+/** The JSON chunk of a GLB, as written (no extension filtering). */
+export function glbJson(path) {
+  const b = readFileSync(path);
+  const len = b.readUInt32LE(12);
+  return JSON.parse(b.subarray(20, 20 + len).toString('utf8'));
+}
+
+export async function inspectGlb(path) {
+  const io = new NodeIO();
+  const doc = await io.read(path);
+  const out = inspectDoc(doc);
+  out.bytes = statSync(path).size;
+  out.extensionsUsed = glbJson(path).extensionsUsed ?? []; // raw file: gltf-transform drops extensions it does not know
+  return out;
+}
+
+// ------------------------------------------------------------------------------------------- expectations
+
+function loadJson(p) { return JSON.parse(readFileSync(p, 'utf8')); }
+
+/** Distance from point p to triangle (a, b, c) (Ericson, Real-Time Collision Detection 5.1.5). */
+export function pointTriDist(p, a, b, c) {
+  const sub = (u, v) => [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+  const dot = (u, v) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+  const ab = sub(b, a), ac = sub(c, a), ap = sub(p, a);
+  const d1 = dot(ab, ap), d2 = dot(ac, ap);
+  let q;
+  if (d1 <= 0 && d2 <= 0) q = a;
+  else {
+    const bp = sub(p, b), d3 = dot(ab, bp), d4 = dot(ac, bp);
+    const cp = sub(p, c), d5 = dot(ab, cp), d6 = dot(ac, cp);
+    const vc = d1 * d4 - d3 * d2, vb = d5 * d2 - d1 * d6, va = d3 * d6 - d5 * d4;
+    if (d3 >= 0 && d4 <= d3) q = b;
+    else if (d6 >= 0 && d5 <= d6) q = c;
+    else if (vc <= 0 && d1 >= 0 && d3 <= 0) { const v = d1 / (d1 - d3); q = [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v]; }
+    else if (vb <= 0 && d2 >= 0 && d6 <= 0) { const w = d2 / (d2 - d6); q = [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w]; }
+    else if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+      const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+      q = [b[0] + (c[0] - b[0]) * w, b[1] + (c[1] - b[1]) * w, b[2] + (c[2] - b[2]) * w];
+    } else {
+      const den = 1 / (va + vb + vc), v = vb * den, w = vc * den;
+      q = [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w];
+    }
+  }
+  return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+}
+
+/** Orientation of a decal seen from its front: area-weighted correlations of u with "right" and of v (glTF, grows
+ * downward in the image) with "up" over the triangles that face the front, and the u / v spans there. */
+export function decalStats(tris, front, up) {
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const right = cross(up, front);
+  const rows = [];
+  let uMin = Infinity, uMax = -Infinity, vMin = Infinity, vMax = -Infinity;
+  for (const t of tris) {
+    const n = cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0]));
+    const a2 = Math.hypot(...n);
+    if (a2 < 1e-12 || dot(n, front) / a2 < 0.5) continue;
+    const c = [0, 1, 2].map((k) => (t.p[0][k] + t.p[1][k] + t.p[2][k]) / 3);
+    const u = (t.uv[0][0] + t.uv[1][0] + t.uv[2][0]) / 3, v = (t.uv[0][1] + t.uv[1][1] + t.uv[2][1]) / 3;
+    rows.push([a2, dot(c, right), dot(c, up), u, v]);
+    for (const q of t.uv) { uMin = Math.min(uMin, q[0]); uMax = Math.max(uMax, q[0]); vMin = Math.min(vMin, q[1]); vMax = Math.max(vMax, q[1]); }
+  }
+  const corr = (i, j) => {
+    const W = rows.reduce((a, r) => a + r[0], 0);
+    const mi = rows.reduce((a, r) => a + r[0] * r[i], 0) / W, mj = rows.reduce((a, r) => a + r[0] * r[j], 0) / W;
+    let cij = 0, cii = 0, cjj = 0;
+    for (const r of rows) { cij += r[0] * (r[i] - mi) * (r[j] - mj); cii += r[0] * (r[i] - mi) ** 2; cjj += r[0] * (r[j] - mj) ** 2; }
+    return cii > 0 && cjj > 0 ? cij / Math.sqrt(cii * cjj) : 0;
+  };
+  if (!rows.length) return { front: 0, corrU: 0, corrV: 0, spanU: 0, spanV: 0 };
+  return { front: rows.length, corrU: corr(1, 3), corrV: corr(2, 4), spanU: uMax - uMin, spanV: vMax - vMin };
+}
+
+function minDist(triPos, p) {
+  let best = Infinity;
+  for (let i = 0; i < triPos.length; i += 9) {
+    const d = pointTriDist(p, triPos.slice(i, i + 3), triPos.slice(i + 3, i + 6), triPos.slice(i + 6, i + 9));
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+/** Expected root nodes per GLB, derived from the configs (single source). */
+export function expectations(kit, props) {
+  const out = [];
+  const c = kit.cell, H = kit.wallH, T = kit.wallT, P = kit.pillar;
+  const kitMats = new Set([...(kit.materialSlots.match(/M_[a-z_]+/g) ?? [])]);
+  const allPropMats = new Set();
+  for (const group of ['props', 'items', 'handheld']) for (const d of Object.values(props[group])) for (const m of d.mats) allPropMats.add('M_' + m);
+  const kitAllowed = new Set([...kitMats, ...allPropMats]);
+  for (const piece of Object.keys(kit.pieces)) {
+    if (piece === 'KIT_baseboard') continue; // "included inside every wall piece, not separate"
+    let min, max;
+    if (piece === 'KIT_floor') { min = [-c / 2, 0, -c / 2]; max = [c / 2, 0, c / 2]; }
+    else if (piece === 'KIT_ceiling') { min = [-c / 2, H, -c / 2]; max = [c / 2, H, c / 2]; }
+    else if (piece === 'KIT_pillar') { min = [-P / 2, 0, -P / 2]; max = [P / 2, H, P / 2]; }
+    else { min = [-c / 2, 0, 0]; max = [c / 2, H, T]; }
+    const children = piece === 'KIT_wall_elevator' ? ['KIT_elevator_leaf_L', 'KIT_elevator_leaf_R'] : [];
+    const slab = piece.startsWith('KIT_wall') ? { min: [-c / 2, 0, 0], max: [c / 2, H, T] } : null;
+    const pillarBody = piece === 'KIT_pillar' ? T : null;
+    out.push({ glb: 'kit', node: piece, min, max, cls: 'kit', big: true, floor: true, mats: kitAllowed, children, anchors: [], slab, pillarBody });
+  }
+  const L = LEAF(kit);
+  for (const [node, w] of [['KIT_door_leaf', kit.doorW - L.gapW], ['KIT_door_double_leaf', (kit.doubleDoorW - L.gapW) / 2 - 0.005], ['KIT_door_exit_leaf', kit.doorW - L.gapW]]) {
+    out.push({
+      glb: 'kit', node, min: [0, L.gapH / 2, -L.t / 2], max: [w, L.gapH / 2 + kit.doorH - L.gapH, L.t / 2], axes: [true, true, false],
+      cls: 'kit', big: true, floor: true, mats: kitAllowed, children: node === 'KIT_door_leaf' ? ['ANCHOR_plaque'] : [], anchors: [],
+    });
+  }
+  const groups = [['props', 'props'], ['items', 'items'], ['held', 'handheld']];
+  for (const [glb, key] of groups) {
+    for (const [kind, d] of Object.entries(props[key])) {
+      const [w, h, dep] = d.size;
+      const placement = key === 'items' ? 'item' : key === 'handheld' ? 'held' : d.placement;
+      let min, max;
+      if (placement === 'wall') { min = [-w / 2, 0, 0]; max = [w / 2, h, dep]; }
+      else if (placement === 'ceiling') { min = [-w / 2, -h, -dep / 2]; max = [w / 2, 0, dep / 2]; }
+      else if (placement === 'held') { min = [-w / 2, -h / 2, -dep / 2]; max = [w / 2, h / 2, dep / 2]; }
+      else { min = [-w / 2, 0, -dep / 2]; max = [w / 2, h, dep / 2]; }
+      const anchors = [];
+      if (d.lightAnchor) anchors.push(['ANCHOR_light', d.lightAnchor]);
+      if (d.lensAnchor) anchors.push(['ANCHOR_lens', d.lensAnchor]);
+      const children = [];
+      if (kind === 'fuse_panel') children.push('ANCHOR_fuse_0', 'ANCHOR_fuse_1', 'ANCHOR_fuse_2');
+      if (kind === 'wardrobe') children.push('PROP_wardrobe_door');
+      out.push({
+        glb, node: d.node, kind, min, max, cls: placement, big: key === 'props' && w * h * dep >= BIG_VOLUME,
+        // wall props without a mount stand on the floor against the wall (wardrobe, toilet, locker...)
+        floor: placement === 'floor' || placement === 'surface' || placement === 'item' || (placement === 'wall' && !(d.mount > 0)),
+        mats: new Set(d.mats.map((m) => 'M_' + m)), children, anchors, eye: d.hide ? d.hide.eye : null,
+      });
+    }
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------------------------------- checks
+
+const f3 = (v) => `(${v.map((x) => x.toFixed(3)).join(', ')})`;
+const isIdentity = (m) => m.every((x, i) => Math.abs(x - IDENT[i]) < 1e-5);
+
+/** inspected: { kit|props|items|held: inspectDoc result | null }. Returns { checked, violations, stats }. */
+export function check(expect, inspected, opts = {}) {
+  const violations = [];
+  const stats = [];
+  let checked = 0;
+  for (const e of expect) {
+    const doc = inspected[e.glb];
+    if (!doc) continue; // missing GLB reported once below
+    const n = doc.nodes.get(e.node);
+    checked++;
+    if (!n) { violations.push(`${e.glb}.glb: node ${e.node} missing`); continue; }
+    if (!isIdentity(n.matrix)) violations.push(`${e.glb}.glb ${e.node}: root transform is not identity`);
+    if (!Number.isFinite(n.min[0])) { violations.push(`${e.glb}.glb ${e.node}: no geometry`); continue; }
+    let err = 0;
+    const axes = e.axes ?? [true, true, true];
+    for (let k = 0; k < 3; k++) {
+      if (!axes[k]) continue;
+      err = Math.max(err, Math.abs(n.min[k] - e.min[k]), Math.abs(n.max[k] - e.max[k]));
+    }
+    if (err > TOL) violations.push(`${e.glb}.glb ${e.node}: bbox ${f3(n.min)}..${f3(n.max)} vs config ${f3(e.min)}..${f3(e.max)} (err ${(err * 100).toFixed(1)} cm > ${TOL * 100} cm)`);
+    if (e.floor && n.min[1] < -FLOOR_TOL) violations.push(`${e.glb}.glb ${e.node}: lowest vertex y=${n.min[1].toFixed(4)} below the floor`);
+    if ((e.cls === 'kit' || e.big) && n.primsUV1 < n.prims) violations.push(`${e.glb}.glb ${e.node}: ${n.prims - n.primsUV1} of ${n.prims} primitives lack TEXCOORD_1`);
+    const budget = e.cls === 'kit' || e.big ? TRI_BUDGET_BIG : TRI_BUDGET;
+    if (n.tris > budget) violations.push(`${e.glb}.glb ${e.node}: ${n.tris} triangles > budget ${budget}`);
+    for (const m of n.mats) if (!e.mats.has(m)) violations.push(`${e.glb}.glb ${e.node}: material ${m} not in its config mats`);
+    for (const c of e.children) if (!n.children.has(c)) violations.push(`${e.glb}.glb ${e.node}: child ${c} missing`);
+    for (const [an, pos] of e.anchors) {
+      const key = [...n.children.keys()].find((k) => k === an || k.startsWith(an + '_'));
+      const a = key ? n.children.get(key) : null;
+      if (!a) { violations.push(`${e.glb}.glb ${e.node}: ${an} missing`); continue; }
+      const d = Math.hypot(a.pos[0] - pos[0], a.pos[1] - pos[1], a.pos[2] - pos[2]);
+      if (d > ANCHOR_TOL) violations.push(`${e.glb}.glb ${e.node}: ${an} at ${f3(a.pos)} vs config ${f3(pos)} (${(d * 100).toFixed(1)} cm)`);
+    }
+    if (e.slab) {
+      const b = n.matBox.get('M_wall');
+      if (!b) violations.push(`${e.glb}.glb ${e.node}: no M_wall slab`);
+      else {
+        let se = 0;
+        for (let k = 0; k < 3; k++) se = Math.max(se, Math.abs(b.min[k] - e.slab.min[k]), Math.abs(b.max[k] - e.slab.max[k]));
+        if (se > SLAB_TOL) violations.push(`${e.glb}.glb ${e.node}: wall slab (M_wall) ${f3(b.min)}..${f3(b.max)} vs ${f3(e.slab.min)}..${f3(e.slab.max)} (err ${(se * 1000).toFixed(1)} mm > ${SLAB_TOL * 1000} mm)`);
+      }
+      const proud = n.max[2] - e.slab.max[2];
+      if (proud > TRIM_PROUD_MAX) violations.push(`${e.glb}.glb ${e.node}: trims stand ${(proud * 100).toFixed(2)} cm proud of the wall face (> ${(TRIM_PROUD_MAX * 100).toFixed(2)} cm)`);
+    }
+    if (e.pillarBody !== null && e.pillarBody !== undefined) {
+      const b = n.matBox.get('M_wall');
+      if (!b) violations.push(`${e.glb}.glb ${e.node}: no M_wall body`);
+      else {
+        const half = Math.min(-b.min[0], b.max[0], -b.min[2], b.max[2]);
+        const halfMax = Math.max(-b.min[0], b.max[0], -b.min[2], b.max[2]);
+        const d0 = half - e.pillarBody, d1 = halfMax - e.pillarBody;
+        if (d0 < PILLAR_PROUD[0] || d1 > PILLAR_PROUD[1]) violations.push(`${e.glb}.glb ${e.node}: pillar body half-extent ${half.toFixed(4)}..${halfMax.toFixed(4)} is ${(d0 * 1000).toFixed(1)}..${(d1 * 1000).toFixed(1)} mm beyond wallT ${e.pillarBody} (want ${PILLAR_PROUD[0] * 1000}..${PILLAR_PROUD[1] * 1000} mm: coplanar faces z-fight)`);
+      }
+    }
+    const decalStat = {};
+    for (const [mname, tris] of n.decals ?? []) {
+      const d = DECALS[mname];
+      const st = decalStats(tris, d.front, d.up);
+      decalStat[mname] = st;
+      if (!st.front) violations.push(`${e.glb}.glb ${e.node}: decal ${mname} has no face toward its front ${f3(d.front)}`);
+      else if (st.corrU < DECAL_CORR || st.corrV > -DECAL_CORR || st.spanU < DECAL_SPAN || st.spanV < DECAL_SPAN) {
+        violations.push(`${e.glb}.glb ${e.node}: decal ${mname} not an upright unmirrored 0..1 fit seen from ${f3(d.front)}: corr(u,right) ${st.corrU.toFixed(2)} (want >= ${DECAL_CORR}), corr(v,up) ${st.corrV.toFixed(2)} (want <= -${DECAL_CORR}), span u ${st.spanU.toFixed(2)} v ${st.spanV.toFixed(2)} (want >= ${DECAL_SPAN})`);
+      }
+    }
+    let eyeClear = null;
+    if (e.eye) {
+      eyeClear = minDist(n.triPos, e.eye);
+      if (eyeClear < EYE_CLEARANCE) violations.push(`${e.glb}.glb ${e.node}: hide eye ${f3(e.eye)} only ${(eyeClear * 100).toFixed(1)} cm from geometry (< ${EYE_CLEARANCE * 100} cm)`);
+    }
+    stats.push({ glb: e.glb, node: e.node, err, minY: n.min[1], tris: n.tris, uv1: `${n.primsUV1}/${n.prims}`, eyeClear, decals: decalStat,
+      slab: e.slab ? n.matBox.get('M_wall') ?? null : null, proud: e.slab ? n.max[2] - e.slab.max[2] : null,
+      pillar: e.pillarBody != null && n.matBox.get('M_wall') ? n.matBox.get('M_wall').max[0] - e.pillarBody : null });
+  }
+  let bytes = 0;
+  for (const g of GLBS) {
+    const doc = inspected[g];
+    if (!doc) { if (!opts.only) violations.push(`${g}.glb missing (${MODELS}/${g}.glb)`); continue; }
+    bytes += doc.bytes ?? 0;
+    for (const m of doc.materials) {
+      checked++;
+      if (!m.occlusion) violations.push(`${g}.glb material ${m.name}: no occlusionTexture`);
+      else if (m.occTexCoord !== 1) violations.push(`${g}.glb material ${m.name}: occlusion on TEXCOORD_${m.occTexCoord}, want 1`);
+    }
+  }
+  if (bytes > SIZE_BUDGET_BYTES) violations.push(`GLBs total ${(bytes / 1048576).toFixed(2)} MB > ${SIZE_BUDGET_BYTES / 1048576} MB`);
+  return { checked, violations, stats, bytes };
+}
+
+export async function inspectAll(dir = MODELS) {
+  const out = {};
+  for (const g of GLBS) {
+    const p = join(dir, `${g}.glb`);
+    out[g] = existsSync(p) ? await inspectGlb(p) : null;
+  }
+  return out;
+}
+
+export async function run() {
+  const kit = loadJson('src/config/kit.json');
+  const props = loadJson('src/config/props.json');
+  const { checked, violations } = check(expectations(kit, props), await inspectAll());
+  return { checked, violations };
+}
+
+/** In-memory GLB with one root node per entry: { name, prims: [{ mat, boxes?: [[min, max]], quad?: { z, x0, x1, y0, y1, mirror } }] }. */
+function plantDoc(nodes) {
+  const doc = new Document();
+  const buf = doc.createBuffer();
+  const scene = doc.createScene('s');
+  const mats = new Map();
+  for (const nd of nodes) {
+    const mesh = doc.createMesh(nd.name);
+    for (const pr of nd.prims) {
+      const v = [], ix = [], uv = [];
+      for (const [mn, mx] of pr.boxes ?? []) {
+        const b = v.length / 3;
+        for (const x of [mn[0], mx[0]]) for (const y of [mn[1], mx[1]]) for (const z of [mn[2], mx[2]]) v.push(x, y, z);
+        ix.push(...[0, 1, 2, 1, 3, 2, 4, 6, 5, 5, 6, 7, 0, 4, 1, 1, 4, 5, 2, 3, 6, 3, 7, 6, 0, 2, 4, 2, 6, 4, 1, 5, 3, 3, 5, 7].map((i) => b + i));
+      }
+      if (pr.quad) {
+        const q = pr.quad, b = v.length / 3;
+        const corners = [[q.x0, q.y0], [q.x1, q.y0], [q.x1, q.y1], [q.x0, q.y1]];
+        for (const [x, y] of corners) {
+          v.push(x, y, q.z);
+          const u = (x - q.x0) / (q.x1 - q.x0);
+          uv.push(q.mirror ? 1 - u : u, 1 - (y - q.y0) / (q.y1 - q.y0));
+        }
+        ix.push(b, b + 1, b + 2, b, b + 2, b + 3); // faces +Z
+      }
+      if (!mats.has(pr.mat)) mats.set(pr.mat, doc.createMaterial(pr.mat));
+      const prim = doc.createPrimitive().setMaterial(mats.get(pr.mat))
+        .setAttribute('POSITION', doc.createAccessor().setType('VEC3').setArray(new Float32Array(v)).setBuffer(buf))
+        .setIndices(doc.createAccessor().setType('SCALAR').setArray(new Uint16Array(ix)).setBuffer(buf));
+      if (uv.length) prim.setAttribute('TEXCOORD_0', doc.createAccessor().setType('VEC2').setArray(new Float32Array(uv)).setBuffer(buf));
+      mesh.addPrimitive(prim);
+    }
+    scene.addChild(doc.createNode(nd.name).setMesh(mesh));
+  }
+  const ins = inspectDoc(doc);
+  ins.bytes = 0;
+  return ins;
+}
+
+/** Planted violations in in-memory GLBs, one per check kind: a bed 10 cm too wide and 3 cm under the floor without
+ * TEXCOORD_1 or AO, a triangle 2 cm from its hide eye, a floor-standing wall prop 1.5 cm under the floor (inside the
+ * 2 cm bbox tolerance), a wall slab 6 mm too thick, trims 1.9 cm proud, a pillar body flush with the walls' room face,
+ * and a mirrored poster. Every kind must be caught or the self test reports nothing (INVALID). */
+export async function selftest() {
+  const kit = loadJson('src/config/kit.json');
+  const props = loadJson('src/config/props.json');
+  const exp = expectations(kit, props);
+  const byNode = (nm) => exp.find((x) => x.node === nm);
+  const kinds = [];
+  const caughtBy = (res, re) => res.violations.filter((s) => re.test(s));
+  // 1-4: bed: bbox, floor, UV1, AO (one document, each kind counted separately)
+  const e = byNode('PROP_bed_double');
+  const [w, h, d] = props.props.bed_double.size;
+  const bed = plantDoc([{ name: 'PROP_bed_double', prims: [{ mat: 'M_wood_dark', boxes: [[[-w / 2 - 0.05, -0.03, -d / 2], [w / 2 + 0.05, h, d / 2]]] }] }]);
+  const big = { ...e, big: true };
+  const res = check([big], { props: bed }, { only: true });
+  kinds.push(['bbox', caughtBy(res, /bbox .*\(err /)], ['floor', caughtBy(res, /below the floor/)], ['uv1', caughtBy(res, /lack TEXCOORD_1/)],
+    ['ao', caughtBy(res, /no occlusionTexture/)]);
+  // 5: a triangle 2 cm from the bed's hide eye
+  const ey = e.eye;
+  const near = check([{ ...big, min: e.min, max: e.max }], { props: { ...bed, nodes: new Map([['PROP_bed_double', { ...bed.nodes.get('PROP_bed_double'),
+    triPos: [ey[0] - 0.1, ey[1] + 0.02, ey[2] - 0.1, ey[0] + 0.1, ey[1] + 0.02, ey[2] - 0.1, ey[0], ey[1] + 0.02, ey[2] + 0.1] }]]) } }, { only: true });
+  kinds.push(['eye', caughtBy(near, /hide eye/)]);
+  // 6: a wall prop standing on the floor, 1.5 cm under it (bbox error stays inside the 2 cm tolerance)
+  const ew = byNode('PROP_wardrobe');
+  const [ww, wh, wd] = props.props.wardrobe.size;
+  const wr = plantDoc([{ name: 'PROP_wardrobe', prims: [{ mat: 'M_wood_dark', boxes: [[[-ww / 2, -0.015, 0], [ww / 2, wh, wd]]] }] }]);
+  kinds.push(['wall-floor', caughtBy(check([ew], { props: wr }, { only: true }), /PROP_wardrobe: lowest vertex .* below the floor/)]);
+  // 7-8: wall slab 6 mm too thick; trims 1.9 cm proud
+  const c = kit.cell, H = kit.wallH, T = kit.wallT, P = kit.pillar;
+  const wall = plantDoc([{ name: 'KIT_wall', prims: [{ mat: 'M_wall', boxes: [[[-c / 2, 0, 0], [c / 2, H, T + 0.006]]] },
+    { mat: 'M_trim', boxes: [[[-c / 2, 0, T], [c / 2, 0.1, T + 0.019]]] }] }]);
+  const rw = check([byNode('KIT_wall')], { kit: wall }, { only: true });
+  kinds.push(['slab', caughtBy(rw, /wall slab \(M_wall\)/)], ['trim', caughtBy(rw, /trims stand .* proud/)]);
+  // 9: pillar body flush with the walls' room face
+  const pil = plantDoc([{ name: 'KIT_pillar', prims: [{ mat: 'M_wall', boxes: [[[-P / 2, 0, -P / 2], [P / 2, H, P / 2]]] }] }]);
+  kinds.push(['pillar', caughtBy(check([byNode('KIT_pillar')], { kit: pil }, { only: true }), /pillar body/)]);
+  // 10: mirrored poster (u runs right-to-left seen from the front)
+  const [pw, ph] = props.props.poster.size;
+  const pos = plantDoc([{ name: 'PROP_poster', prims: [{ mat: 'M_paper_poster', quad: { z: 0.003, x0: -pw / 2, x1: pw / 2, y0: 0, y1: ph, mirror: true } }] }]);
+  kinds.push(['decal', caughtBy(check([byNode('PROP_poster')], { props: pos }, { only: true }), /decal M_paper_poster not an upright/)]);
+  const missed = kinds.filter(([, v]) => !v.length).map(([k]) => k);
+  // controls: the same plants done right must pass those checks (a check that always fires proves nothing)
+  const okWall = plantDoc([{ name: 'KIT_wall', prims: [{ mat: 'M_wall', boxes: [[[-c / 2, 0, 0], [c / 2, H, T]]] },
+    { mat: 'M_trim', boxes: [[[-c / 2, 0, T], [c / 2, 0.1, T + 0.014]]] }] }]);
+  const okPil = plantDoc([{ name: 'KIT_pillar', prims: [{ mat: 'M_wall', boxes: [[[-P / 2 - 0.003, 0, -P / 2 - 0.003], [P / 2 + 0.003, H, P / 2 + 0.003]]] }] }]);
+  const okPos = plantDoc([{ name: 'PROP_poster', prims: [{ mat: 'M_paper_poster', quad: { z: 0.003, x0: -pw / 2, x1: pw / 2, y0: 0, y1: ph, mirror: false } }] }]);
+  const falsePos = [
+    ...caughtBy(check([byNode('KIT_wall')], { kit: okWall }, { only: true }), /wall slab|proud/),
+    ...caughtBy(check([byNode('KIT_pillar')], { kit: okPil }, { only: true }), /pillar body/),
+    ...caughtBy(check([byNode('PROP_poster')], { props: okPos }, { only: true }), /decal/),
+  ];
+  if (missed.length || falsePos.length) {
+    if (missed.length) console.log(`   glb-props selftest: planted kinds NOT caught: ${missed.join(', ')}`);
+    for (const f of falsePos) console.log(`   glb-props selftest: correct control flagged: ${f}`);
+    return { checked: 1, violations: [] };
+  }
+  return { checked: 1, violations: kinds.map(([k, v]) => `[${k}] ${v[0]}`) };
+}

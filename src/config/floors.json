@@ -1,0 +1,403 @@
+{
+  "_doc": "Floors of the hotel. Read by src/level/catalog.ts (generator, collision, navgrid, view). Metres, radians, fractions 0..1. Room-frame sides: 'front' = toward the room's main door (its corridor), 'back' = away from it, 'left'/'right' across (guest rooms: 'left' = away from the bathroom). Prop kinds are props.json keys, material ids are materials.json ids. 'unlockCost' is null on purpose: floor costs live ONLY in src/config/unlocks.json floors[].cost (ui workstream); nameKey = the ui strings key of the floor name.",
+  "order": ["lobby", "rooms", "basement", "pool", "penthouse", "finale"],
+  "nav": { "_doc": "inflate >= the largest monster radius (monsters.json clerk 0.34); doorW 1.0 - 2 x inflate must stay >= res so every doorway keeps a free raster column.", "res": 0.25, "inflate": 0.34, "bandMin": 0.1, "bandMax": 1.9 },
+  "kitExtra": {
+    "_doc": "Kit dimensions not (yet) in kit.json (contract request). doorT = closed door slab thickness centred on the edge line; arch = KIT_wall_arch opening; emergency = emergency light box.",
+    "doorT": 0.05, "archW": 2.0, "archH": 2.4, "elevatorW": 1.1, "propGap": 0.01
+  },
+  "kitSlots": {
+    "_doc": "Kit material slot (node material name) -> materials.json id. M_wall/M_floor/M_ceiling are swapped per cell (Cell.wallMat/floorMat/ceilMat).",
+    "M_trim": "trim_wood", "M_frame": "frame_door", "M_glass": "glass_window", "M_curtain": "curtain", "M_brick": "brick",
+    "M_door": "wood_dark", "M_pillar": "paint_service"
+  },
+  "floorSteps": {
+    "_doc": "Floor material -> footstep sound id (audio.json).",
+    "carpet_hotel": "step_carpet", "terrazzo": "step_tile", "tile_bath_floor": "step_tile", "concrete": "step_tile", "parquet": "step_carpet"
+  },
+  "fixtures": {
+    "_doc": "Light fixture kinds. prop = props.json kind that carries it (null = drawn as a small box by the view). emissiveMat = the prop material slot that glows. color '#rrggbb'. intensity in candela (three.js physical), range in metres. always = never dies (exit signs).",
+    "fluo":       { "prop": "ceiling_fluo", "light": "fluo",       "color": "#dfe9ff", "intensity": 13, "range": 7.5, "emissiveMat": "fluo_tube" },
+    "bulb":       { "prop": "ceiling_bulb", "light": "bulb",       "color": "#ffd29a", "intensity": 8,  "range": 6.0, "emissiveMat": "glass_dirty" },
+    "sconce":     { "prop": "wall_sconce",  "light": "sconce",     "color": "#ffc27f", "intensity": 3.5, "range": 4.0, "emissiveMat": "glass_dirty" },
+    "chandelier": { "prop": "chandelier",   "light": "chandelier", "color": "#ffd59e", "intensity": 12, "range": 9.0, "emissiveMat": "glass_dirty" },
+    "exit_sign":  { "prop": "exit_sign",    "light": "exit_sign",  "color": "#33ff77", "intensity": 1.4, "range": 3.0, "emissiveMat": "exit_sign_emissive", "always": true },
+    "emergency":  { "prop": null,           "light": "emergency",  "color": "#fff0d0", "intensity": 2.6, "range": 5.0, "size": [0.32, 0.09, 0.07] }
+  },
+  "lightStates": {
+    "_doc": "Fraction of fixtures per state at round start (rest dead). Per-zone overrides in zones.<id>.lights. minLit = at least this many working/flickering fixtures in the zone.",
+    "default": { "working": 0.1, "flicker": 0.14 },
+    "emergency": { "chance": 0.45, "working": 0.5, "flicker": 0.3, "liftM": 0.22, "sideGapM": 0.15 }
+  },
+  "flicker": {
+    "_doc": "View-side emissive patterns for fixtures (LightMode). flicker: random on/off bursts; dying: slow pulses with dropouts.",
+    "flickerHz": 9, "flickerDuty": 0.55, "burstS": [0.08, 0.6], "calmS": [0.4, 3.5], "dyingHz": 0.7, "dyingMin": 0.08, "deadEmissive": 0.02
+  },
+  "surfaces": {
+    "_doc": "Where small items (fuses, batteries, notes) can lie on a prop: only on top of a collision box (an item inside a solid box would be out of sight). y = height of the surface above the prop origin ('top' = props.json size y). area = [x, z] half extents around offset [x, z] in the prop's local frame.",
+    "nightstand":     { "y": "top", "offset": [0, 0.2], "area": [0.14, 0.1] },
+    "dresser_tv":     { "y": 0.8, "offset": [0.38, 0.25], "area": [0.18, 0.14] },
+    "desk_office":    { "y": "top", "offset": [0, 0.05], "area": [0.5, 0.2] },
+    "coffee_table":   { "y": "top", "offset": [0, 0], "area": [0.4, 0.18] },
+    "reception_desk": { "y": "top", "offset": [0, 0.05], "area": [1.3, 0.18] },
+    "filing_cabinet": { "y": "top", "offset": [0, 0.3], "area": [0.15, 0.18] }
+  },
+  "signDefaults": { "_doc": "y = default centre height of a wall sign; reserveHalfDepth = depth of the wall area a placed sign / light box reserves from the wall face (furniture and other signs keep off it).", "y": 1.5, "reserveHalfDepth": 0.04 },
+  "signStyles": {
+    "_doc": "View-side look of each SignDef.style (canvas texture). Colours '#rrggbb', font = 'serif' | 'sans' | 'mono', glow = emissive (unlit).",
+    "plaque":      { "bg": "#b59a62", "fg": "#2a2218", "border": "#6e5a34", "font": "serif", "weight": 700, "age": 0.45, "glow": false },
+    "room_number": { "bg": "#a88d55", "fg": "#1e180f", "border": "#5d4b2a", "font": "serif", "weight": 700, "age": 0.4, "glow": false },
+    "exit":        { "bg": "#1f8f47", "fg": "#e9fff0", "border": "#0e4a24", "font": "sans", "weight": 800, "age": 0.15, "glow": true },
+    "warning":     { "bg": "#ddd6c4", "fg": "#9a1c14", "border": "#9a1c14", "font": "sans", "weight": 800, "age": 0.5, "glow": false },
+    "poster":      { "bg": "#e2b36a", "fg": "#1b4f7a", "border": "#c9542e", "font": "serif", "weight": 800, "age": 0.75, "glow": false },
+    "price_list":  { "bg": "#e7dcc0", "fg": "#2b2a26", "border": "#8a7a55", "font": "mono", "weight": 500, "age": 0.65, "glow": false },
+    "directory":   { "bg": "#1d1a17", "fg": "#d8d2c2", "border": "#6e5a34", "font": "sans", "weight": 600, "age": 0.35, "glow": false }
+  },
+  "view": {
+    "_doc": "Level view feel numbers (render side only; eyes.heightFrac/faceOffsetM are also read by the generator for the portrait_eyes anomaly). Times s, angles rad, colours '#rrggbb'. doubleDoorAngle = fraction of 90 deg a double-door leaf opens. cull: batched instances deeper than the distance where the scene fog leaves fogTransmittance of them (+ marginM) are not drawn. figure: limbs [r0, r1, h, x, y, z, rotZ] in a figure 'unit' m tall, scaled to height. madeBed: sheet over the bed's mattress collision box, pillow [w, h, d]. chain: dressing across the inside of the chained main entrance (materials.json ids).",
+    "doorSwingS": 0.55, "ajarRad": 0.35, "hideAjarRad": 0.22, "hideAjarRadPerS": 1.5, "doubleDoorAngle": 0.95,
+    "elevator": { "openS": 1.3, "holdS": 2.6, "closeS": 1.5, "needleRad": 0.9, "needleRate": 1.3 },
+    "bell": { "seconds": 0.9, "amp": 0.09, "hz": 18, "tiltRatio": 0.6 },
+    "ambient": { "sky": "#5b6d8c", "ground": "#0d0b09", "intensity": 0.05 },
+    "moonGlass": { "color": "#7d98c8", "intensity": 0.08 },
+    "fuseGlow": { "color": "#ffae4a", "intensity": 0.45 },
+    "emissiveGain": 2.2,
+    "signGlowGain": 1.6,
+    "signs": { "pxPerM": 220, "dpr": 2, "atlas": 2048 },
+    "plaque": { "w": 0.16, "h": 0.09, "y": 1.57, "offsetM": 0.003 },
+    "cull": { "fogTransmittance": 0.002, "marginM": 1.0 },
+    "figure": { "height": 2.12, "color": "#040404", "unit": 2.05,
+                "limbs": [[0.07, 0.09, 0.95, -0.11, 0.475, 0, 0], [0.07, 0.09, 0.95, 0.11, 0.475, 0, 0], [0.17, 0.13, 0.75, 0, 1.3, 0, 0],
+                          [0.04, 0.05, 0.95, -0.24, 1.15, 0.02, -0.06], [0.04, 0.05, 0.95, 0.24, 1.15, 0.02, 0.06], [0.04, 0.045, 0.22, 0, 1.75, 0, 0]],
+                "head": { "r": 0.115, "scaleY": 1.25, "y": 1.93, "z": 0.01 } },
+    "eyes": { "color": "#fff3c8", "size": 0.012, "sep": 0.085, "idle": 0.45, "seconds": 4, "heightFrac": 0.62, "lookShiftM": 0.004, "faceOffsetM": 0.004 },
+    "madeBed": { "color": "#ebe6da", "overhangM": 0.03, "sheetM": 0.06, "sinkM": 0.02, "pillow": [0.6, 0.13, 0.34], "pillowGapM": 0.06, "pillowFromHeadM": 0.06 },
+    "handprint": { "color": "#dfe8ff", "size": [0.55, 0.45] },
+    "chain": { "material": "metal_rust", "links": 22, "linkR": 0.022, "wireR": 0.006, "spanM": 0.62, "sagM": 0.07, "yM": 1.12, "offsetM": 0.09, "padlock": [0.065, 0.075, 0.03], "padlockMaterial": "brass" }
+  },
+  "fallbackColors": {
+    "_doc": "View-only colour per material id when render/materials.ts is absent.",
+    "carpet_hotel": "#4a2620", "terrazzo": "#a8987e", "tile_bath_floor": "#8a8680", "concrete": "#5e5c58", "parquet": "#5a3e26",
+    "wallpaper_stained": "#7d7259", "plaster_damp": "#8a8576", "tile_bath_wall": "#b8b6ae", "paint_service": "#6f7a70", "wood_wainscot": "#4f3622",
+    "ceiling_tiles": "#a39e92", "plaster_ceiling": "#9e998c", "trim_wood": "#3a2818", "frame_door": "#4a3320", "glass_window": "#223040",
+    "curtain": "#5c4a3c", "brick": "#7a4a38", "wood_dark": "#3b2717", "default": "#777066"
+  },
+  "floors": {
+    "lobby": {
+      "nameKey": "lobby.floor.lobby",
+      "unlockCost": null,
+      "available": true,
+      "generator": "hotel_ring",
+      "roomNumberBase": 101,
+      "params": {
+        "_doc": "hotel_ring: guest-room bands (bandDepth deep) around a corridor ring; a service core in the middle (coreDepth deep: split rooms, an optional through-room and an optional cross corridor); the south band holds office + reception hall (protruding, chained main entrance) + lounge/bar; corridors end at windows, one end is the emergency exit. Widths in cells. guestRooms = allowed guest-room count: the plan picks (width, southBlocks) among the combinations that give a count in range. minLoopCells = the corridor loop through the start area must be at least this long (the ring guarantees one loop; tv_room and cross corridor add more). minHideSpotsPerZone = hide spots per zone AND per room of every zone without hideExempt, and the 2nd-nearest hide spot within maxHideDistanceM walking of every walkable cell reachable without keys. hideExitClearM = no solid within this radius of a hide spot's exit point (player radius + margin). exitSignEvery = at most this many corridor cells between exit signs along the reception->exit and panel->exit corridor paths. selfCheck = margins of the generator's own raster measurements (8-connected raster paths run a little longer than smoothed nav paths).",
+        "buildingWidth": [16, 18],
+        "bandDepth": 3,
+        "coreDepth": 4,
+        "margin": 1,
+        "southBlocks": [[2, 5, 3], [2, 6, 4], [3, 5, 4], [3, 6, 3]],
+        "receptionProtrude": [1, 2],
+        "throughRoomChance": 0.6,
+        "throughRoomWidth": [3, 4],
+        "crossCorridorChance": 0.45,
+        "minSplitWidth": 4,
+        "guestRooms": [14, 18],
+        "lockedGuestRoomFraction": 0.3,
+        "ajarDoorFraction": 0.2,
+        "bathDoorOpenChance": 0.6,
+        "lockedServiceChance": 0.3,
+        "serviceDoorOpenChance": 0.15,
+        "publicDoorOpenChance": 0.55,
+        "windowChance": 0.85,
+        "damagedWallChance": 0.07,
+        "minLoopCells": 12,
+        "maxDeadEnd": 3,
+        "minHideSpotsPerZone": 2,
+        "maxHideDistanceM": 16,
+        "hideExitClearM": 0.32,
+        "minItemSpacing": 14,
+        "minExitDistance": 35,
+        "monsterMinSpawnDistanceM": 28,
+        "exitSignEvery": 5,
+        "exitSignHang": { "_doc": "direction exit signs hung from the ceiling when no wall faces the walker: offsets along the walking direction from the cell centre (clear of the ceiling fixture), gap below the ceiling", "offsetsM": [-0.85, 0.85, 0], "ceilingGapM": 0 },
+        "patrolSpacingM": 3,
+        "anomalyCornerM": 0.7,
+        "selfCheck": { "exitFactor": 1.06, "exitSlackM": 1, "hideSlackM": 1, "coverSlackM": 2 },
+        "fuses": {
+          "count": 4, "minFromSpawnM": 12, "minFromPanelM": 5, "surfaceChance": 0.75, "openRoom": true, "spacingSlackM": 1.5, "spacingTries": 4, "spacingRelax": 0.85,
+          "zones": { "guest_room": 1, "linen": 3, "storage": 3, "staff": 3, "office": 2, "lounge": 2, "tv_room": 2 }
+        },
+        "batteries": { "count": [4, 6], "minSpacingM": 8, "surfaceChance": 0.6,
+                       "zones": { "guest_room": 2, "corridor": 1, "reception": 1, "lounge": 1, "linen": 1, "storage": 2, "staff": 2, "office": 1, "tv_room": 1, "electrical": 1 } },
+        "notes": { "_doc": "note ids are notes.el.json notes whose 'floor' is the generated floor", "count": [2, 3], "minSpacingM": 3,
+                   "zones": { "reception": 2, "office": 3, "guest_room": 1, "staff": 2, "lounge": 1 } },
+        "anomalies": {
+          "_doc": "kind -> [min, max] spawn points; camcorderOnly per kind.",
+          "standing_figure": { "count": [2, 3], "camcorderOnly": true },
+          "handprints": { "count": [2, 3], "camcorderOnly": true },
+          "made_bed": { "count": [1, 2], "camcorderOnly": false },
+          "portrait_eyes": { "count": [1, 2], "camcorderOnly": true }
+        },
+        "spawn": { "players": 4, "spacing": 1.1, "fromEntranceM": 2.2 },
+        "generatorAttempts": 8
+      },
+      "zones": {
+        "_doc": "hideExempt = this zone needs no hide spots of its own (reason given); every other zone needs params.minHideSpotsPerZone per zone and per room.",
+        "corridor":       { "floor": "carpet_hotel",    "wall": "wallpaper_stained", "ceiling": "ceiling_tiles",   "circulation": true },
+        "reception":      { "floor": "terrazzo",        "wall": "wood_wainscot",     "ceiling": "plaster_ceiling", "circulation": true, "lights": { "working": 0.3, "flicker": 0.3, "minLit": 1 } },
+        "lounge":         { "floor": "parquet",         "wall": "wood_wainscot",     "ceiling": "plaster_ceiling", "circulation": true },
+        "tv_room":        { "floor": "parquet",         "wall": "wallpaper_stained", "ceiling": "plaster_ceiling", "circulation": true },
+        "elevator_lobby": { "floor": "terrazzo",        "wall": "wood_wainscot",     "ceiling": "plaster_ceiling", "circulation": true, "hideExempt": "alcove open to the corridor (no door), covered by the corridor's hide spots" },
+        "guest_room":     { "floor": "carpet_hotel",    "wall": "wallpaper_stained", "ceiling": "plaster_ceiling" },
+        "bath":           { "floor": "tile_bath_floor", "wall": "tile_bath_wall",    "ceiling": "plaster_ceiling", "hideExempt": "one-cell bathroom inside a guest room; the room's wardrobe and bed are 2-4 m away" },
+        "electrical":     { "floor": "concrete",        "wall": "paint_service",     "ceiling": "ceiling_tiles" },
+        "linen":          { "floor": "concrete",        "wall": "paint_service",     "ceiling": "ceiling_tiles" },
+        "storage":        { "floor": "concrete",        "wall": "plaster_damp",      "ceiling": "ceiling_tiles" },
+        "staff":          { "floor": "concrete",        "wall": "paint_service",     "ceiling": "ceiling_tiles" },
+        "office":         { "floor": "parquet",         "wall": "wood_wainscot",     "ceiling": "ceiling_tiles" },
+        "stair":          { "floor": "concrete",        "wall": "plaster_damp",      "ceiling": "plaster_ceiling", "hideExempt": "stairwell door is always locked on this floor (later floors)" },
+        "exterior":       { "floor": "concrete",        "wall": "plaster_damp",      "ceiling": "plaster_ceiling", "hideExempt": "porches outside the chained entrance and the emergency exit" }
+      },
+      "templates": {
+        "guest_room": {
+          "_doc": "2 x 3 cells: entry cell (room door) + bathroom cell on the corridor side, 2 x 2 bedroom with the window(s) at the back. Neighbouring rooms are mirrored so bathrooms share a wall.",
+          "shape": "guest", "zone": "guest_room", "tagZones": { "bath": "bath" },
+          "door": { "kind": "room" },
+          "props": [
+            { "kind": "wardrobe", "at": "wall", "tag": "entry", "side": "left", "along": [0.88, 1.0], "clear": 0.95, "required": true },
+            { "kind": "bed_double", "name": "bed", "at": "wall", "tag": "bed", "side": ["left", "right"], "along": [0.42, 0.58], "clear": 0.6, "required": true },
+            { "kind": "nightstand", "at": "attach", "to": "bed", "offsets": [[-1.06, 0, -1.025]], "clear": 0.45 },
+            { "kind": "nightstand", "at": "attach", "to": "bed", "offsets": [[1.06, 0, -1.025]], "clear": 0.45, "chance": 0.85 },
+            { "kind": "dresser_tv", "at": "wall", "tag": "bed", "side": ["opposite:bed", "front"], "ordered": true, "along": [0.35, 0.65], "clear": 0.9 },
+            { "kind": "rug", "at": "attach", "to": "bed", "offsets": [[0, 0, 1.8]], "chance": 0.45 },
+            { "kind": "armchair", "at": "wall", "tag": "bed", "side": "back", "along": [0.08, 0.25], "turn": 0.45, "clear": 0.3, "chance": 0.7 },
+            { "kind": "chair", "at": "wall", "tag": "bed", "side": "back", "along": [0.75, 0.92], "turn": -0.3, "clear": 0.3, "chance": 0.4 },
+            { "kind": "portrait", "at": "attach", "to": "bed", "offsets": [[0, 0, -1.025]], "chance": 0.25 },
+            { "kind": "suitcase", "at": "wall", "tag": ["entry", "bed"], "side": "any", "along": [0.1, 0.9], "clear": 0.2, "chance": 0.3 },
+            { "kind": "bathtub", "at": "wall", "tag": "bath", "side": "right", "along": [0.5, 0.5], "turn": 1.5708, "required": true },
+            { "kind": "toilet", "at": "wall", "tag": "bath", "side": "front", "along": [0.42, 0.56], "clear": 0.4 },
+            { "kind": "sink", "at": "wall", "tag": "bath", "side": "back", "along": [0.05, 0.4], "clear": 0.45 }
+          ],
+          "lights": [
+            { "fixture": "bulb", "at": "center", "tag": "bed" },
+            { "fixture": "bulb", "at": "center", "tag": "bath", "chance": 0.8 },
+            { "fixture": "sconce", "at": "attach", "to": "bed", "offsets": [[-1.06, 0, -1.025], [1.06, 0, -1.025]], "chance": 0.5 }
+          ],
+          "signs": [
+            { "key": "number", "style": "room_number", "at": "door_out", "y": 1.52, "size": [0.24, 0.13] }
+          ],
+          "anomalies": { "made_bed": "bed", "standing_figure": "corner:bed", "handprints": "window" }
+        },
+        "reception": {
+          "_doc": "Hall: front = double doors to the corridor, back = chained main entrance + porch, 'desk' side = office (staff door behind the desk), 'nondesk' side = lounge arch.",
+          "shape": "hall", "zone": "reception",
+          "door": { "kind": "double", "open": 1 },
+          "props": [
+            { "kind": "reception_desk", "name": "desk", "at": "wall", "side": "desk", "along": "door", "gap": 1.3, "clear": 0.9, "required": true },
+            { "kind": "key_rack", "at": "attach", "to": "desk", "offsets": [[-1.35, 0, -1.725], [1.35, 0, -1.725], [-0.1, 0, -1.725]] },
+            { "kind": "bell", "name": "bell", "at": "attach", "to": "desk", "offsets": [[0.95, 1.12, 0.2]], "required": true },
+            { "kind": "sofa", "name": "sofa", "at": "wall", "side": "nondesk", "along": [0.55, 0.85], "gap": 0.05, "clear": 0.35 },
+            { "kind": "coffee_table", "at": "attach", "to": "sofa", "offsets": [[0, 0, 1.25]] },
+            { "kind": "rug", "at": "attach", "to": "sofa", "offsets": [[0, 0, 1.3]] },
+            { "kind": "armchair", "at": "attach", "to": "sofa", "offsets": [[-0.7, 0, 2.35]], "yaw": 3.1416, "chance": 0.85 },
+            { "kind": "armchair", "at": "attach", "to": "sofa", "offsets": [[0.7, 0, 2.35]], "yaw": 3.1416, "chance": 0.6 },
+            { "kind": "portrait", "name": "portrait", "at": "wall", "side": ["front", "nondesk"], "along": [0.2, 0.8], "required": true },
+            { "kind": "wardrobe", "at": "wall", "side": ["front", "nondesk", "back"], "along": [0.05, 0.95], "clear": 1.0, "required": true },
+            { "kind": "luggage_cart", "at": "wall", "side": "back", "along": [0.1, 0.3], "gap": 0.1, "clear": 0.4 },
+            { "kind": "plant_dead", "at": "wall", "side": "any", "along": [0.02, 0.12], "gap": 0.05, "count": [2, 3] },
+            { "kind": "payphone", "at": "wall", "side": ["front", "nondesk"], "along": [0.05, 0.95], "clear": 0.6, "chance": 0.8 },
+            { "kind": "chair", "at": "wall", "side": "back", "along": [0.6, 0.9], "count": [1, 2], "clear": 0.3 }
+          ],
+          "lights": [
+            { "fixture": "chandelier", "at": "center" },
+            { "fixture": "sconce", "at": "wall", "side": ["front", "nondesk", "back"], "along": [0.15, 0.85], "count": [2, 3] }
+          ],
+          "signs": [
+            { "key": "sign.hotel_name", "style": "plaque", "at": "attach", "to": "desk", "offset": [0, 2.42, -1.725], "size": [2.6, 0.44] },
+            { "key": "sign.reception", "style": "plaque", "at": "attach", "to": "desk", "offset": [0, 0.86, 0.43], "size": [0.95, 0.17] },
+            { "key": "sign.reception", "style": "plaque", "at": "door_above_out", "y": 2.42, "size": [1.3, 0.26] },
+            { "key": "sign.price_list", "style": "price_list", "at": "wall", "side": "desk", "along": [0.05, 0.95], "y": 1.5, "size": [0.62, 0.82] },
+            { "key": "sign.poster_summer", "style": "poster", "at": "wall", "side": ["back", "nondesk", "front"], "along": [0.1, 0.9], "y": 1.5, "size": [0.62, 0.88] },
+            { "key": "sign.directory", "style": "directory", "at": "wall", "side": "front", "along": [0.05, 0.95], "y": 1.55, "size": [0.85, 1.05] }
+          ]
+        },
+        "lounge": {
+          "shape": "box", "zone": "lounge",
+          "door": { "kind": "double", "open": 0.55 },
+          "props": [
+            { "kind": "reception_desk", "name": "bar", "at": "wall", "side": ["left", "right", "back"], "along": [0.3, 0.7], "gap": 1.05, "clear": 0.9, "required": true },
+            { "kind": "chair", "at": "attach", "to": "bar", "offsets": [[-1.0, 0, 0.75]], "yaw": 3.1416, "chance": 0.8 },
+            { "kind": "chair", "at": "attach", "to": "bar", "offsets": [[0.1, 0, 0.8]], "yaw": 2.9, "chance": 0.6 },
+            { "kind": "chair", "at": "attach", "to": "bar", "offsets": [[1.1, 0, 0.7]], "yaw": 3.4, "chance": 0.7 },
+            { "kind": "sofa", "name": "lsofa", "at": "wall", "side": "any", "along": [0.2, 0.8], "gap": 0.05, "clear": 0.35 },
+            { "kind": "coffee_table", "at": "attach", "to": "lsofa", "offsets": [[0, 0, 1.2]] },
+            { "kind": "armchair", "at": "attach", "to": "lsofa", "offsets": [[0.2, 0, 2.3]], "yaw": 3.1416, "chance": 0.7 },
+            { "kind": "plant_dead", "at": "wall", "side": "any", "along": [0.02, 0.1], "gap": 0.05, "count": [1, 2] },
+            { "kind": "wardrobe", "at": "wall", "side": "any", "along": [0.05, 0.95], "clear": 1.0, "required": true },
+            { "kind": "crt_tv_floor", "at": "wall", "side": "any", "along": [0.1, 0.9], "chance": 0.5, "clear": 0.5 },
+            { "kind": "poster", "at": "wall", "side": "any", "along": [0.1, 0.9], "chance": 0.7 }
+          ],
+          "lights": [
+            { "fixture": "sconce", "at": "wall", "side": "any", "along": [0.2, 0.8], "count": [2, 3] },
+            { "fixture": "bulb", "at": "center", "chance": 0.6 }
+          ],
+          "signs": [ { "key": "sign.bar", "style": "plaque", "at": "door_above_out", "y": 2.42, "size": [1.2, 0.24] } ]
+        },
+        "office": {
+          "shape": "box", "zone": "office",
+          "door": { "kind": "service", "open": 0.2 },
+          "props": [
+            { "kind": "desk_office", "name": "odesk", "at": "wall", "side": ["back", "left", "right"], "along": [0.35, 0.65], "gap": 0.95, "clear": 0.5, "required": true },
+            { "kind": "chair", "at": "attach", "to": "odesk", "offsets": [[0.75, 0, -0.75]], "yaw": 0.35 },
+            { "kind": "filing_cabinet", "at": "wall", "side": "any", "along": [0.05, 0.95], "count": [1, 2], "clear": 0.7 },
+            { "kind": "locker", "at": "wall", "side": "any", "along": [0.05, 0.95], "clear": 0.9, "required": true },
+            { "kind": "shelf_service", "at": "wall", "side": "any", "along": [0.1, 0.9], "clear": 0.6, "chance": 0.6 },
+            { "kind": "portrait", "at": "wall", "side": "any", "along": [0.2, 0.8], "chance": 0.4 },
+            { "kind": "crt_tv_floor", "at": "wall", "side": "any", "along": [0.1, 0.9], "chance": 0.3, "clear": 0.4 }
+          ],
+          "lights": [ { "fixture": "fluo", "at": "cells" } ],
+          "signs": [
+            { "key": "sign.office", "style": "plaque", "at": "door_out", "y": 1.6, "size": [0.5, 0.12] },
+            { "key": "sign.staff_only", "style": "warning", "at": "door_out", "y": 1.35, "size": [0.42, 0.14], "flip": true }
+          ]
+        },
+        "electrical": {
+          "shape": "box", "zone": "electrical",
+          "door": { "kind": "service", "open": 0.15 },
+          "props": [
+            { "kind": "fuse_panel", "name": "panel", "at": "wall", "side": ["back", "left", "right"], "along": [0.3, 0.7], "clear": 1.0, "required": true },
+            { "kind": "locker", "at": "wall", "side": "any", "along": [0.05, 0.95], "clear": 0.9, "count": [2, 2], "min": 2, "required": true },
+            { "kind": "shelf_service", "at": "wall", "side": "any", "along": [0.05, 0.95], "clear": 0.6, "chance": 0.8 }
+          ],
+          "lights": [ { "fixture": "fluo", "at": "cells" } ],
+          "signs": [
+            { "key": "sign.electrical", "style": "plaque", "at": "door_out", "y": 1.62, "size": [0.5, 0.11] },
+            { "key": "sign.no_entry", "style": "warning", "at": "door_out", "y": 1.35, "size": [0.5, 0.2], "flip": true }
+          ]
+        },
+        "linen": {
+          "shape": "box", "zone": "linen",
+          "door": { "kind": "service", "open": 0.15 },
+          "props": [
+            { "kind": "linen_cart", "at": "wall", "side": "any", "along": [0.2, 0.8], "gap": 0.08, "clear": 1.0, "count": [2, 2], "min": 2, "required": true },
+            { "kind": "shelf_service", "at": "wall", "side": "any", "along": [0.05, 0.95], "count": [1, 2], "clear": 0.6 }
+          ],
+          "lights": [ { "fixture": "fluo", "at": "cells" } ],
+          "signs": [ { "key": "sign.linen", "style": "plaque", "at": "door_out", "y": 1.6, "size": [0.5, 0.12] } ]
+        },
+        "storage": {
+          "shape": "box", "zone": "storage",
+          "door": { "kind": "service", "open": 0.15 },
+          "props": [
+            { "kind": "locker", "at": "wall", "side": "any", "along": [0.05, 0.95], "clear": 0.9, "count": [2, 2], "min": 2, "required": true },
+            { "kind": "shelf_service", "at": "wall", "side": "any", "along": [0.05, 0.95], "count": [1, 2], "clear": 0.6 },
+            { "kind": "suitcase", "at": "wall", "side": "any", "along": [0.05, 0.95], "count": [1, 3], "clear": 0.2 },
+            { "kind": "mannequin", "at": "wall", "side": "any", "along": [0.1, 0.9], "gap": 0.15, "clear": 0.3, "chance": 0.5 },
+            { "kind": "luggage_cart", "at": "wall", "side": "any", "along": [0.1, 0.9], "gap": 0.1, "clear": 0.4, "chance": 0.5 }
+          ],
+          "lights": [ { "fixture": "bulb", "at": "cells" } ],
+          "signs": [ { "key": "sign.staff_only", "style": "warning", "at": "door_out", "y": 1.5, "size": [0.42, 0.14] } ]
+        },
+        "staff": {
+          "shape": "box", "zone": "staff",
+          "door": { "kind": "service", "open": 0.15 },
+          "props": [
+            { "kind": "locker", "at": "wall", "side": "any", "along": [0.05, 0.95], "clear": 0.9, "count": [2, 3], "min": 2, "required": true },
+            { "kind": "coffee_table", "name": "stable", "at": "floor", "clear": 0.2 },
+            { "kind": "chair", "at": "attach", "to": "stable", "offsets": [[0, 0, 0.7]], "yaw": 3.1416 },
+            { "kind": "chair", "at": "attach", "to": "stable", "offsets": [[0, 0, -0.7]], "chance": 0.6 },
+            { "kind": "crt_tv_floor", "at": "wall", "side": "any", "along": [0.1, 0.9], "chance": 0.6, "clear": 0.5 },
+            { "kind": "filing_cabinet", "at": "wall", "side": "any", "along": [0.05, 0.95], "clear": 0.6, "chance": 0.5 }
+          ],
+          "lights": [ { "fixture": "fluo", "at": "cells" } ],
+          "signs": [ { "key": "sign.staff_only", "style": "warning", "at": "door_out", "y": 1.5, "size": [0.42, 0.14] } ]
+        },
+        "elevator_lobby": {
+          "_doc": "Alcove open to the corridor; the back edges are elevator doors (first = 'door:elevator1').",
+          "shape": "alcove", "zone": "elevator_lobby",
+          "door": { "kind": "elevator" },
+          "props": [
+            { "kind": "plant_dead", "at": "wall", "side": ["left", "right"], "along": [0.6, 0.95], "gap": 0.05, "count": [1, 2] },
+            { "kind": "chair", "at": "wall", "side": ["left", "right"], "along": [0.2, 0.5], "clear": 0.3, "chance": 0.5 }
+          ],
+          "lights": [ { "fixture": "sconce", "at": "wall", "side": ["left", "right"], "along": [0.3, 0.7], "count": [1, 2] } ],
+          "signs": [
+            { "key": "sign.elevator", "style": "plaque", "at": "elevator_above", "y": 2.46, "size": [0.8, 0.2] },
+            { "key": "sign.out_of_order", "style": "warning", "at": "elevator_side", "y": 1.45, "size": [0.36, 0.2], "chance": 0.6 }
+          ]
+        },
+        "stair": {
+          "shape": "box", "zone": "stair",
+          "door": { "kind": "service", "locked": 1 },
+          "props": [],
+          "lights": [ { "fixture": "bulb", "at": "center" } ],
+          "signs": [
+            { "key": "sign.stairs", "style": "plaque", "at": "door_out", "y": 1.62, "size": [0.5, 0.11] },
+            { "key": "sign.no_entry", "style": "warning", "at": "door_out", "y": 1.35, "size": [0.5, 0.2], "flip": true },
+            { "key": "sign.pool", "style": "plaque", "at": "door_above_out", "y": 2.42, "size": [0.75, 0.18] }
+          ]
+        },
+        "tv_room": {
+          "_doc": "Through-room spanning the core, doors on both corridors (an extra loop).",
+          "shape": "through", "zone": "tv_room",
+          "door": { "kind": "double", "open": 0.5 },
+          "props": [
+            { "kind": "crt_tv_floor", "name": "tv", "at": "wall", "side": ["left", "right"], "along": [0.4, 0.6], "clear": 0.4 },
+            { "kind": "sofa", "name": "tsofa", "at": "attach", "to": "tv", "offsets": [[0, 0, 2.7]], "yaw": 3.1416 },
+            { "kind": "armchair", "at": "attach", "to": "tsofa", "offsets": [[-1.5, 0, -0.4]], "yaw": -0.5, "chance": 0.8 },
+            { "kind": "armchair", "at": "attach", "to": "tsofa", "offsets": [[1.5, 0, -0.4]], "yaw": 0.5, "chance": 0.6 },
+            { "kind": "coffee_table", "at": "attach", "to": "tsofa", "offsets": [[0, 0, 1.15]] },
+            { "kind": "rug", "at": "attach", "to": "tsofa", "offsets": [[0, 0, 1.2]], "chance": 0.7 },
+            { "kind": "wardrobe", "at": "wall", "side": "any", "along": [0.1, 0.9], "clear": 1.0, "count": [2, 2], "min": 2, "required": true },
+            { "kind": "plant_dead", "at": "wall", "side": "any", "along": [0.02, 0.1], "gap": 0.05, "count": [1, 2] },
+            { "kind": "chair", "at": "wall", "side": "any", "along": [0.1, 0.9], "count": [1, 3], "clear": 0.3 },
+            { "kind": "poster", "at": "wall", "side": "any", "along": [0.1, 0.9], "chance": 0.6 }
+          ],
+          "lights": [ { "fixture": "bulb", "at": "cells", "every": 2 }, { "fixture": "sconce", "at": "wall", "side": "any", "along": [0.2, 0.8], "count": [1, 2] } ],
+          "signs": [ { "key": "sign.tv_room", "style": "plaque", "at": "door_above_out", "y": 2.42, "size": [1.3, 0.22] } ]
+        },
+        "corridor": {
+          "shape": "corridor", "zone": "corridor",
+          "props": [
+            { "kind": "linen_cart", "at": "wall", "side": "any", "along": [0.1, 0.9], "gap": 0.08, "clear": 1.0, "count": [2, 3], "spread": 12, "required": true },
+            { "kind": "luggage_cart", "at": "wall", "side": "any", "along": [0.1, 0.9], "gap": 0.08, "clear": 1.0, "chance": 0.7 },
+            { "kind": "plant_dead", "at": "wall", "side": "any", "along": [0.05, 0.95], "gap": 0.05, "clear": 1.0, "count": [2, 4] },
+            { "kind": "chair", "at": "wall", "side": "any", "along": [0.05, 0.95], "clear": 1.2, "count": [1, 3] },
+            { "kind": "suitcase", "at": "wall", "side": "any", "along": [0.05, 0.95], "clear": 1.2, "count": [0, 2] },
+            { "kind": "payphone", "at": "wall", "side": "any", "along": [0.1, 0.9], "clear": 1.2, "chance": 0.6 },
+            { "kind": "portrait", "at": "wall", "side": "any", "along": [0.1, 0.9], "count": [1, 2] },
+            { "kind": "poster", "at": "wall", "side": "any", "along": [0.1, 0.9], "count": [1, 2] }
+          ],
+          "lights": [ { "fixture": "fluo", "at": "cells", "every": 2 } ],
+          "signs": []
+        },
+        "porch": {
+          "shape": "porch", "zone": "exterior",
+          "props": [],
+          "lights": [],
+          "signs": []
+        }
+      }
+    },
+    "rooms": {
+      "nameKey": "lobby.floor.rooms", "unlockCost": null, "available": false, "generator": null, "fallback": "lobby",
+      "notes": "M5: guest-room floor 2xx incl. 214. Long double-loaded corridors, linen rooms, ice machine alcoves. Until built, generateLevel falls back to the lobby generator."
+    },
+    "basement": {
+      "nameKey": "lobby.floor.basement", "unlockCost": null, "available": false, "generator": null, "fallback": "lobby",
+      "notes": "M5: kitchens, laundry, boiler room. Concrete, pipes, low ceilings."
+    },
+    "pool": {
+      "nameKey": "lobby.floor.pool", "unlockCost": null, "available": false, "generator": null, "fallback": "lobby",
+      "notes": "M5: indoor pool and spa. Basin not walkable (water surface below y=0 behind an edge collider), changing rooms, sauna."
+    },
+    "penthouse": {
+      "nameKey": "lobby.floor.penthouse", "unlockCost": null, "available": false, "generator": null, "fallback": "lobby",
+      "notes": "M5: the suite. Large rooms, terrace windows, the manager's private office."
+    },
+    "finale": {
+      "nameKey": "notes:finale.title", "unlockCost": null, "available": false, "generator": null, "fallback": "lobby",
+      "notes": "M6: reception at night, room 214 open (true ending). Uses the lobby generator until built."
+    }
+  }
+}

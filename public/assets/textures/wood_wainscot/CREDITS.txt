@@ -1,0 +1,16 @@
+asset: polyhaven:wood_plank_wall
+page: https://polyhaven.com/a/wood_plank_wall
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/wood_plank_wall/wood_plank_wall_diff_1k.jpg
+author: Dimitrios Savva
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: wood_panel, wood_wainscot
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: 299a022ed25073c5
+file: color.ktx2 166051
+file: normal.ktx2 751714
+file: orm.ktx2 133299
+file: color_512.ktx2 49815
+file: normal_512.ktx2 139237
+file: orm_512.ktx2 30764

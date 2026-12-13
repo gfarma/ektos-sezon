@@ -1,0 +1,16 @@
+asset: ambientcg:Cardboard004
+page: https://ambientcg.com/a/Cardboard004
+download: https://ambientcg.com/get?file=Cardboard004_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: cardboard
+process: {}
+orm_sources: ao=white roughness=map metalness=white(scalar decides)
+hash: f92610dc7dd7966e
+file: color.ktx2 184185
+file: normal.ktx2 585153
+file: orm.ktx2 176083
+file: color_512.ktx2 55592
+file: normal_512.ktx2 93891
+file: orm_512.ktx2 41523

@@ -1,0 +1,16 @@
+asset: ambientcg:Fabric030
+page: https://ambientcg.com/a/Fabric030
+download: https://ambientcg.com/get?file=Fabric030_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: cloth_jacket
+process: {}
+orm_sources: ao=map roughness=map metalness=white(scalar decides)
+hash: 3c618f9a5cbf0efd
+file: color.ktx2 209135
+file: normal.ktx2 1238162
+file: orm.ktx2 224942
+file: color_512.ktx2 66334
+file: normal_512.ktx2 303343
+file: orm_512.ktx2 70929

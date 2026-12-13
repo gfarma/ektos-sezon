@@ -1,0 +1,16 @@
+asset: polyhaven:worn_mossy_plasterwall
+page: https://polyhaven.com/a/worn_mossy_plasterwall
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/worn_mossy_plasterwall/worn_mossy_plasterwall_diff_1k.jpg
+author: Amal Kumar
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: plaster_damp
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: 56a3920b728ad418
+file: color.ktx2 233481
+file: normal.ktx2 1074771
+file: orm.ktx2 196538
+file: color_512.ktx2 76789
+file: normal_512.ktx2 223207
+file: orm_512.ktx2 65381

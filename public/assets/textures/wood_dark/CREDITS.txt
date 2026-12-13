@@ -1,0 +1,16 @@
+asset: polyhaven:dark_wood
+page: https://polyhaven.com/a/dark_wood
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/dark_wood/dark_wood_diff_1k.jpg
+author: Dario Barresi, Dimitrios Savva, Rico Cilliers
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: frame_door, trim_wood, wood_dark, wood_frame
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: a24f43527fe5bbc0
+file: color.ktx2 204818
+file: normal.ktx2 438929
+file: orm.ktx2 177706
+file: color_512.ktx2 65003
+file: normal_512.ktx2 130533
+file: orm_512.ktx2 56369

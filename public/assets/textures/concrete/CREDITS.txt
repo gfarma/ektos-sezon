@@ -1,0 +1,16 @@
+asset: polyhaven:dirty_concrete
+page: https://polyhaven.com/a/dirty_concrete
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/dirty_concrete/dirty_concrete_diff_1k.jpg
+author: Rob Tuytel
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: concrete
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: 295634c1e457fe21
+file: color.ktx2 231217
+file: normal.ktx2 1310916
+file: orm.ktx2 163852
+file: color_512.ktx2 74454
+file: normal_512.ktx2 321454
+file: orm_512.ktx2 57214

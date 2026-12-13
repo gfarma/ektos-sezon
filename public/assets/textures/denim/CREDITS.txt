@@ -1,0 +1,16 @@
+asset: polyhaven:denim_fabric_04
+page: https://polyhaven.com/a/denim_fabric_04
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/denim_fabric_04/denim_fabric_04_diff_1k.jpg
+author: colormass, Rico Cilliers
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: denim
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: 2e79c60ea2fe3808
+file: color.ktx2 206643
+file: normal.ktx2 1084771
+file: orm.ktx2 217455
+file: color_512.ktx2 67491
+file: normal_512.ktx2 233908
+file: orm_512.ktx2 67779

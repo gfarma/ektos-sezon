@@ -1,0 +1,149 @@
+// 4 players in ONE browser context over the local BroadcastChannel transport (?net=local): host + 3 joiners, all
+// ready, auto start. Measures: every client builds the same level; p2's position as rendered by p3 vs p2's own
+// (after the interpolation delay); a downed player is revived by a teammate's slaps (real mouse clicks); the round
+// ends for all with the same outcome. Every number is printed.
+import { expect, test, type Page } from '@playwright/test';
+import { collect, es, sleep, waitReady } from './helpers';
+
+const Q = 'net=local&quality=low&nomonster=1';
+
+test('4-player co-op over local transport', async ({ context }, info) => {
+  const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[coop] ${type}: ${description}`); };
+  const host = await context.newPage();
+  const logs = [collect(host, 'host ')];
+  await host.goto(`/?${Q}&autostart=host&players=4&seed=777&name=Host`);
+  await host.waitForFunction(() => !!(window as unknown as { __ES?: { joinCode(): string | null } }).__ES?.joinCode(), null, { timeout: 30_000 });
+  const code = await es<string>(host, 'ES.joinCode()');
+  note('room', code);
+
+  const pages: Page[] = [host];
+  for (let i = 2; i <= 4; i++) {
+    const p = await context.newPage();
+    logs.push(collect(p, `bot${i} `));
+    await p.goto(`/?${Q}&autostart=join&code=${code}&name=Bot${i}`);
+    pages.push(p);
+  }
+  for (const p of pages) await waitReady(p);
+  await sleep(1500);
+
+  // ── same level everywhere
+  const levels = await Promise.all(pages.map((p) => es(p, 'ES.level()')));
+  const ids = await Promise.all(pages.map((p) => es<string>(p, 'ES.state().localId')));
+  note('ids', ids.join(','));
+  note('seeds', levels.map((l) => `${l.seed}/${l.w}x${l.h}/${l.doors}d`).join(' '));
+  for (const l of levels) expect(JSON.stringify(l)).toBe(JSON.stringify(levels[0]));
+
+  const byId = new Map(ids.map((id, i) => [id, pages[i]]));
+  const p2 = byId.get('p2')!, p3 = byId.get('p3')!;
+  expect(p2).toBeTruthy();
+  expect(p3).toBeTruthy();
+
+  // ── p2 walks (real key events on its page), p3 renders it
+  await p2.bringToFront();
+  let moved = 0;
+  for (const key of ['KeyW', 'KeyS', 'KeyA', 'KeyD']) {
+    const a = await es(p2, 'ES.state().pos');
+    await p2.keyboard.down(key);
+    // while moving: sample both at once (reported, not gated: the interpolation delay is a designed lag)
+    await sleep(700);
+    const [own, seen] = await Promise.all([es(p2, 'ES.state().pos'), es(p3, `ES.state().remotes.find(r => r.id === 'p2')`)]);
+    if (seen?.pos) note(`moving ${key}`, `own ${own.x.toFixed(2)},${own.z.toFixed(2)} seen-by-p3 ${seen.pos.x.toFixed(2)},${seen.pos.z.toFixed(2)} d=${Math.hypot(own.x - seen.pos.x, own.z - seen.pos.z).toFixed(3)} m`);
+    await sleep(500);
+    await p2.keyboard.up(key);
+    const b = await es(p2, 'ES.state().pos');
+    moved = Math.max(moved, Math.hypot(b.x - a.x, b.z - a.z));
+    if (moved > 1.5) break;
+  }
+  note('p2 moved', `${moved.toFixed(2)} m`);
+  expect(moved).toBeGreaterThan(1.0);
+  await sleep(120 + 600); // interpolation delay + snapshot period margin
+  const own = await es(p2, 'ES.state().pos');
+  const host2 = await es(p2, 'ES.state().hostPos');
+  const seen = await es(p3, `ES.state().remotes.find(r => r.id === 'p2')`);
+  const err = Math.hypot(own.x - seen.pos.x, own.z - seen.pos.z);
+  note('p2 seen by p3 at rest', `own ${JSON.stringify(own)} host ${JSON.stringify(host2)} seen ${JSON.stringify(seen.pos)} error ${err.toFixed(3)} m`);
+  expect(err).toBeLessThan(0.5);
+
+  // ── down p2 next to p3 (host debug hook), p3 slaps it back up with real left clicks
+  const p3pos = await es(p3, 'ES.state().pos');
+  const downed = await es(host, `ES.debugDown('p2', { x: ${p3pos.x + 0.9}, y: 0, z: ${p3pos.z} })`);
+  note('debugDown', JSON.stringify(downed));
+  await p3.waitForFunction(() => {
+    const st = (window as unknown as { __ES: { state(): { remotes: Array<{ id: string; life: string }> } } }).__ES.state();
+    return st.remotes.find((r) => r.id === 'p2')?.life === 'downed';
+  }, null, { timeout: 10_000 });
+  const ring = await es(p3, 'ES.state().rings');
+  note('ring on p3', JSON.stringify(ring));
+  await sleep(1800); // past the catch cam on p2
+  await p2.screenshot({ path: info.outputPath('p2-downed-view.png') });
+  await p3.screenshot({ path: info.outputPath('p3-sees-ring.png') });
+  note('p2 downed view', JSON.stringify(await es(p2, '({ life: ES.state().life, eye: ES.state().eye, catchT: ES.state().catchT })')));
+  expect(ring.some((r: { id: string }) => r.id === 'p2')).toBe(true);
+  const needed = (await es(host, `ES.sim().snapshot().players.find(p => p.id === 'p2').reviveNeeded`)) as number;
+  // aim p3 at p2's body
+  await es(p3, `(() => { const s = ES.state(); const t = s.remotes.find(r => r.id === 'p2').pos; ES.setLook(Math.atan2(-(t.x - s.pos.x), -(t.z - s.pos.z)), -0.7); })()`);
+  await p3.bringToFront();
+  await sleep(300);
+  await p3.screenshot({ path: info.outputPath('p3-aims-at-downed-p2.png') });
+  note('p3 prompt', String(await p3.locator('.es-prompt, [class*="prompt"]').first().innerText().catch(() => '(no prompt element)')));
+  const box = await p3.locator('canvas').first().boundingBox();
+  await p3.mouse.move((box?.x ?? 0) + (box?.width ?? 960) / 2, (box?.y ?? 0) + (box?.height ?? 540) / 2);
+  let clicks = 0;
+  for (; clicks < needed * 3; clicks++) {
+    await p3.mouse.down({ button: 'left' });
+    await sleep(60);
+    await p3.mouse.up({ button: 'left' });
+    await sleep(320);
+    const life = await es(p2, 'ES.state().life');
+    if (life === 'alive') break;
+  }
+  const p2life = await es(p2, 'ES.state().life');
+  note('revive', `needed ${needed}, clicks ${clicks + 1}, p2 life ${p2life}, p3 actions sent ${(await es(p3, 'ES.state().stats.actionsSent'))}`);
+  expect(p2life).toBe('alive');
+
+  // ── the catch seen by the victim (BRIEF §10): camera snaps to the monster's face, then the downed view
+  await sleep(3300); // tuning.revive.graceAfterReviveS: no catch right after a revive
+  await p2.bringToFront();
+  const caught = await es(host, `ES.debugCatch('p2')`);
+  note('debugCatch', JSON.stringify(caught));
+  expect(caught.ok).toBe(true);
+  await sleep(450);
+  await p2.screenshot({ path: info.outputPath('p2-catch-cam.png') });
+  const cc = await es(p2, '({ catchT: ES.state().catchT, eye: ES.state().eye, life: ES.state().life })');
+  note('p2 catch cam', JSON.stringify(cc));
+  expect(cc.catchT).toBeGreaterThan(0);
+  // ── spectator: follow-cam on a living teammate, camcorder view forced
+  await sleep(2500);
+  expect(await es(host, `ES.debugSpectate('p2')`)).toBe(true);
+  await sleep(1200);
+  const sp = await es(p2, '({ life: ES.state().life, camMode: ES.state().camMode, eye: ES.state().eye })');
+  await p2.screenshot({ path: info.outputPath('p2-spectator.png') });
+  note('p2 spectator', JSON.stringify(sp));
+  expect(sp.life).toBe('spectator');
+  expect(sp.camMode).toBe('camcorder');
+
+  // ── the round ends for everybody with the same outcome
+  note('debugEnd', JSON.stringify(await es(host, `ES.debugEnd()`)));
+  note('host sim after end', JSON.stringify(await es(host, `({ ended: ES.sim()?.ended, phase: ES.sim()?.phase, result: !!ES.sim()?.result })`)));
+  const outcomes: string[] = [];
+  for (let i = 0; i < pages.length; i++) {
+    const p = pages[i];
+    try {
+      await p.waitForFunction(() => !!(window as unknown as { __ES?: { result(): unknown } }).__ES?.result(), null, { timeout: 20_000 });
+      outcomes.push(await es(p, 'ES.result().outcome'));
+    } catch {
+      const diag = await es(p, `({ screen: ES.screen(), id: ES.state()?.localId, life: ES.state()?.life, phase: ES.state()?.phase, err: ES.lastError(), evs: ES.state()?.stats })`).catch((e) => String(e));
+      note(`page ${ids[i]} has no result`, JSON.stringify(diag));
+      outcomes.push('(none)');
+    }
+  }
+  note('outcomes', outcomes.join(','));
+  expect(outcomes.length).toBe(4);
+  expect(outcomes, 'a page never got the round result').not.toContain('(none)');
+  for (const o of outcomes) expect(o).toBe(outcomes[0]);
+
+  const errors = logs.flatMap((l) => l.errors);
+  note('console errors', String(errors.length));
+  for (const e of errors) console.log('  ' + e);
+  expect(errors).toEqual([]);
+});

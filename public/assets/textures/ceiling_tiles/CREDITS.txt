@@ -1,0 +1,16 @@
+asset: ambientcg:OfficeCeiling001
+page: https://ambientcg.com/a/OfficeCeiling001
+download: https://ambientcg.com/get?file=OfficeCeiling001_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: ceiling_tiles
+process: {"stains":{"seed":5,"cells":4,"coverage":0.3,"strength":0.55,"color":"#8a6a3a","rim":0.6}}
+orm_sources: ao=map roughness=map metalness=map
+hash: 1209b8058ff5e267
+file: color.ktx2 105103
+file: normal.ktx2 1206610
+file: orm.ktx2 218729
+file: color_512.ktx2 37853
+file: normal_512.ktx2 281502
+file: orm_512.ktx2 71030

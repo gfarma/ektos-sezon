@@ -1,0 +1,16 @@
+asset: ambientcg:Rust007
+page: https://ambientcg.com/a/Rust007
+download: https://ambientcg.com/get?file=Rust007_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: metal_rust
+process: {}
+orm_sources: ao=map roughness=map metalness=white(scalar decides)
+hash: 8fab7cc80c895807
+file: color.ktx2 210649
+file: normal.ktx2 1018663
+file: orm.ktx2 209553
+file: color_512.ktx2 70088
+file: normal_512.ktx2 211319
+file: orm_512.ktx2 69550

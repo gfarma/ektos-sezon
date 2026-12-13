@@ -1,0 +1,16 @@
+asset: ambientcg:Fabric036
+page: https://ambientcg.com/a/Fabric036
+download: https://ambientcg.com/get?file=Fabric036_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: fabric_linen
+process: {}
+orm_sources: ao=map roughness=map metalness=white(scalar decides)
+hash: c2b7242c145d031e
+file: color.ktx2 188694
+file: normal.ktx2 1282829
+file: orm.ktx2 196927
+file: color_512.ktx2 63120
+file: normal_512.ktx2 301526
+file: orm_512.ktx2 51971

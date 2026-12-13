@@ -1,0 +1,16 @@
+asset: ambientcg:Paper002
+page: https://ambientcg.com/a/Paper002
+download: https://ambientcg.com/get?file=Paper002_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: paper_note, paper_poster
+process: {}
+orm_sources: ao=white roughness=map metalness=white(scalar decides)
+hash: c4c5050faf67af84
+file: color.ktx2 184659
+file: normal.ktx2 827222
+file: orm.ktx2 34608
+file: color_512.ktx2 59759
+file: normal_512.ktx2 129038
+file: orm_512.ktx2 7965

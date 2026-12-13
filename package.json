@@ -6,13 +6,17 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src",
+    "lint": "eslint src tools",
     "rules": "node tools/rules.mjs",
     "check": "npm run typecheck && npm run lint && npm run rules",
     "build": "npm run check && vite build",
     "preview": "vite preview --port 4173 --strictPort",
     "test:e2e": "playwright test",
-    "test": "vitest run"
+    "test": "vitest run",
+    "assets:textures": "node tools/fetch_textures.mjs",
+    "assets:audio": "node tools/fetch_audio.mjs",
+    "assets:blender": "node tools/blender.mjs all",
+    "assets": "npm run assets:textures && npm run assets:audio && npm run assets:blender"
   },
   "dependencies": {
     "peerjs": "^1.5.5",

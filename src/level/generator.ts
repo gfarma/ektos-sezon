@@ -1,0 +1,2100 @@
+// Seeded, deterministic hotel floor generator: generateLevel(floor, seed) → LevelLayout (pure data, Node + browser).
+// Only core/rng (one fork per subsystem); every choice iterates arrays in a fixed order. Topology (which cells form
+// which room, where doors are) is code; every number and every prop/light/sign rule is floors.json.
+//
+// Plan of the 'hotel_ring' floor (building coordinates, +X east, +Z south):
+//   rows  0..nb-1       north band: guest rooms (2 x nb), windows north
+//   row   nb            north corridor, full width; both ends are spurs ending at a window / the emergency exit
+//   rows  core          west band rooms | west arm | core (service rooms, optional through-room, optional cross
+//                       corridor) | east arm | east band rooms
+//   row   nb+cd+1       south corridor, full width
+//   rows  south band    guest rooms | office | reception hall (protrudes south, chained entrance + porch) | lounge
+import notesJson from '../config/notes.el.json';
+import { Rng } from '../core/rng';
+import { propConfig } from '../core/config';
+import type { FloorId, ItemKind, Vec3 } from '../sim/types';
+import type {
+  AnomalyDef, Cell, DoorDef, EdgeKind, HideSpotDef, ItemSpawnDef, LevelLayout, LightDef, PropDef, RoomDef, Side, SignDef,
+} from './layout';
+import {
+  CELL, DOOR_H, ELEVATOR_W, FLOORS, NAV, OPENING_EDGES, Raster, pointBoxDistXZ, SIDE_DIR, SIDES, SOLID_EDGES, WALL_H, WALL_T, WINDOW_H, WINDOW_SILL,
+  WINDOW_W, architectureBoxes, boxesOverlapXZ, doorSlab, edgeFrame, edgeKey, floodRaster, hideSpotWorld, interactWorld,
+  lightAnchorWorld, localBoxToWorld, localToWorld, opposite, openingWidth, parseColor, portraitFaceWorld, propBoxes, propLocalBounds,
+  resolveFloor, rotXZ, round3, rv, sideFromDir, sideYaw, cameraYaw, stampGates, wrap,
+  type FixtureDef, type FloorParams, type LightRule, type PropRule, type ResolvedFloor, type SignRule, type SolidBox,
+  type TemplateDef, type ZoneDef,
+} from './catalog';
+
+const NOTES = notesJson as unknown as { notes: Array<{ id: string; floor: string }> };
+
+type RelSide = 'front' | 'back' | 'left' | 'right';
+const REL_SIDES: RelSide[] = ['front', 'back', 'left', 'right'];
+
+interface Frame { ox: number; oz: number; du: [number, number]; dv: [number, number] }
+
+interface Room {
+  idx: number;
+  id: string;
+  tplId: string;
+  tpl: TemplateDef;
+  zone: string;
+  cells: number[];
+  tagOf: Map<number, string>;
+  frame: Frame;
+  number?: string;
+  doors: DoorDef[];
+  mainDoor: DoorDef | null;
+  alias: Record<string, RelSide>;
+  /** rooms reached through this room's main door are behind a lock */
+  locked: boolean;
+  named: Map<string, Placed>;
+  elevators: Array<{ cx: number; cz: number; side: Side; id: string }>;
+}
+
+interface Placed {
+  def: PropDef;
+  bodies: SolidBox[]; // full-size boxes (visual overlap)
+  cols: SolidBox[]; // collision boxes
+  flat: boolean;
+  rule?: PropRule;
+}
+
+/** Keep-out area. With discs, a body conflicts only if it also comes within r of a disc centre (door swing arcs). */
+interface Zone2 { box: SolidBox; owner: string | null; discs?: Array<{ x: number; z: number; r: number }> }
+
+interface Run {
+  side: Side;
+  /** world along-axis range */ a0: number; a1: number;
+  line: number;
+  segs: Array<{ a0: number; a1: number; kind: 'solid' | 'window' | 'opening' | 'elevator' }>;
+  /** along fractions run in room-frame order when false, reversed when true */ flip: boolean;
+  cells: number[];
+}
+
+interface SpotCand { pos: Vec3; stand: Vec3; room: Room; zone: string; surface: boolean; propId?: string }
+
+/**
+ * Deterministic: the same (floor, seed) gives a byte-identical layout. The generator measures its own fairness
+ * (exit distance, hide coverage, fuse count, required props) and, if a check misses, re-rolls with the next
+ * deterministic attempt fork (params.generatorAttempts); the layout keeps the requested seed.
+ */
+export function generateLevel(floor: FloorId, seed: number): LevelLayout {
+  const rf = resolveFloor(floor);
+  const tries = Math.max(1, rf.def.params.generatorAttempts ?? 1);
+  let last: LevelLayout | null = null;
+  const fails: string[] = [];
+  for (let attempt = 0; attempt < tries; attempt++) {
+    const g = new HotelGen(rf, seed >>> 0, attempt);
+    last = g.run();
+    if (!g.selfCheck.length) break;
+    fails.push(`#${attempt}: ${g.selfCheck.join(', ')}`);
+  }
+  lastGenStats.attemptFailures = fails;
+  return last!;
+}
+
+/** Debug side-channel of the last generation (placement failures), for tests and the debug PNG tool. */
+export const lastGenStats: { skipped: string[]; relaxed: string[]; reasons: Record<string, number>; attemptFailures: string[] } =
+  { skipped: [], relaxed: [], reasons: {}, attemptFailures: [] };
+const REASONS: Record<string, number> = {};
+function why(r: string): null { REASONS[r] = (REASONS[r] ?? 0) + 1; return null; }
+
+class HotelGen {
+  private readonly P: FloorParams;
+  private readonly Z: Record<string, ZoneDef>;
+  private readonly T: Record<string, TemplateDef>;
+  private readonly root: Rng;
+  private w = 0;
+  private h = 0;
+  private cells: Cell[] = [];
+  private cellRoom: Int32Array = new Int32Array(0);
+  private rooms: Room[] = [];
+  private openings = new Map<string, EdgeKind>();
+  private doors: DoorDef[] = [];
+  private props: PropDef[] = [];
+  private placed: Placed[] = [];
+  private keepouts: Zone2[] = [];
+  private hide: HideSpotDef[] = [];
+  /** exit points of placed hide spots: later props keep params.hideExitClearM away from them */
+  private hideExits: Array<{ x: number; z: number }> = [];
+  private items: ItemSpawnDef[] = [];
+  private lights: LightDef[] = [];
+  private anomalies: AnomalyDef[] = [];
+  private signs: SignDef[] = [];
+  private raster!: Raster;
+  private archBoxes: SolidBox[] = [];
+  private archByCell = new Map<number, SolidBox[]>();
+  private propSeq = 0;
+  private corridor!: Room;
+  private reception!: Room;
+  private exitInfo!: { porch: Room; cell: number; side: Side; door: DoorDef };
+  private entranceDoor!: DoorDef;
+  private spawnPts: Vec3[] = [];
+  private spawnYaw = 0;
+  private panel: LevelLayout['panel'] | null = null;
+  private stats = { skipped: [] as string[], relaxed: [] as string[] };
+
+  /** fairness checks this attempt missed (empty = accepted) */
+  selfCheck: string[] = [];
+
+  constructor(private readonly rf: ResolvedFloor, private readonly seed: number, attempt = 0) {
+    this.P = rf.def.params;
+    this.Z = rf.def.zones;
+    this.T = rf.def.templates;
+    const base = new Rng((seed ^ 0x5eed1e7) >>> 0);
+    this.root = attempt === 0 ? base : base.fork(`attempt:${attempt}`);
+  }
+
+  run(): LevelLayout {
+    const rPlan = this.root.fork('plan');
+    const rDoors = this.root.fork('doors');
+    const rEdges = this.root.fork('edges');
+    const rProps = this.root.fork('props');
+    const rLights = this.root.fork('lights');
+    const rSigns = this.root.fork('signs');
+    const rItems = this.root.fork('items');
+    const rAnoms = this.root.fork('anomalies');
+    this.plan(rPlan);
+    this.connect(rDoors);
+    this.buildEdges(rEdges);
+    this.buildRaster();
+    this.computeAnchors();
+    this.computeKeepouts();
+    // door / elevator signs first: they reserve their wall area, so furniture never hides them
+    this.placeSigns(rSigns, 'door');
+    this.furnish(rProps);
+    this.ensureHideCoverage(rProps.fork('cover'));
+    this.placeExitDoorSign();
+    this.placeLights(rLights);
+    this.placeExitSigns();
+    this.placeSigns(rSigns, 'wall');
+    this.placeSpawn();
+    this.placeItems(rItems);
+    this.placeAnomalies(rAnoms);
+    lastGenStats.skipped = this.stats.skipped;
+    lastGenStats.relaxed = this.stats.relaxed;
+    lastGenStats.reasons = { ...REASONS };
+    for (const k of Object.keys(REASONS)) delete REASONS[k];
+    const layout = this.assemble(rAnoms.fork('monster'));
+    this.runSelfCheck(layout);
+    return layout;
+  }
+
+  /** The generator's own fairness measurements (raster Dijkstra, 8-connected: a little longer than the smoothed
+   *  nav paths, hence the margins). */
+  private runSelfCheck(L: LevelLayout): void {
+    const P = this.P;
+    const SC = P.selfCheck;
+    const out: string[] = [];
+    const dSpawn = this.distField(this.spawnPts[0]);
+    const inside = { x: L.exit.pos.x + Math.sin(L.exit.yaw) * 0.8, y: 0, z: L.exit.pos.z + Math.cos(L.exit.yaw) * 0.8 };
+    const de = dSpawn[this.raster.at(inside.x, inside.z)];
+    if (!(de >= P.minExitDistance * SC.exitFactor + SC.exitSlackM)) out.push(`exit ${de.toFixed(1)}m`);
+    const fuses = L.items.filter((i) => i.kind === 'fuse').length;
+    if (fuses !== P.fuses.count) out.push(`fuses ${fuses}`);
+    const req = this.stats.skipped.filter((x) => x.includes('REQUIRED'));
+    if (req.length) out.push(`required ${req.join('/')}`);
+    // every free raster cell reachable from the spawn (doors as passages, locked or not)
+    {
+      const r = this.raster;
+      const seen = floodRaster(r, [r.at(this.spawnPts[0].x, this.spawnPts[0].z)], (i) => r.voids[i] === 0 && r.block[i] === 0);
+      let lost = 0;
+      for (let i = 0; i < seen.length; i++) if (!seen[i] && r.isFree(i)) lost++;
+      if (lost) out.push(`unreachable ${lost}`);
+    }
+    for (const room of this.rooms) {
+      if (this.Z[room.zone]?.hideExempt) continue;
+      const n = this.hide.filter((h) => h.room === room.id).length;
+      if (n < P.minHideSpotsPerZone) out.push(`hides ${room.id} ${n}`);
+    }
+    const hd = this.worstHide2(dSpawn).d;
+    if (hd > P.maxHideDistanceM - SC.hideSlackM) out.push(`hide2 ${hd.toFixed(1)}m`);
+    this.selfCheck = out;
+  }
+
+  /** Raster distance to the 2nd-nearest distinct hide spot exit (hide spots of unlocked rooms) for every cell. */
+  private hideField2(): Float64Array {
+    const r = this.raster;
+    const src = this.hide.filter((h) => !this.rooms.find((x) => x.id === h.room)?.locked).map((h) => h.exit);
+    const n = r.nx * r.nz, ns = Math.max(1, src.length);
+    const d2 = new Float64Array(n).fill(Infinity);
+    const cnt = new Uint8Array(n);
+    const s1 = new Int32Array(n).fill(-1);
+    const pass = (i: number): boolean => r.voids[i] === 0 && r.block[i] === 0 && (r.gate[i] < 0 || !this.doors[r.gate[i]].lockedAtStart);
+    const heap = new MinHeap();
+    src.forEach((p, k) => { const i = r.at(p.x, p.z); if (i >= 0) heap.push(i * ns + k, 0); });
+    const D = r.res * Math.SQRT2, O = r.res;
+    while (heap.size) {
+      const [code, d] = heap.pop();
+      const i = Math.floor(code / ns), k = code - i * ns;
+      if (cnt[i] >= 2 || (cnt[i] === 1 && s1[i] === k)) continue;
+      if (cnt[i] === 0) { s1[i] = k; cnt[i] = 1; } else { d2[i] = d; cnt[i] = 2; }
+      const ix = i % r.nx, iz = Math.floor(i / r.nx);
+      for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dz) continue;
+        const jx = ix + dx, jz = iz + dz;
+        if (jx < 0 || jz < 0 || jx >= r.nx || jz >= r.nz) continue;
+        const j = jz * r.nx + jx;
+        if (cnt[j] >= 2 || (cnt[j] === 1 && s1[j] === k) || !pass(j)) continue;
+        if (dx && dz && (!pass(iz * r.nx + jx) || !pass(jz * r.nx + ix))) continue;
+        heap.push(j * ns + k, d + (dx && dz ? D : O));
+      }
+    }
+    return d2;
+  }
+
+  /** Worst 2nd-nearest hide distance over free raster cells reachable from the spawn (dSpawn finite). */
+  private worstHide2(dSpawn: Float64Array): { d: number; i: number } {
+    const r = this.raster;
+    const d2 = this.hideField2();
+    let wd = 0, wi = -1;
+    for (let i = 0; i < d2.length; i++) {
+      if (!r.isFree(i) || !Number.isFinite(dSpawn[i]) || r.gate[i] >= 0) continue;
+      if (d2[i] > wd) { wd = d2[i]; wi = i; }
+    }
+    return { d: wd, i: wi };
+  }
+
+  // ───────────────────────────── plan ─────────────────────────────
+
+  private idx(cx: number, cz: number): number { return cz * this.w + cx; }
+
+  private newRoom(id: string, tplId: string, frame: Frame, extra: Partial<Room> = {}): Room {
+    const tpl = this.T[tplId];
+    if (!tpl) throw new Error(`floors.json: missing template ${tplId}`);
+    const r: Room = {
+      idx: this.rooms.length, id, tplId, tpl, zone: tpl.zone, cells: [], tagOf: new Map(), frame,
+      doors: [], mainDoor: null, alias: {}, locked: false, named: new Map(), elevators: [], ...extra,
+    };
+    this.rooms.push(r);
+    return r;
+  }
+
+  private assign(room: Room, cx: number, cz: number, tag = 'all'): void {
+    const i = this.idx(cx, cz);
+    if (this.cellRoom[i] >= 0) throw new Error(`generator: cell ${cx},${cz} assigned twice (${this.rooms[this.cellRoom[i]].id} / ${room.id})`);
+    this.cellRoom[i] = room.idx;
+    room.cells.push(i);
+    room.tagOf.set(i, tag);
+  }
+
+  /** Assign a rectangle of cells in a room frame: u in [0, nu), v in [0, nv). */
+  private fillFrame(room: Room, nu: number, nv: number, tag: (u: number, v: number) => string = () => 'all'): void {
+    const f = room.frame;
+    for (let v = 0; v < nv; v++) {
+      for (let u = 0; u < nu; u++) this.assign(room, f.ox + f.du[0] * u + f.dv[0] * v, f.oz + f.du[1] * u + f.dv[1] * v, tag(u, v));
+    }
+  }
+
+  private plan(rng: Rng): void {
+    const P = this.P;
+    const nb = P.bandDepth, cd = P.coreDepth, m = P.margin;
+    // (width, south blocks) pairs whose guest-room count is inside params.guestRooms:
+    // north band W/2 + west and east bands cd + south band (W - office - hall - lounge) / 2
+    const plans: Array<{ W: number; combo: number[] }> = [];
+    for (let hw = Math.ceil(P.buildingWidth[0] / 2); hw <= Math.floor(P.buildingWidth[1] / 2); hw++) {
+      for (const combo of P.southBlocks) {
+        const rest = 2 * hw - (combo[0] + combo[1] + combo[2]);
+        if (rest < 0 || rest % 2) continue;
+        const guests = hw + cd + rest / 2;
+        if (guests >= P.guestRooms[0] && guests <= P.guestRooms[1]) plans.push({ W: 2 * hw, combo });
+      }
+    }
+    if (!plans.length) throw new Error(`floors.json: no buildingWidth x southBlocks gives guestRooms ${P.guestRooms.join('..')}`);
+    const { W, combo } = rng.pick(plans);
+    const prot = rng.int(P.receptionProtrude[0], P.receptionProtrude[1]);
+    const zNC = nb, zC0 = nb + 1, zSC = nb + cd + 1, zS0 = nb + cd + 2, zP0 = zS0 + nb, zVest = zP0 + prot;
+    const xWC = nb, xC0 = nb + 1, xEC = W - nb - 1;
+    this.w = W + 2 * m;
+    this.h = zVest + 1 + 2 * m;
+    const X = (bx: number): number => bx + m, Zc = (bz: number): number => bz + m;
+    this.cellRoom = new Int32Array(this.w * this.h).fill(-1);
+
+    // corridor
+    const corr = this.newRoom('corridor', 'corridor', { ox: X(0), oz: Zc(zNC), du: [1, 0], dv: [0, 1] });
+    this.corridor = corr;
+    for (let bx = 0; bx < W; bx++) { this.assign(corr, X(bx), Zc(zNC)); this.assign(corr, X(bx), Zc(zSC)); }
+    for (let bz = zC0; bz < zC0 + cd; bz++) { this.assign(corr, X(xWC), Zc(bz)); this.assign(corr, X(xEC), Zc(bz)); }
+
+    const guest: Room[] = [];
+    const guestRoom = (fr: Frame, pairIdx: number): void => {
+      // bath at u = 1; the frame is mirrored by the caller so neighbours share bathroom walls
+      void pairIdx;
+      const r = this.newRoom(`room:?${guest.length}`, 'guest_room', fr);
+      this.fillFrame(r, 2, nb, (u, v) => (v === 0 ? (u === 0 ? 'entry' : 'bath') : 'bed'));
+      guest.push(r);
+    };
+    // north band: front = +Z (corridor south of the rooms), back = -Z
+    for (let k = 0; k < W / 2; k++) {
+      const bx0 = 2 * k;
+      const even = k % 2 === 0;
+      guestRoom({ ox: X(even ? bx0 : bx0 + 1), oz: Zc(nb - 1), du: [even ? 1 : -1, 0], dv: [0, -1] }, k);
+    }
+    // west / east bands: front faces the arm
+    for (let j = 0; j < cd / 2; j++) {
+      const z0 = zC0 + 2 * j;
+      const even = j % 2 === 0;
+      guestRoom({ ox: X(nb - 1), oz: Zc(even ? z0 : z0 + 1), du: [0, even ? 1 : -1], dv: [-1, 0] }, j);
+      guestRoom({ ox: X(W - nb), oz: Zc(even ? z0 : z0 + 1), du: [0, even ? 1 : -1], dv: [1, 0] }, j);
+    }
+    // south band
+    const [ow, rw, lw] = combo;
+    const rest = W - (ow + rw + lw);
+    if (rest < 0 || rest % 2) throw new Error(`floors.json: southBlocks ${combo} do not fit width ${W}`);
+    const left = 2 * rng.int(0, rest / 2);
+    const officeWest = rng.chance(0.5);
+    const xb = left;
+    const xOffice = officeWest ? xb : xb + lw + rw;
+    const xRec = officeWest ? xb + ow : xb + lw;
+    const xLounge = officeWest ? xb + ow + rw : xb;
+    let slot = 0;
+    const southGuest = (bx0: number): void => {
+      const even = slot++ % 2 === 0;
+      guestRoom({ ox: X(even ? bx0 : bx0 + 1), oz: Zc(zS0), du: [even ? 1 : -1, 0], dv: [0, 1] }, slot);
+    };
+    for (let bx = 0; bx < left; bx += 2) southGuest(bx);
+    slot = 0;
+    for (let bx = left + ow + rw + lw; bx < W; bx += 2) southGuest(bx);
+
+    // office: front faces the reception (its door is in the shared wall)
+    const office = this.newRoom('office', 'office', officeWest
+      ? { ox: X(xOffice + ow - 1), oz: Zc(zS0), du: [0, 1], dv: [-1, 0] }
+      : { ox: X(xOffice), oz: Zc(zS0), du: [0, 1], dv: [1, 0] });
+    this.fillFrame(office, nb, ow);
+    // reception hall: front = corridor (north), back = entrance (south)
+    const rec = this.newRoom('reception', 'reception', { ox: X(xRec), oz: Zc(zS0), du: [1, 0], dv: [0, 1] });
+    this.reception = rec;
+    this.fillFrame(rec, rw, nb + prot);
+    rec.alias = officeWest ? { desk: 'left', nondesk: 'right' } : { desk: 'right', nondesk: 'left' };
+    const lounge = this.newRoom('lounge', 'lounge', { ox: X(xLounge), oz: Zc(zS0), du: [1, 0], dv: [0, 1] });
+    this.fillFrame(lounge, lw, nb);
+
+    // core
+    const cw = xEC - xC0;
+    let through = 0;
+    let cross = false;
+    if (rng.chance(P.throughRoomChance)) {
+      const tw = rng.int(P.throughRoomWidth[0], P.throughRoomWidth[1]);
+      if (cw - tw >= P.minSplitWidth) through = tw;
+    }
+    if (rng.chance(P.crossCorridorChance) && cw - through - 1 >= P.minSplitWidth) cross = true;
+    const splits = splitWidths(cw - through - (cross ? 1 : 0), rng);
+    type Block = { kind: 'split' | 'through' | 'cross'; w: number };
+    const blocks: Block[] = splits.map((sw) => ({ kind: 'split', w: sw }));
+    if (through) blocks.splice(rng.int(0, blocks.length), 0, { kind: 'through', w: through });
+    if (cross) blocks.splice(rng.int(1, blocks.length - 1), 0, { kind: 'cross', w: 1 });
+    const northRooms: Room[] = [], southRooms: Room[] = [];
+    let bx = xC0;
+    const half = cd / 2;
+    for (const b of blocks) {
+      if (b.kind === 'cross') {
+        for (let bz = zC0; bz < zC0 + cd; bz++) this.assign(corr, X(bx), Zc(bz));
+      } else if (b.kind === 'through') {
+        const r = this.newRoom('tv_room', 'tv_room', { ox: X(bx), oz: Zc(zC0), du: [1, 0], dv: [0, 1] });
+        this.fillFrame(r, b.w, cd);
+      } else {
+        const n = this.newRoom('?', 'storage', { ox: X(bx), oz: Zc(zC0), du: [1, 0], dv: [0, 1] });
+        this.fillFrame(n, b.w, half);
+        const s = this.newRoom('?', 'storage', { ox: X(bx + b.w - 1), oz: Zc(zC0 + cd - 1), du: [-1, 0], dv: [0, -1] });
+        this.fillFrame(s, b.w, half);
+        northRooms.push(n);
+        southRooms.push(s);
+      }
+      bx += b.w;
+    }
+    // assign service templates to split rooms
+    const recDoorX = X(xRec + Math.floor(rw / 2));
+    const take = (list: Room[], pick: (r: Room) => number): Room | null => {
+      const free = list.filter((r) => r.id === '?');
+      if (!free.length) return null;
+      let best = free[0], bestS = -Infinity;
+      for (const r of free) { const s = pick(r); if (s > bestS) { bestS = s; best = r; } }
+      return best;
+    };
+    const centreX = (r: Room): number => r.cells.reduce((a, i) => a + (i % this.w), 0) / r.cells.length;
+    const setTpl = (r: Room | null, tplId: string): void => {
+      if (!r) return;
+      r.id = tplId;
+      r.tplId = tplId;
+      r.tpl = this.T[tplId];
+      r.zone = r.tpl.zone;
+    };
+    const jitter = (): number => rng.next() * 3;
+    const elev = take(southRooms, (r) => -Math.abs(centreX(r) - recDoorX) + jitter());
+    setTpl(elev, 'elevator_lobby');
+    const elecPick = take(northRooms, (r) => Math.abs(centreX(r) - recDoorX) + jitter());
+    setTpl(elecPick, 'electrical');
+    const elevBlockNorth = elev ? northRooms[southRooms.indexOf(elev)] : null;
+    setTpl(elevBlockNorth && elevBlockNorth.id === '?' ? elevBlockNorth : take([...northRooms, ...southRooms], () => rng.next()), 'stair');
+    setTpl(take([...northRooms, ...southRooms], () => rng.next()), 'linen');
+    const fillers = ['storage', 'staff'];
+    let fi = rng.int(0, 1);
+    for (const r of [...northRooms, ...southRooms]) if (r.id === '?') setTpl(r, fillers[fi++ % fillers.length]);
+    // unique ids for repeated templates
+    const seen = new Map<string, number>();
+    for (const r of this.rooms) {
+      if (r.tplId === 'guest_room' || r.tplId === 'corridor') continue;
+      const n = (seen.get(r.id) ?? 0) + 1;
+      seen.set(r.id, n);
+      if (n > 1) r.id = `${r.id}:${n}`;
+    }
+
+    // exterior porches: emergency exit at the far end of the north corridor, entrance vestibule below the hall
+    const exitWest = this.pickExitSide(rec, X(0), X(W - 1), Zc(zNC), rng);
+    const pcx = exitWest ? X(-1) : X(W);
+    const porch = this.newRoom('exit_porch', 'porch', { ox: pcx, oz: Zc(zNC), du: [0, 1], dv: [exitWest ? -1 : 1, 0] });
+    this.assign(porch, pcx, Zc(zNC));
+    const exitCell = this.idx(exitWest ? X(0) : X(W - 1), Zc(zNC));
+    const exitSide: Side = exitWest ? 3 : 1;
+    const vcx = X(xRec + Math.floor(rw / 2));
+    const vest = this.newRoom('entrance_porch', 'porch', { ox: vcx, oz: Zc(zVest), du: [1, 0], dv: [0, 1] });
+    this.assign(vest, vcx, Zc(zVest));
+
+    // guest room numbers: clockwise around the building from the reception door
+    this.numberGuests(guest, recDoorX, Zc(zSC));
+    this.exitInfo = { porch, cell: exitCell, side: exitSide, door: null as unknown as DoorDef };
+
+    // cells array
+    this.cells = [];
+    for (let cz = 0; cz < this.h; cz++) {
+      for (let cx = 0; cx < this.w; cx++) {
+        const ri = this.cellRoom[this.idx(cx, cz)];
+        const room = ri >= 0 ? this.rooms[ri] : null;
+        const zone = room ? this.zoneOfCell(room, this.idx(cx, cz)) : 'void';
+        const zd = this.Z[zone];
+        this.cells.push({
+          cx, cz, zone, room: room ? room.id : '', edges: ['open', 'open', 'open', 'open'],
+          floorMat: zd ? zd.floor : '', ceilMat: zd ? zd.ceiling : '', wallMat: zd ? zd.wall : '',
+        });
+      }
+    }
+  }
+
+  private zoneOfCell(room: Room, i: number): string {
+    const tag = room.tagOf.get(i) ?? 'all';
+    return room.tpl.tagZones?.[tag] ?? room.zone;
+  }
+
+  private pickExitSide(rec: Room, xw: number, xe: number, z: number, rng: Rng): boolean {
+    const rc = rec.cells.reduce((a, i) => a + (i % this.w), 0) / rec.cells.length;
+    const dw = Math.abs(rc - xw) + Math.abs(z), de = Math.abs(rc - xe) + Math.abs(z);
+    if (Math.abs(dw - de) < 1) return rng.chance(0.5);
+    return dw > de;
+  }
+
+  private numberGuests(guest: Room[], refX: number, refZ: number): void {
+    let cx = 0, cz = 0, n = 0;
+    for (const r of guest) for (const i of r.cells) { cx += i % this.w; cz += Math.floor(i / this.w); n++; }
+    cx /= n; cz /= n;
+    const a0 = Math.atan2(refZ - cz, refX - cx);
+    const ang = (r: Room): number => {
+      const ex = r.frame.ox + 0.5, ez = r.frame.oz + 0.5;
+      let a = Math.atan2(ez - cz, ex - cx) - a0;
+      while (a < 0) a += 2 * Math.PI;
+      return a;
+    };
+    const sorted = guest.map((r) => ({ r, a: ang(r) })).sort((p, q) => p.a - q.a || p.r.frame.ox - q.r.frame.ox || p.r.frame.oz - q.r.frame.oz);
+    const base = this.rf.def.roomNumberBase ?? 101;
+    sorted.forEach(({ r }, k) => {
+      r.number = String(base + k);
+      r.id = `room:${r.number}`;
+    });
+  }
+
+  // ───────────────────────────── doors / openings ─────────────────────────────
+
+  private cellXZ(i: number): [number, number] { return [i % this.w, Math.floor(i / this.w)]; }
+  private roomAt(cx: number, cz: number): Room | null {
+    if (cx < 0 || cz < 0 || cx >= this.w || cz >= this.h) return null;
+    const ri = this.cellRoom[this.idx(cx, cz)];
+    return ri >= 0 ? this.rooms[ri] : null;
+  }
+  private relToWorld(room: Room, rel: RelSide): Side {
+    const f = room.frame;
+    const d = rel === 'front' ? [-f.dv[0], -f.dv[1]] : rel === 'back' ? f.dv : rel === 'left' ? [-f.du[0], -f.du[1]] : f.du;
+    return sideFromDir(d[0], d[1]);
+  }
+  private frameCell(room: Room, u: number, v: number): [number, number] {
+    const f = room.frame;
+    return [f.ox + f.du[0] * u + f.dv[0] * v, f.oz + f.du[1] * u + f.dv[1] * v];
+  }
+
+  private addDoor(owner: [number, number], side: Side, kind: DoorDef['kind'], room: Room, opts: { edge?: EdgeKind; hingeEnd?: -1 | 1; hinge?: 'left' | 'right'; rng: Rng; id?: string; label?: string }): DoorDef {
+    const [cx, cz] = owner;
+    const f = edgeFrame(cx, cz, side);
+    const mid = { x: f.ax + f.tx * CELL / 2, z: f.az + f.tz * CELL / 2 };
+    const yaw = sideYaw(side);
+    // hinge end along the edge tangent (-1 = start, +1 = end); label seen from inside the owner cell facing out
+    const tr = Math.sign(f.tx * f.nz - f.tz * f.nx);
+    const end = opts.hinge ? (opts.hinge === 'right' ? tr : -tr) : opts.hingeEnd ?? (opts.rng.chance(0.5) ? 1 : -1);
+    const out = [-f.nx, -f.nz];
+    const right = [-out[1], out[0]];
+    const hingeRight = (f.tx * end * right[0] + f.tz * end * right[1]) > 0;
+    const d: DoorDef = {
+      id: opts.id ?? `door:${this.doors.length + 1}`,
+      cx, cz, side, kind,
+      hinge: hingeRight ? 'right' : 'left',
+      lockedAtStart: false,
+      openAtStart: false,
+      pos: rv({ x: mid.x, y: 0, z: mid.z }),
+      yaw: round4(yaw),
+    };
+    if (opts.label) d.label = opts.label;
+    this.doors.push(d);
+    room.doors.push(d);
+    const key = edgeKey(cx, cz, side);
+    if (opts.edge !== 'elevator') this.openings.set(key, opts.edge ?? 'doorway');
+    return d;
+  }
+
+  private connect(rng: Rng): void {
+    const P = this.P;
+    for (const room of this.rooms) {
+      const f = room.frame;
+      switch (room.tpl.shape) {
+        case 'guest': {
+          const entry = this.frameCell(room, 0, 0);
+          const front = this.relToWorld(room, 'front');
+          // hinge on the u = 0 side (away from the bath): along the edge that is the end toward -du
+          const ef = edgeFrame(entry[0], entry[1], front);
+          const hingeEnd = (ef.tx * -f.du[0] + ef.tz * -f.du[1]) > 0 ? 1 : -1;
+          const d = this.addDoor(entry, front, 'room', room, { rng, hingeEnd: hingeEnd as 1 | -1, id: `door:${room.number}`, label: room.number });
+          room.mainDoor = d;
+          const bath = this.frameCell(room, 1, 0);
+          const bside = this.relToWorld(room, 'left');
+          const bf = edgeFrame(bath[0], bath[1], bside);
+          const bEnd = (bf.tx * -f.dv[0] + bf.tz * -f.dv[1]) > 0 ? 1 : -1; // hinge at the corridor end
+          const bd = this.addDoor(bath, bside, 'room', room, { rng, hingeEnd: bEnd as 1 | -1, id: `door:${room.number}b` });
+          bd.openAtStart = rng.chance(P.bathDoorOpenChance);
+          break;
+        }
+        case 'box':
+        case 'through': {
+          if (room.tplId === 'office') {
+            // door in the wall shared with the reception, middle row preferred
+            const nu = this.extentU(room);
+            const c = this.frameCell(room, Math.floor(nu / 2), 0);
+            room.mainDoor = this.addDoor(c, this.relToWorld(room, 'front'), 'service', room, { rng, id: 'door:office' });
+            break;
+          }
+          const nu = this.extentU(room);
+          const u = rng.int(0, nu - 1);
+          const c = this.frameCell(room, u, 0);
+          const kind = room.tpl.door?.kind ?? 'service';
+          room.mainDoor = this.addDoor(c, this.relToWorld(room, 'front'), kind, room, { rng, id: `door:${room.id}` });
+          if (room.tpl.shape === 'through') {
+            const nv = this.extentV(room);
+            const u2 = rng.int(0, nu - 1);
+            this.addDoor(this.frameCell(room, u2, nv - 1), this.relToWorld(room, 'back'), kind, room, { rng, id: `door:${room.id}:2` });
+          }
+          if (room.tplId === 'lounge') {
+            // arch to the reception through the shared side wall, middle row
+            const sideToRec = this.sideToward(room, this.reception);
+            if (sideToRec !== null) {
+              const cellsOnSide = room.cells.filter((i) => {
+                const [cx, cz] = this.cellXZ(i);
+                const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][sideToRec];
+                return this.roomAt(cx + dx, cz + dz) === this.reception;
+              }).sort((a, b) => a - b);
+              const ci = cellsOnSide[Math.floor(cellsOnSide.length / 2)];
+              const [cx, cz] = this.cellXZ(ci);
+              this.openings.set(edgeKey(cx, cz, sideToRec), 'arch');
+            }
+          }
+          break;
+        }
+        case 'hall': {
+          const nu = this.extentU(room), nv = this.extentV(room);
+          const uMid = Math.floor(nu / 2);
+          room.mainDoor = this.addDoor(this.frameCell(room, uMid, 0), this.relToWorld(room, 'front'), 'double', room, { rng, id: 'door:reception' });
+          this.entranceDoor = this.addDoor(this.frameCell(room, uMid, nv - 1), this.relToWorld(room, 'back'), 'double', room, { rng, id: 'door:entrance' });
+          this.entranceDoor.lockedAtStart = true;
+          break;
+        }
+        case 'alcove': {
+          const nu = this.extentU(room);
+          const front = this.relToWorld(room, 'front'), back = this.relToWorld(room, 'back');
+          for (let u = 0; u < nu; u++) {
+            const [cx, cz] = this.frameCell(room, u, 0);
+            this.openings.set(edgeKey(cx, cz, front), 'open');
+          }
+          const nv = this.extentV(room);
+          const count = Math.min(2, nu);
+          const u0 = Math.floor((nu - count) / 2);
+          for (let k = 0; k < count; k++) {
+            const c = this.frameCell(room, u0 + k, nv - 1);
+            const id = `door:elevator${k + 1}`;
+            room.elevators.push({ cx: c[0], cz: c[1], side: back, id });
+            const d = this.addDoor(c, back, 'elevator', room, { rng, edge: 'elevator', id });
+            d.lockedAtStart = true;
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    // emergency exit: owned by the corridor cell (KIT_wall_exit carries the hinge anchors; the push bar faces in)
+    const ex = this.exitInfo;
+    const [ecx, ecz] = this.cellXZ(ex.cell);
+    const door = this.addDoor([ecx, ecz], ex.side, 'exit', this.corridor, { rng, id: 'door:exit', hinge: 'left' });
+    door.lockedAtStart = true;
+    ex.door = door;
+    this.exitEdgeKey = edgeKey(ecx, ecz, ex.side);
+
+    // locks / ajar doors
+    const guests = this.rooms.filter((r) => r.tplId === 'guest_room').sort((a, b) => Number(a.number) - Number(b.number));
+    const nLocked = Math.round(guests.length * P.lockedGuestRoomFraction);
+    const order = rng.shuffle(guests.slice());
+    order.forEach((r, k) => {
+      const d = r.mainDoor!;
+      if (k < nLocked) { d.lockedAtStart = true; r.locked = true; }
+      else d.openAtStart = rng.chance(P.ajarDoorFraction);
+    });
+    for (const r of this.rooms) {
+      if (r.tplId === 'guest_room' || !r.mainDoor) continue;
+      const td = r.tpl.door;
+      const isService = r.mainDoor.kind === 'service';
+      let locked = td?.locked !== undefined ? rng.chance(td.locked) : false;
+      if (!locked && isService && (r.tplId === 'linen' || r.tplId === 'storage' || r.tplId === 'staff')) locked = rng.chance(P.lockedServiceChance);
+      const openP = td?.open ?? (isService ? P.serviceDoorOpenChance : P.publicDoorOpenChance);
+      for (const d of r.doors) {
+        if (d.kind === 'elevator' || d === this.entranceDoor) continue;
+        if (locked && d === r.mainDoor) { d.lockedAtStart = true; r.locked = true; }
+        else d.openAtStart = rng.chance(openP);
+      }
+    }
+  }
+  private exitEdgeKey = '';
+
+  private extentU(room: Room): number {
+    let n = 0;
+    while (room.tagOf.has(this.idx(...this.frameCell(room, n, 0)))) n++;
+    return n;
+  }
+  private extentV(room: Room): number {
+    let n = 0;
+    while (room.tagOf.has(this.idx(...this.frameCell(room, 0, n)))) n++;
+    return n;
+  }
+  private sideToward(room: Room, other: Room): Side | null {
+    for (const i of room.cells) {
+      const [cx, cz] = this.cellXZ(i);
+      for (const s of SIDES) {
+        const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][s];
+        if (this.roomAt(cx + dx, cz + dz) === other) return s;
+      }
+    }
+    return null;
+  }
+
+  // ───────────────────────────── edges ─────────────────────────────
+
+  private buildEdges(rng: Rng): void {
+    const P = this.P;
+    for (const c of this.cells) {
+      if (c.zone === 'void') continue;
+      const i = this.idx(c.cx, c.cz);
+      const room = this.rooms[this.cellRoom[i]];
+      for (const s of SIDES) {
+        const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][s];
+        const n = this.roomAt(c.cx + dx, c.cz + dz);
+        const key = edgeKey(c.cx, c.cz, s);
+        const op = this.openings.get(key);
+        let k: EdgeKind;
+        if (op) k = op;
+        else if (!n) k = 'wall';
+        else if (n === room) {
+          const ta = room.tagOf.get(i)!, tb = room.tagOf.get(this.idx(c.cx + dx, c.cz + dz))!;
+          k = room.tpl.shape === 'guest' && (ta === 'bath') !== (tb === 'bath') ? 'wall' : 'open';
+        } else k = 'wall';
+        if (key === this.exitEdgeKey) k = room === this.corridor ? 'exit' : 'doorway';
+        c.edges[s] = k;
+      }
+    }
+    // elevator doors
+    for (const r of this.rooms) for (const e of r.elevators) this.cells[this.idx(e.cx, e.cz)].edges[e.side] = 'elevator';
+    // windows on exterior edges
+    for (const r of this.rooms) {
+      const ext: Array<[Cell, Side]> = [];
+      for (const i of r.cells) {
+        const c = this.cells[i];
+        for (const s of SIDES) {
+          const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][s];
+          if (c.edges[s] === 'wall' && !this.roomAt(c.cx + dx, c.cz + dz)) ext.push([c, s]);
+        }
+      }
+      const shape = r.tpl.shape;
+      const allow = (c: Cell): boolean => {
+        if (shape === 'guest') return r.tagOf.get(this.idx(c.cx, c.cz)) === 'bed';
+        if (shape === 'corridor') return true;
+        if (shape === 'porch') return r.id === 'entrance_porch' || ext.length > 0;
+        return ['hall', 'through'].includes(shape) || ['lounge', 'office', 'staff'].includes(r.tplId);
+      };
+      let any = false;
+      for (const [c, s] of ext) {
+        if (!allow(c)) continue;
+        if (r.id === 'exit_porch') {
+          // only the far wall of the exit porch is glass
+          const away = this.relToWorld(r, 'back');
+          if (s === away) { c.edges[s] = 'window'; any = true; }
+          continue;
+        }
+        if (shape === 'corridor' || shape === 'porch' || rng.chance(P.windowChance)) { c.edges[s] = 'window'; any = true; }
+      }
+      if (shape === 'guest' && !any) {
+        const first = ext.find(([c]) => allow(c));
+        if (first) first[0].edges[first[1]] = 'window';
+      }
+    }
+    // damaged corridor walls
+    for (const i of this.corridor.cells) {
+      const c = this.cells[i];
+      for (const s of SIDES) if (c.edges[s] === 'wall' && rng.chance(P.damagedWallChance)) c.edges[s] = 'damaged';
+    }
+    this.checkEdges();
+  }
+
+  private checkEdges(): void {
+    const opening = (k: EdgeKind): boolean => !SOLID_EDGES.has(k);
+    for (const c of this.cells) {
+      if (c.zone === 'void') continue;
+      for (const s of [1, 2] as Side[]) {
+        const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][s];
+        const n = this.cells[this.idx(c.cx + dx, c.cz + dz)];
+        if (!n || n.zone === 'void') continue;
+        const a = c.edges[s], b = n.edges[opposite(s)];
+        if (opening(a) !== opening(b)) throw new Error(`generator: inconsistent edge ${c.cx},${c.cz}/${s}: ${a} vs ${b}`);
+      }
+    }
+  }
+
+  // ───────────────────────────── raster, keep-outs ─────────────────────────────
+
+  private layoutSoFar(): LevelLayout {
+    return {
+      version: 1, seed: this.seed, floor: this.rf.id, w: this.w, h: this.h, cells: this.cells, rooms: [], doors: this.doors,
+      props: this.props, hideSpots: [], items: [], lights: [], anomalies: [], signs: [],
+      spawn: { players: [], yaw: 0, monster: { x: 0, y: 0, z: 0 } },
+      panel: { id: 'panel:main', pos: { x: 0, y: 0, z: 0 }, yaw: 0, kind: 'fuse_panel' },
+      exit: { id: 'exit:main', doorId: 'door:exit', pos: { x: 0, y: 0, z: 0 }, yaw: 0, outside: { x: 0, y: 0, z: 0 } },
+      shotTargets: [], patrol: [],
+    };
+  }
+
+  private buildRaster(): void {
+    const lay = this.layoutSoFar();
+    this.raster = new Raster(this.w, this.h);
+    this.raster.markVoid(lay);
+    this.archBoxes = architectureBoxes(lay);
+    for (const b of this.archBoxes) {
+      this.raster.stamp(b);
+      const ci = this.idx(Math.floor(b.cx / CELL), Math.floor(b.cz / CELL));
+      for (const dz of [-1, 0, 1]) for (const dx of [-1, 0, 1]) {
+        const k = ci + dz * this.w + dx;
+        if (k < 0 || k >= this.cells.length) continue;
+        let l = this.archByCell.get(k);
+        if (!l) { l = []; this.archByCell.set(k, l); }
+        l.push(b);
+      }
+    }
+    stampGates(this.raster, lay);
+  }
+
+  private computeKeepouts(): void {
+    const add = (cx: number, cz: number, s: Side, width: number, depth: number, owner: string | null, discs?: Zone2['discs']): void => {
+      const f = edgeFrame(cx, cz, s);
+      const mid = { x: f.ax + f.tx * CELL / 2, z: f.az + f.tz * CELL / 2 };
+      const c = { x: mid.x + f.nx * (WALL_T + depth / 2), z: mid.z + f.nz * (WALL_T + depth / 2) };
+      const alongX = f.tx !== 0;
+      this.keepouts.push({ box: { cx: c.x, cy: 1, cz: c.z, hx: alongX ? width / 2 : depth / 2, hy: 1, hz: alongX ? depth / 2 : width / 2, yaw: 0, tag: 'door', ref: 'keep' }, owner, discs });
+    };
+    const byKey = new Map<string, DoorDef>();
+    for (const d of this.doors) byKey.set(edgeKey(d.cx, d.cz, d.side), d);
+    for (const c of this.cells) {
+      if (c.zone === 'void') continue;
+      const ri = this.cellRoom[this.idx(c.cx, c.cz)];
+      for (const s of SIDES) {
+        const k = c.edges[s];
+        const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][s];
+        const n = this.roomAt(c.cx + dx, c.cz + dz);
+        const key = edgeKey(c.cx, c.cz, s);
+        const door = byKey.get(key);
+        if (k === 'elevator') { add(c.cx, c.cz, s, ELEVATOR_W + 0.4, 1.0, null); continue; }
+        if (!OPENING_EDGES.has(k) && !(k === 'open' && n && n.idx !== ri)) continue;
+        const w = openingWidth(k, door);
+        const own = door && door.cx === c.cx && door.cz === c.cz && door.side === s;
+        if (own && door) {
+          // swing: quarter discs around the hinge(s), radius = leaf width
+          const f = edgeFrame(c.cx, c.cz, s);
+          const mid = { x: f.ax + f.tx * CELL / 2 + f.nx * WALL_T, z: f.az + f.tz * CELL / 2 + f.nz * WALL_T };
+          const leaf = door.kind === 'double' ? w / 2 : w;
+          const ends = door.kind === 'double' ? [-1, 1] : [hingeEndOf(door)];
+          const discs = ends.map((e) => ({ x: mid.x + f.tx * e * w / 2, z: mid.z + f.tz * e * w / 2, r: leaf + 0.05 }));
+          add(c.cx, c.cz, s, w + 0.1, leaf + 0.05, null, discs);
+        } else add(c.cx, c.cz, s, w, 0.6, null);
+      }
+    }
+  }
+
+  // ───────────────────────────── furnishing ─────────────────────────────
+
+  private furnish(rng: Rng): void {
+    const order = this.rooms.slice().sort((a, b) => furnishRank(a) - furnishRank(b) || a.idx - b.idx);
+    for (const room of order) {
+      const rr = rng.fork(room.id);
+      for (const rule of room.tpl.props) this.applyPropRule(room, rule, rr);
+    }
+  }
+
+  private nextPropId(): string { return `prop:${++this.propSeq}`; }
+
+  /** Fairness repair: while some reachable cell has its 2nd-nearest reachable hide spot farther than
+   *  maxHideDistanceM (minus a margin), add a corridor hide prop (or a wardrobe / locker in that room) near the cell. */
+  private ensureHideCoverage(rng: Rng): void {
+    const P = this.P;
+    const target = P.maxHideDistanceM - P.selfCheck.coverSlackM;
+    const r = this.raster;
+    // reachability from the reception door (the spawn is placed later)
+    const rd = this.reception.mainDoor!;
+    const dReach = this.distField({ x: rd.pos.x, y: 0, z: rd.pos.z });
+    for (let iter = 0; iter < 6; iter++) {
+      const { d: wd, i: worst } = this.worstHide2(dReach);
+      if (worst < 0 || wd <= target) return;
+      const ci = r.cellOf[worst];
+      const room = this.rooms[this.cellRoom[ci]];
+      const [cx, cz] = this.cellXZ(ci);
+      const near = new Set<number>();
+      for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+        const j = this.idx(cx + dx, cz + dz);
+        if (cx + dx >= 0 && cx + dx < this.w && this.cellRoom[j] === room.idx) near.add(j);
+      }
+      const kinds = room === this.corridor ? ['linen_cart', 'locker'] : ['wardrobe', 'locker'];
+      let ok = false;
+      for (const kind of kinds) {
+        const rule: PropRule = { kind, at: 'wall', side: 'any', along: [0, 1], gap: kind === 'linen_cart' ? 0.08 : undefined, clear: 1.0 };
+        if (this.placeOne(room, rule, rng, [], near)) { ok = true; this.stats.relaxed.push(`cover:${room.id}:${kind}`); break; }
+      }
+      if (!ok) { this.stats.skipped.push(`cover:${room.id}@${wd.toFixed(1)}m`); return; }
+    }
+  }
+
+  private applyPropRule(room: Room, rule: PropRule, rng: Rng): void {
+    if (rule.chance !== undefined && !rng.chance(rule.chance)) return;
+    const need = rule.required ? Math.max(1, rule.min ?? 1) : 0;
+    const n = Math.max(need, rule.count ? rng.int(rule.count[0], rule.count[1]) : 1);
+    const placedHere: Placed[] = [];
+    for (let k = 0; k < n; k++) {
+      const p = this.placeOne(room, rule, rng, placedHere);
+      if (p) {
+        placedHere.push(p);
+        if (rule.name && k === 0) room.named.set(rule.name, p);
+      } else {
+        if (k < need) {
+          // relaxed retry: any wall, any position, half the clearance
+          const relaxed: PropRule = rule.at === 'wall' ? { ...rule, side: 'any', along: rule.along === 'door' ? 'door' : [0, 1], clear: (rule.clear ?? 0) * 0.5 } : rule;
+          const p2 = relaxed === rule ? null : this.placeOne(room, relaxed, rng, placedHere);
+          if (p2) {
+            this.stats.relaxed.push(`${room.id}:${rule.kind}`);
+            placedHere.push(p2);
+            if (rule.name && k === 0) room.named.set(rule.name, p2);
+            continue;
+          }
+        }
+        this.stats.skipped.push(`${room.id}:${rule.kind}${k < need ? ' (REQUIRED)' : ''}`);
+        break;
+      }
+    }
+  }
+
+  private placeOne(room: Room, rule: PropRule, rng: Rng, siblings: Placed[], only?: Set<number>): Placed | null {
+    const cfg = propConfig(rule.kind);
+    if (rule.at === 'attach') {
+      const parent = rule.to ? room.named.get(rule.to) : undefined;
+      if (!parent) return null;
+      for (const off of rule.offsets ?? [[0, 0, 0]]) {
+        const [rx, rz] = rotXZ(off[0], off[2], parent.def.yaw);
+        const y = (parent.def.pos.y || 0) + (off[1] ?? 0) + (cfg.placement === 'wall' ? (cfg.mount ?? 0) : 0);
+        const pose = { x: parent.def.pos.x + rx, y, z: parent.def.pos.z + rz, yaw: parent.def.yaw + (rule.yaw ?? 0) };
+        const p = this.tryPlace(room, rule, pose, parent.def.id, null);
+        if (p) return p;
+      }
+      return null;
+    }
+    if (rule.at === 'floor') {
+      const cells = this.groupCells(room, rule.tag);
+      for (let t = 0; t < 24; t++) {
+        const ci = rng.pick(cells);
+        const [cx, cz] = this.cellXZ(ci);
+        const x = (cx + 0.5) * CELL + rng.float(-0.6, 0.6), z = (cz + 0.5) * CELL + rng.float(-0.6, 0.6);
+        const yaw = Math.atan2(room.frame.dv[0], room.frame.dv[1]) + (rule.turn ?? 0);
+        const p = this.tryPlace(room, rule, { x, y: 0, z, yaw }, null, null);
+        if (p) return p;
+      }
+      return null;
+    }
+    // wall
+    const runs = this.runsFor(room, rule.tag, rule.side, rng, rule.ordered, only);
+    const isWallProp = cfg.placement === 'wall';
+    const gap = rule.gap ?? FLOORS.kitExtra.propGap;
+    const lb = propLocalBounds(rule.kind);
+    const turn = rule.turn ?? 0;
+    const sx = lb[3] - lb[0], sz = lb[5] - lb[2];
+    const extN = Math.abs(Math.cos(turn)) * sz + Math.abs(Math.sin(turn)) * sx; // footprint depth along the wall normal
+    const extT = Math.abs(Math.cos(turn)) * sx + Math.abs(Math.sin(turn)) * sz; // along the wall
+    const top = cfg.size[1] + (cfg.mount ?? 0);
+    const mounted = (cfg.mount ?? 0) > 0;
+    for (const run of runs) {
+      const len = run.a1 - run.a0;
+      const lo = run.a0 + WALL_T + extT / 2 + 0.02, hi = run.a1 - WALL_T - extT / 2 - 0.02;
+      if (hi < lo) continue;
+      const fracs: number[] = [];
+      if (rule.along === 'door') {
+        const door = this.doors.find((d) => run.cells.includes(this.idx(d.cx, d.cz)) && d.side === run.side)
+          ?? this.doors.find((d) => this.doorOnRun(d, run));
+        if (!door) continue;
+        const a = run.side === 0 || run.side === 2 ? door.pos.x : door.pos.z;
+        for (const dd of [0, 0.15, -0.15, 0.3, -0.3]) fracs.push(((a + dd) - run.a0) / len);
+      } else {
+        const [fa, fb] = rule.along ?? [0, 1];
+        for (let t = 0; t < 4; t++) fracs.push(rng.float(fa, fb));
+        fracs.push(fa, (fa + fb) / 2, fb);
+      }
+      for (const fr0 of fracs) {
+        const fr = run.flip ? 1 - fr0 : fr0;
+        const a = rule.along === 'door' ? Math.max(lo, Math.min(hi, run.a0 + fr0 * len)) : lo + Math.max(0, Math.min(1, fr)) * (hi - lo);
+        if (a < lo - 1e-6 || a > hi + 1e-6) continue;
+        if (gap < 0.1 && !this.spanOk(run, a - extT / 2, a + extT / 2, mounted || top > WINDOW_SILL + 0.02)) { why(`${rule.kind}:span`); continue; }
+        const f = edgeFrame(...this.cellXZ(run.cells[0]), run.side);
+        const along = run.side === 0 || run.side === 2;
+        const px = along ? a : run.line, pz = along ? run.line : a;
+        const depth = WALL_T + gap + (isWallProp ? 0 : extN / 2);
+        const x = px + f.nx * depth, z = pz + f.nz * depth;
+        const y = isWallProp ? (cfg.mount ?? 0) : 0;
+        const yaw = sideYaw(run.side) + turn;
+        if (rule.spread && siblings.some((s) => Math.hypot(s.def.pos.x - x, s.def.pos.z - z) < rule.spread!)) continue;
+        const p = this.tryPlace(room, rule, { x, y, z, yaw }, null, run);
+        if (p) return p;
+      }
+    }
+    return null;
+  }
+
+  private doorOnRun(d: DoorDef, run: Run): boolean {
+    const along = run.side === 0 || run.side === 2;
+    const line = along ? (d.side === 0 || d.side === 2 ? d.pos.z : NaN) : (d.side === 1 || d.side === 3 ? d.pos.x : NaN);
+    const a = along ? d.pos.x : d.pos.z;
+    return Math.abs(line - run.line) < 1e-6 && a > run.a0 && a < run.a1;
+  }
+
+  private spanOk(run: Run, a0: number, a1: number, noWindow: boolean): boolean {
+    for (const s of run.segs) {
+      if (s.a1 <= a0 + 1e-6 || s.a0 >= a1 - 1e-6) continue;
+      if (s.kind === 'opening' || s.kind === 'elevator') return false;
+      if (s.kind === 'window' && noWindow) return false;
+    }
+    return true;
+  }
+
+  private groupCells(room: Room, tag: string | string[] | undefined): number[] {
+    const tags = tag === undefined ? null : Array.isArray(tag) ? tag : [tag];
+    return room.cells.filter((i) => !tags || tags.includes(room.tagOf.get(i)!));
+  }
+
+  /** Wall runs of a cell group on the requested sides, in a random order of sides. */
+  private runsFor(room: Room, tag: string | string[] | undefined, sideSpec: string | string[] | undefined, rng: Rng, ordered = false, only?: Set<number>): Run[] {
+    const group = new Set(this.groupCells(room, tag).filter((i) => !only || only.has(i)));
+    const specs = sideSpec === undefined ? ['any'] : Array.isArray(sideSpec) ? sideSpec.slice() : [sideSpec];
+    const rels: RelSide[] = [];
+    for (const s of ordered ? specs : rng.shuffle(specs)) {
+      if (s === 'any') { for (const r of rng.shuffle(REL_SIDES.slice())) if (!rels.includes(r)) rels.push(r); continue; }
+      if (s.startsWith('opposite:') || s.startsWith('same:')) {
+        const other = room.named.get(s.slice(s.indexOf(':') + 1));
+        if (!other) continue;
+        const ws = sideFromYaw(other.def.yaw);
+        const want = s.startsWith('opposite:') ? opposite(ws) : ws;
+        const rel = REL_SIDES.find((r) => this.relToWorld(room, r) === want);
+        if (rel && !rels.includes(rel)) rels.push(rel);
+        continue;
+      }
+      const rel = (room.alias[s] ?? s) as RelSide;
+      if (REL_SIDES.includes(rel) && !rels.includes(rel)) rels.push(rel);
+    }
+    const out: Run[] = [];
+    for (const rel of rels) {
+      const side = this.relToWorld(room, rel);
+      const segs: Array<{ cell: number; a0: number; line: number }> = [];
+      for (const i of group) {
+        const [cx, cz] = this.cellXZ(i);
+        const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side];
+        if (group.has(this.idx(cx + dx, cz + dz)) && cx + dx >= 0 && cx + dx < this.w) continue;
+        const f = edgeFrame(cx, cz, side);
+        const along = side === 0 || side === 2;
+        segs.push({ cell: i, a0: along ? f.ax : f.az, line: along ? f.az : f.ax });
+      }
+      segs.sort((p, q) => p.line - q.line || p.a0 - q.a0);
+      const runs: Run[] = [];
+      for (const sg of segs) {
+        const last = runs[runs.length - 1];
+        if (last && Math.abs(last.line - sg.line) < 1e-6 && Math.abs(last.a1 - sg.a0) < 1e-6) {
+          last.a1 += CELL;
+          last.cells.push(sg.cell);
+          last.segs.push(...this.edgeSegs(sg.cell, side, sg.a0));
+        } else {
+          const frameDir = rel === 'front' || rel === 'back' ? room.frame.du : room.frame.dv;
+          const tan = side === 0 || side === 2 ? [1, 0] : [0, 1];
+          runs.push({ side, a0: sg.a0, a1: sg.a0 + CELL, line: sg.line, segs: this.edgeSegs(sg.cell, side, sg.a0), flip: tan[0] * frameDir[0] + tan[1] * frameDir[1] < 0, cells: [sg.cell] });
+        }
+      }
+      out.push(...(ordered ? runs : rng.shuffle(runs)));
+    }
+    return out;
+  }
+
+  private edgeSegs(cell: number, side: Side, a0: number): Run['segs'] {
+    const c = this.cells[cell];
+    const k = c.edges[side];
+    const mid = a0 + CELL / 2;
+    const door = this.doors.find((d) => edgeKey(d.cx, d.cz, d.side) === edgeKey(c.cx, c.cz, side));
+    if (k === 'wall' || k === 'damaged') return [{ a0, a1: a0 + CELL, kind: 'solid' }];
+    if (k === 'open') return [{ a0, a1: a0 + CELL, kind: 'opening' }];
+    const hw = k === 'window' ? WINDOW_W / 2 : k === 'elevator' ? ELEVATOR_W / 2 + 0.15 : openingWidth(k, door) / 2;
+    const kind = k === 'window' ? 'window' : k === 'elevator' ? 'elevator' : 'opening';
+    return [{ a0, a1: mid - hw, kind: 'solid' }, { a0: mid - hw, a1: mid + hw, kind }, { a0: mid + hw, a1: a0 + CELL, kind: 'solid' }];
+  }
+
+  /** Validate and commit a prop pose. */
+  private tryPlace(room: Room, rule: PropRule, pose: { x: number; y: number; z: number; yaw: number }, parentId: string | null, run: Run | null): Placed | null {
+    void run;
+    const cfg = propConfig(rule.kind);
+    const def: PropDef = {
+      id: '', kind: rule.kind, pos: rv({ x: pose.x, y: pose.y, z: pose.z }), yaw: round4(wrap(pose.yaw)), room: room.id,
+    };
+    // must stand inside the room
+    const ci = this.cellIndexAt(def.pos.x, def.pos.z);
+    if (ci < 0 || this.cellRoom[ci] !== room.idx) return why(`${rule.kind}:outside`);
+    const lb = propLocalBounds(rule.kind);
+    const body = localBoxToWorld(def, lb, 'prop', 'new');
+    const flat = cfg.size[1] < 0.05;
+    const inBand = body.cy - body.hy < 1.9 && body.cy + body.hy > 0;
+    // against walls (architecture)
+    for (const b of this.nearArch(def.pos.x, def.pos.z)) {
+      if (b.cy - b.hy >= body.cy + body.hy || b.cy + b.hy <= body.cy - body.hy) continue;
+      if (boxesOverlapXZ(body, b, 0.006)) return why(`${rule.kind}:wall`);
+    }
+    // against other props
+    for (const p of this.placed) {
+      if (Math.abs(p.def.pos.x - def.pos.x) > 6 || Math.abs(p.def.pos.z - def.pos.z) > 6) continue;
+      if (flat !== p.flat) continue;
+      for (const b of p.bodies) {
+        if (b.cy - b.hy >= body.cy + body.hy || b.cy + b.hy <= body.cy - body.hy) continue;
+        if (boxesOverlapXZ(body, b, 0.004)) return why(`${rule.kind}:prop`);
+      }
+    }
+    // earlier hide spots keep their exit point clear (a player leaving a hide spot must fit)
+    if (!flat) {
+      const r0 = this.P.hideExitClearM;
+      for (const cb of propBoxes({ ...def, id: 'new' })) {
+        if (cb.cy - cb.hy >= NAV.bandMax || cb.cy + cb.hy <= NAV.bandMin) continue;
+        for (const he of this.hideExits) if (pointBoxDistXZ(he.x, he.z, cb) < r0) return why(`${rule.kind}:hideexit-keep`);
+      }
+    }
+    // keep-outs (door swings, approaches, other props' clearance)
+    if (inBand && !flat) {
+      for (const k of this.keepouts) {
+        if (k.owner && parentId && k.owner === parentId) continue;
+        if (!boxesOverlapXZ(body, k.box, 0.004)) continue;
+        if (k.discs && !k.discs.some((d) => pointBoxDistXZ(d.x, d.z, body) < d.r)) continue;
+        return why(`${rule.kind}:keepout`);
+      }
+    }
+    // own clearance zone must be free of bodies
+    let clearZone: SolidBox | null = null;
+    if (rule.clear && rule.clear > 0) {
+      const zl = [lb[0], 0, lb[5], lb[3], 1.8, lb[5] + rule.clear];
+      clearZone = localBoxToWorld(def, zl, 'door', 'clear');
+      for (const p of this.placed) {
+        if (p.flat || p.def.id === parentId) continue;
+        if (Math.abs(p.def.pos.x - def.pos.x) > 6 || Math.abs(p.def.pos.z - def.pos.z) > 6) continue;
+        for (const b of p.bodies) {
+          if (b.cy - b.hy >= 1.9) continue;
+          if (boxesOverlapXZ(clearZone, b, 0.004)) return why(`${rule.kind}:clear-prop`);
+        }
+      }
+      for (const b of this.nearArch(clearZone.cx, clearZone.cz)) {
+        if (boxesOverlapXZ(clearZone, b, 0.01)) return why(`${rule.kind}:clear-wall`);
+      }
+      const cz = this.cellIndexAt(clearZone.cx, clearZone.cz);
+      if (cz < 0 || this.cells[cz].zone === 'void') return why(`${rule.kind}:clear-void`);
+    }
+    // wall props hang on a real wall (not over a doorway / opening)
+    if (cfg.placement === 'wall' && !this.backSupported(def, lb)) return why(`${rule.kind}:noback`);
+    // raster: stamp, check the room stays connected and hide exits / interact points stay walkable
+    def.id = this.nextPropId();
+    const boxes = propBoxes(def);
+    const stamped = boxes.map((b) => this.raster.stamp(b));
+    const undo = (): null => { boxes.forEach((b) => this.raster.stamp(b, -1)); void stamped; this.propSeq--; return null; };
+    const hw = hideSpotWorld(def);
+    if (hw) {
+      const ei = this.cellIndexAt(hw.exit.x, hw.exit.z);
+      if (ei < 0 || this.cellRoom[ei] < 0 || !this.pointClear(hw.exit.x, hw.exit.z, this.P.hideExitClearM, boxes)) { why(`${rule.kind}:hideexit`); return undo(); }
+    }
+    const iw = interactWorld(def);
+    if (iw && !hw) {
+      // something must be able to stand within reach of the interact point
+      const front = this.raster.at(iw.x + Math.sin(def.yaw) * 0.6, iw.z + Math.cos(def.yaw) * 0.6);
+      if (!this.raster.isFree(front)) { why(`${rule.kind}:interact`); return undo(); }
+    }
+    if (boxes.length && !this.roomConnected(room)) { why(`${rule.kind}:disconnect`); return undo(); }
+    const placed: Placed = { def, bodies: [body], cols: boxes, flat, rule };
+    this.props.push(def);
+    this.placed.push(placed);
+    if (clearZone) this.keepouts.push({ box: clearZone, owner: def.id });
+    if (hw) {
+      this.hideExits.push({ x: hw.exit.x, z: hw.exit.z });
+      const zc = this.cellIndexAt(def.pos.x, def.pos.z);
+      this.hide.push({
+        id: `hide:${this.hide.length + 1}`, kind: hw.kind as HideSpotDef['kind'], propId: def.id, eye: rv(hw.eye), yaw: round4(hw.yaw),
+        exit: rv(hw.exit), room: room.id, zone: this.cells[zc].zone,
+      });
+    }
+    return placed;
+  }
+
+  /** A disc of radius r at (x, z) touches no wall, pillar or prop collision box in the walking band. */
+  private pointClear(x: number, z: number, r: number, extra: SolidBox[] = []): boolean {
+    for (const b of this.nearArch(x, z)) if (pointBoxDistXZ(x, z, b) < r) return false;
+    for (const b of extra) if (b.cy - b.hy < NAV.bandMax && b.cy + b.hy > NAV.bandMin && pointBoxDistXZ(x, z, b) < r) return false;
+    for (const p of this.placed) {
+      if (Math.abs(p.def.pos.x - x) > 4 || Math.abs(p.def.pos.z - z) > 4) continue;
+      for (const b of p.cols) if (b.cy - b.hy < NAV.bandMax && b.cy + b.hy > NAV.bandMin && pointBoxDistXZ(x, z, b) < r) return false;
+    }
+    return true;
+  }
+
+  /** Points just behind the back face of a wall prop (both ends and the middle) are inside wall boxes. */
+  private backSupported(def: PropDef, lb: number[]): boolean {
+    const ym = (lb[1] + lb[4]) / 2;
+    for (const lx of [lb[0] + 0.04, (lb[0] + lb[3]) / 2, lb[3] - 0.04]) {
+      const p = localToWorld(def, [lx, ym, -0.03]);
+      let ok = false;
+      for (const b of this.nearArch(p.x, p.z)) {
+        if (Math.abs(p.y - b.cy) > b.hy) continue;
+        if (Math.abs(p.x - b.cx) <= b.hx + 1e-6 && Math.abs(p.z - b.cz) <= b.hz + 1e-6) { ok = true; break; }
+      }
+      if (!ok) return false;
+    }
+    return true;
+  }
+
+  private nearArch(x: number, z: number): SolidBox[] {
+    const ci = this.cellIndexAt(x, z);
+    return ci >= 0 ? this.archByCell.get(ci) ?? [] : [];
+  }
+  private cellIndexAt(x: number, z: number): number {
+    const cx = Math.floor(x / CELL), cz = Math.floor(z / CELL);
+    if (cx < 0 || cz < 0 || cx >= this.w || cz >= this.h) return -1;
+    return this.idx(cx, cz);
+  }
+
+  /** Entries of each room that lead toward the corridor (the hub) without passing back through the room: doors and
+   *  open / arch edges to a room that reaches the corridor in the room graph with this room removed. The corridor's
+   *  own entry is the reception door. Porches are dead ends and never count. */
+  private anchorDoors = new Map<number, Set<number>>();
+  private anchorRooms = new Map<number, Set<number>>();
+  private computeAnchors(): void {
+    const adj = new Map<number, Map<number, { doors: number[]; open: boolean }>>();
+    const link = (a: Room | null, b: Room | null, door: number | null): void => {
+      if (!a || !b || a === b || a.tpl.shape === 'porch' || b.tpl.shape === 'porch') return;
+      for (const [x, y] of [[a, b], [b, a]]) {
+        let m = adj.get(x.idx);
+        if (!m) { m = new Map(); adj.set(x.idx, m); }
+        let e = m.get(y.idx);
+        if (!e) { e = { doors: [], open: false }; m.set(y.idx, e); }
+        if (door === null) e.open = true; else if (!e.doors.includes(door)) e.doors.push(door);
+      }
+    };
+    this.doors.forEach((d, di) => {
+      const [dx, dz] = SIDE_DIR[d.side];
+      link(this.roomAt(d.cx, d.cz), this.roomAt(d.cx + dx, d.cz + dz), di);
+    });
+    for (const c of this.cells) {
+      if (c.zone === 'void') continue;
+      for (const sd of SIDES) {
+        if (c.edges[sd] !== 'open' && c.edges[sd] !== 'arch') continue;
+        const [dx, dz] = SIDE_DIR[sd];
+        link(this.roomAt(c.cx, c.cz), this.roomAt(c.cx + dx, c.cz + dz), null);
+      }
+    }
+    const hub = this.corridor.idx;
+    const reachesHub = (from: number, without: number): boolean => {
+      if (from === hub) return true;
+      const seen = new Set<number>([from, without]);
+      const q = [from];
+      while (q.length) {
+        const x = q.shift()!;
+        for (const y of [...(adj.get(x)?.keys() ?? [])].sort((a, b) => a - b)) {
+          if (y === hub) return true;
+          if (!seen.has(y)) { seen.add(y); q.push(y); }
+        }
+      }
+      return false;
+    };
+    for (const room of this.rooms) {
+      const ds = new Set<number>(), rs = new Set<number>();
+      if (room === this.corridor) ds.add(this.doors.indexOf(this.reception.mainDoor!));
+      else for (const [other, e] of adj.get(room.idx) ?? []) {
+        if (!reachesHub(other, room.idx)) continue;
+        for (const di of e.doors) ds.add(di);
+        if (e.open) rs.add(other);
+      }
+      this.anchorDoors.set(room.idx, ds);
+      this.anchorRooms.set(room.idx, rs);
+    }
+  }
+
+  /** Every free raster cell of the room is reachable inside the room from one of its anchors (computeAnchors):
+   *  a gate cell of an anchor door, or a free cell across an open / arch edge to an anchor room. */
+  private regionCache = new Map<number, number[]>();
+  private roomRegion(room: Room): number[] {
+    let region = this.regionCache.get(room.idx);
+    if (region) return region;
+    const r = this.raster;
+    const per = Math.round(CELL / r.res);
+    region = [];
+    for (const ci of room.cells.slice().sort((a, b) => a - b)) {
+      const [cx, cz] = this.cellXZ(ci);
+      for (let iz = cz * per; iz < (cz + 1) * per; iz++) for (let ix = cx * per; ix < (cx + 1) * per; ix++) region.push(iz * r.nx + ix);
+    }
+    region.sort((a, b) => a - b);
+    this.regionCache.set(room.idx, region);
+    return region;
+  }
+
+  private roomConnected(room: Room): boolean {
+    const r = this.raster;
+    const inRoom = (i: number): boolean => this.cellRoom[r.cellOf[i]] === room.idx;
+    const seeds: number[] = [];
+    const region = this.roomRegion(room);
+    const ad = this.anchorDoors.get(room.idx)!, ar = this.anchorRooms.get(room.idx)!;
+    if (!ad.size && !ar.size) return true; // porches
+    for (const i of region) {
+      if (!r.isFree(i)) continue;
+      if (r.gate[i] >= 0 && ad.has(r.gate[i])) { seeds.push(i); continue; }
+      if (!ar.size) continue;
+      const ix = i % r.nx;
+      for (const j of [ix > 0 ? i - 1 : -1, ix < r.nx - 1 ? i + 1 : -1, i - r.nx, i + r.nx]) {
+        if (j < 0 || j >= r.block.length || inRoom(j) || !r.isFree(j)) continue;
+        if (ar.has(this.cellRoom[r.cellOf[j]])) { seeds.push(i); break; }
+      }
+    }
+    if (!seeds.length) return false;
+    const seen = floodRaster(r, seeds, (i) => inRoom(i) && r.voids[i] === 0 && r.block[i] === 0);
+    for (const i of region) if (r.isFree(i) && !seen[i]) return false;
+    return true;
+  }
+
+  // ───────────────────────────── lights ─────────────────────────────
+
+  private placeLights(rng: Rng): void {
+    const fx = FLOORS.fixtures;
+    for (const room of this.rooms) {
+      const rr = rng.fork(room.id);
+      for (const rule of room.tpl.lights) this.applyLightRule(room, rule, rr, fx[rule.fixture]);
+    }
+    // states
+    const def = FLOORS.lightStates.default;
+    const byZone = new Map<string, LightDef[]>();
+    for (const l of this.lights) {
+      const fd = Object.values(fx).find((f) => f.light === l.kind)!;
+      if (fd.always) { l.working = true; l.flicker = false; continue; }
+      const zc = this.cellIndexAt(l.pos.x, l.pos.z);
+      const zone = zc >= 0 ? this.cells[zc].zone : '';
+      const st = this.Z[zone]?.lights ?? def;
+      const u = rng.next();
+      l.working = u < st.working + st.flicker;
+      l.flicker = u >= st.working && u < st.working + st.flicker;
+      let list = byZone.get(zone);
+      if (!list) { list = []; byZone.set(zone, list); }
+      list.push(l);
+    }
+    for (const [zone, list] of [...byZone.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+      const min = this.Z[zone]?.lights?.minLit ?? 0;
+      let lit = list.filter((l) => l.working).length;
+      for (const l of list) { if (lit >= min) break; if (!l.working) { l.working = true; l.flicker = true; lit++; } }
+    }
+    // emergency lights above corridor doors (beside the door when a sign holds the spot above it)
+    const em = FLOORS.lightStates.emergency;
+    const efx = Object.values(fx).find((f) => f.light === 'emergency')!;
+    const [ew, eh, ed] = efx.size!;
+    for (const d of this.doors) {
+      if (d.kind === 'elevator' || !rng.chance(em.chance)) continue;
+      const s = this.corridorSideOf(d);
+      if (!s) continue;
+      const u = rng.next();
+      const f = edgeFrame(s.cx, s.cz, s.side);
+      const ow = openingWidth(this.cells[this.idx(s.cx, s.cz)].edges[s.side], d);
+      const y = DOOR_H + em.liftM;
+      const side = ow / 2 + em.sideGapM + ew / 2;
+      for (const t of [0, side, -side]) {
+        if (Math.abs(t) + ew / 2 > CELL / 2 - WALL_T) continue;
+        const c = { x: d.pos.x + f.tx * t + f.nx * (WALL_T + ed / 2), z: d.pos.z + f.tz * t + f.nz * (WALL_T + ed / 2) };
+        const box: SolidBox = { cx: c.x, cy: y, cz: c.z, hx: ew / 2, hy: eh / 2, hz: ed / 2, yaw: sideYaw(s.side), tag: 'prop', ref: 'emergency' };
+        if (!this.wallSlotFree(box)) continue;
+        this.reserve(box, 'corridor');
+        this.lights.push({
+          id: `light:${this.lights.length + 1}`, kind: 'emergency', pos: rv({ x: c.x, y, z: c.z }),
+          room: 'corridor', working: u < em.working + em.flicker, flicker: u >= em.working && u < em.working + em.flicker,
+          color: parseColor(efx.color), intensity: efx.intensity, range: efx.range,
+        });
+        break;
+      }
+    }
+  }
+
+  /** A wall-mounted box (sign, fixture) touches no placed body and no sign. */
+  private wallSlotFree(box: SolidBox): boolean {
+    for (const p of this.placed) {
+      if (Math.abs(p.def.pos.x - box.cx) > 4 || Math.abs(p.def.pos.z - box.cz) > 4) continue;
+      for (const b of p.bodies) {
+        if (b.cy - b.hy >= box.cy + box.hy || b.cy + b.hy <= box.cy - box.hy) continue;
+        if (boxesOverlapXZ(box, b, 0)) return false;
+      }
+    }
+    for (const sg of this.signs) {
+      if (Math.abs(sg.pos.y - box.cy) >= sg.height / 2 + box.hy) continue;
+      const sb: SolidBox = { cx: sg.pos.x, cy: sg.pos.y, cz: sg.pos.z, hx: sg.width / 2, hy: sg.height / 2, hz: SIGN_HZ, yaw: sg.yaw, tag: 'prop', ref: 'sign' };
+      if (boxesOverlapXZ(box, sb, 0)) return false;
+    }
+    return true;
+  }
+
+  /** Reserve a wall area (a sign or a light box) so later props and signs keep off it. */
+  private reserve(box: SolidBox, room: string): void {
+    this.placed.push({ def: { id: 'sign', kind: 'poster', pos: rv({ x: box.cx, y: box.cy, z: box.cz }), yaw: box.yaw, room }, bodies: [box], cols: [], flat: false });
+  }
+
+  /** The corridor-side cell/side of a door edge, or null if the door does not open on the corridor. */
+  private corridorSideOf(d: DoorDef): { cx: number; cz: number; side: Side } | null {
+    const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][d.side];
+    if (this.roomAt(d.cx, d.cz) === this.corridor) return { cx: d.cx, cz: d.cz, side: d.side };
+    if (this.roomAt(d.cx + dx, d.cz + dz) === this.corridor) return { cx: d.cx + dx, cz: d.cz + dz, side: opposite(d.side) };
+    return null;
+  }
+
+  private addFixture(room: Room, fd: FixtureDef, prop: PropDef | null, pos: Vec3): void {
+    this.lights.push({
+      id: `light:${this.lights.length + 1}`, kind: fd.light, pos: rv(pos), room: room.id, working: false, flicker: false,
+      color: parseColor(fd.color), intensity: fd.intensity, range: fd.range,
+    });
+    void prop;
+  }
+
+  private ceilingFixture(room: Room, fd: FixtureDef, x: number, z: number, yaw: number): void {
+    if (!fd.prop) return;
+    const def: PropDef = { id: this.nextPropId(), kind: fd.prop, pos: rv({ x, y: WALL_H, z }), yaw: round4(wrap(yaw)), room: room.id };
+    this.props.push(def);
+    this.placed.push({ def, bodies: [localBoxToWorld(def, propLocalBounds(fd.prop), 'prop', def.id)], cols: [], flat: false });
+    this.addFixture(room, fd, def, lightAnchorWorld(def)!);
+  }
+
+  private applyLightRule(room: Room, rule: LightRule, rng: Rng, fd: FixtureDef | undefined): void {
+    if (!fd) throw new Error(`floors.json: unknown fixture ${rule.fixture}`);
+    if (rule.chance !== undefined && !rng.chance(rule.chance)) return;
+    const frameYaw = Math.atan2(room.frame.du[0], room.frame.du[1]) - Math.PI / 2;
+    if (rule.at === 'center') {
+      const cells = this.groupCells(room, rule.tag);
+      let sx = 0, sz = 0;
+      for (const i of cells) { const [cx, cz] = this.cellXZ(i); sx += (cx + 0.5) * CELL; sz += (cz + 0.5) * CELL; }
+      this.ceilingFixture(room, fd, sx / cells.length, sz / cells.length, frameYaw);
+      return;
+    }
+    if (rule.at === 'cells') {
+      const every = rule.every ?? 1;
+      for (const i of this.groupCells(room, rule.tag)) {
+        const [cx, cz] = this.cellXZ(i);
+        if (every > 1 && (cx + cz) % every !== 0) continue;
+        let yaw = frameYaw;
+        if (room.tpl.shape === 'corridor') {
+          const ew = this.roomAt(cx - 1, cz) === room || this.roomAt(cx + 1, cz) === room;
+          const ns = this.roomAt(cx, cz - 1) === room || this.roomAt(cx, cz + 1) === room;
+          yaw = ew && !ns ? 0 : ns && !ew ? Math.PI / 2 : 0;
+        }
+        this.ceilingFixture(room, fd, (cx + 0.5) * CELL, (cz + 0.5) * CELL, yaw);
+      }
+      return;
+    }
+    if (!fd.prop) return;
+    const propRule: PropRule = { kind: fd.prop, at: rule.at === 'attach' ? 'attach' : 'wall', tag: rule.tag, side: rule.side, along: rule.along, to: rule.to, offsets: rule.offsets };
+    const n = rule.count ? rng.int(rule.count[0], rule.count[1]) : rule.at === 'attach' ? (rule.offsets?.length ?? 1) : 1;
+    const offsets = rule.offsets ?? [[0, 0, 0]];
+    for (let k = 0; k < n; k++) {
+      const r2 = rule.at === 'attach' ? { ...propRule, offsets: [offsets[k % offsets.length]] } : propRule;
+      const p = this.placeOne(room, r2, rng, []);
+      if (!p) break;
+      this.addFixture(room, fd, p.def, lightAnchorWorld(p.def)!);
+    }
+  }
+
+  // ───────────────────────────── exit signs ─────────────────────────────
+
+  /** An exit sign prop (+ its always-on light and the sign face). Returns false if its slot is taken. */
+  private exitSignProp(pos: Vec3, yaw: number, key: string, room: Room): boolean {
+    const fd = Object.values(FLOORS.fixtures).find((f) => f.light === 'exit_sign')!;
+    const cfg = propConfig(fd.prop!);
+    const def: PropDef = { id: '', kind: fd.prop!, room: room.id, yaw: round4(wrap(yaw)), pos: rv(pos) };
+    const body = localBoxToWorld(def, propLocalBounds(def.kind), 'prop', 'exit_sign');
+    if (!this.wallSlotFree(body)) return false;
+    def.id = this.nextPropId();
+    this.props.push(def);
+    this.placed.push({ def, bodies: [body], cols: [], flat: false });
+    this.addFixture(room, fd, def, lightAnchorWorld(def)!);
+    const [sx, sy, sz] = cfg.size;
+    const face = localToWorld(def, [0, sy / 2, sz + 0.004]);
+    this.signs.push({ id: `sign:${this.signs.length + 1}`, textKey: key, style: 'exit', pos: rv(face), yaw: def.yaw, width: round3(sx * 0.92), height: round3(sy * 0.8) });
+    return true;
+  }
+
+  /** The sign over the emergency exit door (before the lights, so the emergency light box keeps off it). */
+  private placeExitDoorSign(): void {
+    const ex = this.exitInfo;
+    const [ecx, ecz] = this.cellXZ(ex.cell);
+    if (!this.exitSignAt(ecx, ecz, ex.side, 'sign.exit', this.corridor)) this.stats.skipped.push('corridor:sign:sign.exit (REQUIRED)');
+  }
+
+  /** Exit sign on the wall of side `side` of cell (cx, cz), facing into the cell. */
+  private exitSignAt(cx: number, cz: number, side: Side, key: string, room: Room): boolean {
+    const cfg = propConfig(Object.values(FLOORS.fixtures).find((f) => f.light === 'exit_sign')!.prop!);
+    const f = edgeFrame(cx, cz, side);
+    const mid = { x: f.ax + f.tx * CELL / 2, z: f.az + f.tz * CELL / 2 };
+    return this.exitSignProp({ x: mid.x + f.nx * WALL_T, y: cfg.mount ?? 0, z: mid.z + f.nz * WALL_T }, sideYaw(side), key, room);
+  }
+
+  /** Wayfinding along the corridor paths reception -> exit and electrical room -> exit: a sign at the start, at every
+   *  turn and junction, and at most params.exitSignEvery cells apart. On the wall the walker faces when there is one,
+   *  else hung from the ceiling across the corridor, facing the walker; the arrow is relative to the walker. */
+  private placeExitSigns(): void {
+    const P = this.P;
+    const ex = this.exitInfo;
+    const starts: Array<{ cell: number; din: [number, number] }> = [];
+    const fromDoor = (d: DoorDef | null | undefined): void => {
+      const cs = d ? this.corridorSideOf(d) : null;
+      if (!cs) return;
+      const [sdx, sdz] = SIDE_DIR[cs.side];
+      starts.push({ cell: this.idx(cs.cx, cs.cz), din: [-sdx, -sdz] });
+    };
+    fromDoor(this.reception.mainDoor);
+    fromDoor(this.rooms.find((r) => r.tplId === 'electrical')?.mainDoor);
+    const signed = new Set<number>();
+    const dirOf = (a: number, b: number): [number, number] => { const [ax, az] = this.cellXZ(a), [bx, bz] = this.cellXZ(b); return [bx - ax, bz - az]; };
+    for (const st of starts) {
+      const path = this.corridorPath(st.cell, ex.cell);
+      if (!path) continue;
+      let last = -Infinity;
+      for (let k = 0; k < path.length - 1; k++) {
+        const ci = path[k];
+        if (signed.has(ci)) { last = k; continue; }
+        const din = k === 0 ? st.din : dirOf(path[k - 1], ci);
+        const dout = dirOf(ci, path[k + 1]);
+        const turn = dout[0] !== din[0] || dout[1] !== din[1];
+        const junction = SIDES.filter((sd) => !SOLID_EDGES.has(this.cells[ci].edges[sd]) && this.cells[ci].edges[sd] !== 'doorway').length >= 3;
+        if (!(k === 0 || turn || junction || k - last >= P.exitSignEvery)) continue;
+        if (this.directionSign(ci, din, dout)) { signed.add(ci); last = k; }
+      }
+    }
+  }
+
+  private directionSign(ci: number, din: [number, number], dout: [number, number]): boolean {
+    const [cx, cz] = this.cellXZ(ci);
+    const right = [-din[1], din[0]];
+    const dot = dout[0] * right[0] + dout[1] * right[1];
+    const key = dot > 0 ? 'sign.exit_right' : dot < 0 ? 'sign.exit_left' : 'sign.exit_ahead';
+    const face = sideFromDir(din[0], din[1]);
+    const kind = this.cells[ci].edges[face];
+    if ((kind === 'wall' || kind === 'damaged') && this.exitSignAt(cx, cz, face, key, this.corridor)) return true;
+    // hung from the ceiling across the corridor, facing the walker
+    const H = this.P.exitSignHang;
+    const cfg = propConfig(Object.values(FLOORS.fixtures).find((f) => f.light === 'exit_sign')!.prop!);
+    for (const off of H.offsetsM) {
+      const pos = { x: (cx + 0.5) * CELL + din[0] * off, y: WALL_H - cfg.size[1] - H.ceilingGapM, z: (cz + 0.5) * CELL + din[1] * off };
+      if (this.exitSignProp(pos, sideYaw(face), key, this.corridor)) return true;
+    }
+    return false;
+  }
+
+  private corridorPath(from: number, to: number): number[] | null {
+    const prev = new Map<number, number>([[from, -1]]);
+    const q = [from];
+    while (q.length) {
+      const i = q.shift()!;
+      if (i === to) break;
+      const [cx, cz] = this.cellXZ(i);
+      for (const s of SIDES) {
+        if (this.cells[i].edges[s] !== 'open') continue;
+        const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][s];
+        const j = this.idx(cx + dx, cz + dz);
+        if (this.cellRoom[j] !== this.corridor.idx || prev.has(j)) continue;
+        prev.set(j, i);
+        q.push(j);
+      }
+    }
+    if (!prev.has(to)) return null;
+    const out: number[] = [];
+    for (let i = to; i !== -1; i = prev.get(i)!) out.unshift(i);
+    return out;
+  }
+
+  // ───────────────────────────── signs ─────────────────────────────
+
+  /** phase 'door': door / elevator signs (before furniture, reserving their wall area); 'wall': the rest. */
+  private placeSigns(rng: Rng, phase: 'door' | 'wall'): void {
+    for (const room of this.rooms) {
+      const rr = rng.fork(`${room.id}:${phase}`);
+      for (const rule of room.tpl.signs) {
+        if (DOOR_SIGNS.has(rule.at) !== (phase === 'door')) continue;
+        if (rule.chance !== undefined && !rr.chance(rule.chance)) continue;
+        if (!this.placeSign(room, rule, rr)) this.stats.skipped.push(`${room.id}:sign:${rule.key}`);
+      }
+    }
+  }
+
+  /** Push the sign if its wall area is free (props, signs) and reserve it. */
+  private trySign(rule: SignRule, room: Room, pos: Vec3, yaw: number): boolean {
+    const box: SolidBox = { cx: pos.x, cy: pos.y, cz: pos.z, hx: rule.size[0] / 2, hy: rule.size[1] / 2, hz: SIGN_HZ, yaw, tag: 'prop', ref: 'sign' };
+    if (!this.wallSlotFree(box)) return false;
+    this.pushSign(rule, room, pos, yaw);
+    this.reserve(box, room.id);
+    return true;
+  }
+
+  private pushSign(rule: SignRule, room: Room, pos: Vec3, yaw: number): void {
+    const key = rule.key === 'number' ? `raw:${room.number ?? ''}` : rule.key;
+    this.signs.push({ id: `sign:${this.signs.length + 1}`, textKey: key, style: rule.style, pos: rv(pos), yaw: round4(wrap(yaw)), width: rule.size[0], height: rule.size[1] });
+  }
+
+  private placeSign(room: Room, rule: SignRule, rng: Rng): boolean {
+    const [sw, sh] = rule.size;
+    const y = rule.y ?? FLOORS.signDefaults.y;
+    if (rule.at === 'door_out' || rule.at === 'door_above_out') {
+      const d = room.mainDoor;
+      if (!d) return false;
+      const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][d.side];
+      // outside = the cell across the door edge that is not this room
+      const ownerIsRoom = this.roomAt(d.cx, d.cz) === room;
+      const oc = ownerIsRoom ? [d.cx + dx, d.cz + dz] : [d.cx, d.cz];
+      const os: Side = ownerIsRoom ? opposite(d.side) : d.side;
+      const f = edgeFrame(oc[0], oc[1], os);
+      const mid = { x: f.ax + f.tx * CELL / 2, z: f.az + f.tz * CELL / 2 };
+      const k = this.cells[this.idx(oc[0], oc[1])].edges[os];
+      const ow = openingWidth(k, d);
+      const yaw = sideYaw(os);
+      const base = { x: mid.x + f.nx * (WALL_T + 0.006), z: mid.z + f.nz * (WALL_T + 0.006) };
+      if (rule.at === 'door_above_out') {
+        if (y - sh / 2 < DOOR_H + 0.02 || y + sh / 2 > WALL_H - 0.02) return false;
+        return this.trySign(rule, room, { x: base.x, y, z: base.z }, yaw);
+      }
+      // beside the door, on the side away from the hinge (flip = the hinge side), else the other side. Hinge end
+      // along the edge tangent: DoorDef.hinge is seen from inside the owner cell looking out.
+      const hingeEnd = hingeEndOf(d);
+      const off = ow / 2 + 0.1 + sw / 2;
+      if (off + sw / 2 > CELL / 2 - WALL_T) return false;
+      for (const sgn of [rule.flip ? 1 : -1, rule.flip ? -1 : 1]) {
+        const t = sgn * hingeEnd * off;
+        if (this.trySign(rule, room, { x: base.x + f.tx * t, y, z: base.z + f.tz * t }, yaw)) return true;
+      }
+      return false;
+    }
+    if (rule.at === 'attach') {
+      const parent = rule.to ? room.named.get(rule.to) : undefined;
+      if (!parent) return false;
+      const o = rule.offset ?? [0, y, 0];
+      const p = localToWorld({ pos: { ...parent.def.pos, y: 0 }, yaw: parent.def.yaw }, o);
+      this.pushSign(rule, room, p, parent.def.yaw);
+      return true;
+    }
+    if (rule.at === 'elevator_above' || rule.at === 'elevator_side') {
+      const e = room.elevators[0];
+      if (!e) return false;
+      const f = edgeFrame(e.cx, e.cz, e.side);
+      const mid = { x: f.ax + f.tx * CELL / 2, z: f.az + f.tz * CELL / 2 };
+      const base = { x: mid.x + f.nx * (WALL_T + 0.006), z: mid.z + f.nz * (WALL_T + 0.006) };
+      if (rule.at === 'elevator_above') {
+        const two = room.elevators[1];
+        if (two) { const f2 = edgeFrame(two.cx, two.cz, two.side); base.x = (base.x + f2.ax + f2.tx * CELL / 2 + f2.nx * (WALL_T + 0.006)) / 2; base.z = (base.z + f2.az + f2.tz * CELL / 2 + f2.nz * (WALL_T + 0.006)) / 2; }
+        return this.trySign(rule, room, { x: base.x, y, z: base.z }, sideYaw(e.side));
+      }
+      const first = rng.chance(0.5) ? 1 : -1;
+      for (const sgn of [first, -first]) {
+        const t = sgn * (ELEVATOR_W / 2 + 0.12 + sw / 2);
+        if (this.trySign(rule, room, { x: base.x + f.tx * t, y, z: base.z + f.tz * t }, sideYaw(e.side))) return true;
+      }
+      return false;
+    }
+    // wall: a flat mounted 'prop' for overlap purposes (no raster footprint)
+    const runs = this.runsFor(room, undefined, rule.side, rng);
+    for (const run of runs) {
+      const lo = run.a0 + WALL_T + sw / 2 + 0.05, hi = run.a1 - WALL_T - sw / 2 - 0.05;
+      if (hi < lo) continue;
+      const [fa, fb] = rule.along ?? [0, 1];
+      for (let t = 0; t < 6; t++) {
+        const fr0 = t < 4 ? rng.float(fa, fb) : t === 4 ? fa : fb;
+        const fr = run.flip ? 1 - fr0 : fr0;
+        const a = lo + Math.max(0, Math.min(1, fr)) * (hi - lo);
+        if (!this.spanOk(run, a - sw / 2, a + sw / 2, true)) continue;
+        const f = edgeFrame(...this.cellXZ(run.cells[0]), run.side);
+        const along = run.side === 0 || run.side === 2;
+        const px = along ? a : run.line, pz = along ? run.line : a;
+        const pos = { x: px + f.nx * (WALL_T + 0.006), y, z: pz + f.nz * (WALL_T + 0.006) };
+        if (this.trySign(rule, room, pos, sideYaw(run.side))) return true;
+      }
+    }
+    return false;
+  }
+
+  // ───────────────────────────── spawn, items ─────────────────────────────
+
+  private placeSpawn(): void {
+    const P = this.P;
+    const d = this.entranceDoor;
+    const f = edgeFrame(d.cx, d.cz, d.side);
+    const cx = d.pos.x + f.nx * P.spawn.fromEntranceM, cz = d.pos.z + f.nz * P.spawn.fromEntranceM;
+    const pts: Vec3[] = [];
+    const n = P.spawn.players, sp = P.spawn.spacing;
+    for (let k = 0; k < n; k++) {
+      const col = k % 2 === 0 ? -0.5 : 0.5, row = Math.floor(k / 2);
+      const x = cx + f.tx * col * sp + f.nx * row * sp, z = cz + f.tz * col * sp + f.nz * row * sp;
+      pts.push(this.nearestFree(x, z));
+    }
+    this.spawnPts = pts.map(rv);
+    // look into the hall, toward the corridor doors
+    this.spawnYaw = round4(cameraYaw(Math.atan2(f.nx, f.nz)));
+  }
+
+  /** Nearest free raster cell centre (optionally inside one room); the point itself if it is free. */
+  private nearestFree(x: number, z: number, maxR = 3, room?: Room): Vec3 {
+    const r = this.raster;
+    const i0 = r.at(x, z);
+    const inRoom = (i: number): boolean => !room || this.cellRoom[r.cellOf[i]] === room.idx;
+    if (r.isFree(i0) && inRoom(i0)) return { x, y: 0, z };
+    let best = -1, bd = Infinity;
+    const R = Math.ceil(maxR / r.res);
+    const ix0 = Math.floor(x / r.res), iz0 = Math.floor(z / r.res);
+    for (let dz = -R; dz <= R; dz++) for (let dx = -R; dx <= R; dx++) {
+      const ix = ix0 + dx, iz = iz0 + dz;
+      if (ix < 0 || iz < 0 || ix >= r.nx || iz >= r.nz) continue;
+      const i = iz * r.nx + ix;
+      if (!r.isFree(i) || !inRoom(i)) continue;
+      const c = r.centre(i);
+      const dd = (c.x - x) ** 2 + (c.z - z) ** 2;
+      if (dd < bd) { bd = dd; best = i; }
+    }
+    if (best < 0) return { x, y: 0, z };
+    const c = r.centre(best);
+    return { x: c.x, y: 0, z: c.z };
+  }
+
+  /** Dijkstra over the raster (8-connected, no corner cutting, gates passable unless locked), bounded by maxDist. */
+  private distField(src: Vec3 | Vec3[], maxDist = Infinity): Float64Array {
+    const r = this.raster;
+    const n = r.nx * r.nz;
+    const dist = new Float64Array(n).fill(Infinity);
+    const pass = (i: number): boolean => r.voids[i] === 0 && r.block[i] === 0 && (r.gate[i] < 0 || !this.doors[r.gate[i]].lockedAtStart);
+    const heap = new MinHeap();
+    for (const p of Array.isArray(src) ? src : [src]) {
+      const s = r.at(p.x, p.z);
+      if (s < 0 || dist[s] === 0) continue;
+      dist[s] = 0;
+      heap.push(s, 0);
+    }
+    const D = r.res * Math.SQRT2, O = r.res;
+    while (heap.size) {
+      const [i, d] = heap.pop();
+      if (d > dist[i]) continue;
+      if (d > maxDist) break;
+      const ix = i % r.nx, iz = Math.floor(i / r.nx);
+      for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dz) continue;
+        const jx = ix + dx, jz = iz + dz;
+        if (jx < 0 || jz < 0 || jx >= r.nx || jz >= r.nz) continue;
+        const j = jz * r.nx + jx;
+        if (!pass(j)) continue;
+        if (dx && dz && (!pass(iz * r.nx + jx) || !pass(jz * r.nx + ix))) continue;
+        const nd = d + (dx && dz ? D : O);
+        if (nd < dist[j]) { dist[j] = nd; heap.push(j, nd); }
+      }
+    }
+    return dist;
+  }
+
+  private spotCandidates(zones: Record<string, number>, rng: Rng, surfaceChance: number): Array<SpotCand & { w: number }> {
+    const out: Array<SpotCand & { w: number }> = [];
+    const S = FLOORS.surfaces;
+    for (const p of this.placed) {
+      const s = S[p.def.kind];
+      if (!s || p.def.id === 'sign') continue;
+      const room = this.rooms.find((r) => r.id === p.def.room)!;
+      if (room.locked) continue;
+      const zc = this.cellIndexAt(p.def.pos.x, p.def.pos.z);
+      const zone = this.cells[zc].zone;
+      const w = zones[zone];
+      if (!w) continue;
+      const y = s.y === 'top' ? propConfig(p.def.kind).size[1] : s.y;
+      const lx = s.offset[0] + rng.float(-s.area[0], s.area[0]), lz = s.offset[1] + rng.float(-s.area[1], s.area[1]);
+      const pos = localToWorld(p.def, [lx, y, lz]);
+      const stand = this.nearestFree(pos.x, pos.z, 1.6, room);
+      if (!this.raster.isFree(this.raster.at(stand.x, stand.z))) continue;
+      out.push({ pos, stand, room, zone, surface: true, propId: p.def.id, w: w * surfaceChance });
+    }
+    for (const room of this.rooms) {
+      if (room.locked) continue;
+      for (const i of room.cells) {
+        const zone = this.cells[i].zone;
+        const w = zones[zone];
+        if (!w) continue;
+        const [cx, cz] = this.cellXZ(i);
+        const p = this.nearestFree((cx + 0.2 + rng.next() * 0.6) * CELL, (cz + 0.2 + rng.next() * 0.6) * CELL, 1.0);
+        const ri = this.raster.at(p.x, p.z);
+        if (!this.raster.isFree(ri) || this.raster.cellOf[ri] !== i) continue;
+        out.push({ pos: p, stand: p, room, zone, surface: false, w: w * (1 - surfaceChance) / Math.max(1, room.cells.length / 2) });
+      }
+    }
+    return out;
+  }
+
+  private placeItems(rng: Rng): void {
+    const P = this.P;
+    const distSpawn = this.distField(this.spawnPts[0]);
+    const at = (d: Float64Array, p: Vec3): number => d[this.raster.at(p.x, p.z)] ?? Infinity;
+    // panel
+    const elec = this.rooms.find((r) => r.tplId === 'electrical');
+    const panelProp = elec?.named.get('panel');
+    if (!panelProp) throw new Error(`generator seed ${this.seed}: no fuse panel`);
+    const ip = interactWorld(panelProp.def)!;
+    this.panel = { id: 'panel:main', pos: rv(ip), yaw: panelProp.def.yaw, kind: 'fuse_panel' };
+    const panelStand = this.nearestFree(ip.x + Math.sin(panelProp.def.yaw) * 0.6, ip.z + Math.cos(panelProp.def.yaw) * 0.6);
+    const distPanel = this.distField(panelStand, P.fuses.minFromPanelM + 1);
+
+    const weightedOrder = <T extends { w: number }>(list: T[]): T[] =>
+      list.map((c) => ({ c, k: -Math.log(1 - rng.next()) / Math.max(1e-9, c.w) })).sort((a, b) => a.k - b.k).map((e) => e.c);
+
+    // fuses
+    const fc = weightedOrder(this.spotCandidates(P.fuses.zones, rng, P.fuses.surfaceChance)
+      .filter((c) => at(distSpawn, c.stand) >= P.fuses.minFromSpawnM && at(distSpawn, c.stand) < Infinity && !(at(distPanel, c.stand) < P.fuses.minFromPanelM)));
+    let spacing = P.minItemSpacing;
+    let chosen: SpotCand[] = [];
+    const slack = P.fuses.spacingSlackM;
+    for (let attempt = 0; attempt < P.fuses.spacingTries && chosen.length < P.fuses.count; attempt++) {
+      chosen = [];
+      const fields: Float64Array[] = [];
+      for (const c of fc) {
+        if (chosen.length >= P.fuses.count) break;
+        if (chosen.some((o) => o.room === c.room)) continue;
+        if (fields.some((f) => at(f, c.stand) < spacing + slack)) continue;
+        chosen.push(c);
+        fields.push(this.distField(c.stand, spacing + 2 * slack));
+      }
+      if (chosen.length < P.fuses.count) { spacing *= P.fuses.spacingRelax; this.stats.relaxed.push(`fuse spacing → ${spacing.toFixed(1)}`); }
+    }
+    for (const c of chosen) {
+      this.addItem('fuse', c);
+      if (P.fuses.openRoom && c.room.mainDoor && c.room.tplId === 'guest_room') c.room.mainDoor.openAtStart = true;
+    }
+    // batteries
+    const nb = rng.int(P.batteries.count[0], P.batteries.count[1]);
+    const bc = weightedOrder(this.spotCandidates(P.batteries.zones, rng, P.batteries.surfaceChance).filter((c) => at(distSpawn, c.stand) < Infinity));
+    const taken: Vec3[] = this.items.map((i) => i.pos);
+    let placedB = 0;
+    for (const c of bc) {
+      if (placedB >= nb) break;
+      if (taken.some((p) => Math.hypot(p.x - c.pos.x, p.z - c.pos.z) < P.batteries.minSpacingM)) continue;
+      this.addItem('battery', c);
+      taken.push(c.pos);
+      placedB++;
+    }
+    // notes
+    const nn = rng.int(P.notes.count[0], P.notes.count[1]);
+    const notesOf = (f: string): string[] => NOTES.notes.filter((n) => n.floor === f).map((n) => n.id).sort();
+    const own = notesOf(this.rf.id);
+    const pool = rng.shuffle((P.notes.pool ?? (own.length ? own : notesOf(this.rf.source))).slice());
+    const ncands = weightedOrder(this.spotCandidates(P.notes.zones, rng, 0.85).filter((c) => at(distSpawn, c.stand) < Infinity));
+    let placedN = 0;
+    for (const c of ncands) {
+      if (placedN >= nn || placedN >= pool.length) break;
+      if (taken.some((p) => Math.hypot(p.x - c.pos.x, p.z - c.pos.z) < P.notes.minSpacingM)) continue;
+      this.addItem('note', c, pool[placedN]);
+      taken.push(c.pos);
+      placedN++;
+    }
+  }
+
+  private addItem(kind: ItemKind, c: SpotCand, noteId?: string): void {
+    const it: ItemSpawnDef = { id: `item:${this.items.length + 1}`, kind, pos: rv(c.pos), room: c.room.id };
+    if (noteId) it.noteId = noteId;
+    this.items.push(it);
+  }
+
+  // ───────────────────────────── anomalies ─────────────────────────────
+
+  private placeAnomalies(rng: Rng): void {
+    const A = this.P.anomalies;
+    const cands: Record<string, AnomalyDef[]> = { standing_figure: [], handprints: [], made_bed: [], portrait_eyes: [] };
+    const push = (kind: string, pos: Vec3, yaw: number, room: string): void => {
+      const spec = A[kind];
+      if (!spec || typeof spec === 'string') return;
+      (cands[kind] ??= []).push({ id: '', kind, pos: rv(pos), yaw: round4(wrap(yaw)), room, camcorderOnly: spec.camcorderOnly });
+    };
+    for (const room of this.rooms) {
+      if (room.locked) continue;
+      const bed = room.named.get('bed');
+      if (bed) push('made_bed', bed.def.pos, bed.def.yaw, room.id);
+      if (room.tpl.shape === 'guest' || room.tpl.shape === 'through') {
+        // a corner of the bedroom / room, facing its centre
+        const cells = room.tpl.shape === 'guest' ? this.groupCells(room, 'bed') : room.cells;
+        let sx = 0, sz = 0;
+        for (const i of cells) { const [cx, cz] = this.cellXZ(i); sx += (cx + 0.5) * CELL; sz += (cz + 0.5) * CELL; }
+        sx /= cells.length; sz /= cells.length;
+        const ci = cells[rng.int(0, cells.length - 1)];
+        const [cx, cz] = this.cellXZ(ci);
+        const co = this.P.anomalyCornerM;
+        const px = (cx + 0.5) * CELL + Math.sign((cx + 0.5) * CELL - sx || 1) * co, pz = (cz + 0.5) * CELL + Math.sign((cz + 0.5) * CELL - sz || 1) * co;
+        const p = this.nearestFree(px, pz, 1.2);
+        if (this.raster.isFree(this.raster.at(p.x, p.z))) push('standing_figure', p, Math.atan2(sx - p.x, sz - p.z), room.id);
+      }
+      // windows
+      for (const i of room.cells) {
+        const c = this.cells[i];
+        for (const s of SIDES) {
+          if (c.edges[s] !== 'window' || room.tpl.shape === 'porch') continue;
+          const f = edgeFrame(c.cx, c.cz, s);
+          const mid = { x: f.ax + f.tx * CELL / 2, z: f.az + f.tz * CELL / 2 };
+          push('handprints', { x: mid.x + f.nx * (WALL_T + 0.004), y: WINDOW_SILL + WINDOW_H * 0.55, z: mid.z + f.nz * (WALL_T + 0.004) }, sideYaw(s), room.id);
+        }
+      }
+    }
+    // corridor spur ends (not the exit spur)
+    for (const i of this.corridor.cells) {
+      const c = this.cells[i];
+      const open = SIDES.filter((s) => c.edges[s] === 'open');
+      if (open.length !== 1 || i === this.exitInfo.cell) continue;
+      const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][open[0]];
+      const p = this.nearestFree((c.cx + 0.5) * CELL - dx * 0.6, (c.cz + 0.5) * CELL - dz * 0.6, 1);
+      push('standing_figure', p, Math.atan2(dx, dz), 'corridor');
+    }
+    for (const p of this.placed) {
+      if (p.def.kind !== 'portrait' || p.def.id === 'sign') continue;
+      const room = this.rooms.find((r) => r.id === p.def.room)!;
+      if (room.locked) continue;
+      const face = portraitFaceWorld(p.def);
+      const w = room.tplId === 'reception' ? 0 : 1;
+      push('portrait_eyes', face, p.def.yaw, p.def.room);
+      if (w === 0) { const list = cands.portrait_eyes; list.unshift(list.pop()!); }
+    }
+    for (const kind of Object.keys(cands).sort()) {
+      const spec = A[kind];
+      if (!spec || typeof spec === 'string') continue;
+      const n = rng.int(spec.count[0], spec.count[1]);
+      const list = kind === 'portrait_eyes' ? [cands[kind][0], ...rng.shuffle(cands[kind].slice(1))].filter(Boolean) : rng.shuffle(cands[kind].slice());
+      for (const a of list.slice(0, n)) this.anomalies.push({ ...a, id: `anom:${this.anomalies.length + 1}` });
+    }
+  }
+
+  // ───────────────────────────── assemble ─────────────────────────────
+
+  private assemble(rng: Rng): LevelLayout {
+    const P = this.P;
+    const rooms: RoomDef[] = this.rooms.map((r) => {
+      const rd: RoomDef = { id: r.id, kind: r.tplId, zone: r.zone, cells: r.cells.map((i) => this.cellXZ(i)) };
+      if (r.number) rd.number = r.number;
+      return rd;
+    });
+    // exit
+    const ex = this.exitInfo;
+    const porchCell = ex.porch.cells[0];
+    const [pcx, pcz] = this.cellXZ(porchCell);
+    const exit = {
+      id: 'exit:main', doorId: ex.door.id, pos: ex.door.pos, yaw: round4(sideYaw(ex.side)),
+      outside: rv({ x: (pcx + 0.5) * CELL, y: 0, z: (pcz + 0.5) * CELL }),
+    };
+    // monster spawn: far corridor cell, not the exit spur
+    const distSpawn = this.distField(this.spawnPts[0]);
+    const exitSpur = new Set<number>();
+    {
+      let i = ex.cell;
+      for (let k = 0; k < P.maxDeadEnd + 1; k++) {
+        exitSpur.add(i);
+        const c = this.cells[i];
+        const open = SIDES.filter((s) => c.edges[s] === 'open');
+        if (open.length !== (k === 0 ? 1 : 2)) break;
+        const nxt = open.map((s) => { const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][s]; return this.idx(c.cx + dx, c.cz + dz); }).find((j) => !exitSpur.has(j));
+        if (nxt === undefined) break;
+        i = nxt;
+      }
+    }
+    const mc: Array<{ p: Vec3; d: number }> = [];
+    for (const i of this.corridor.cells) {
+      if (exitSpur.has(i)) continue;
+      const [cx, cz] = this.cellXZ(i);
+      const p = this.nearestFree((cx + 0.5) * CELL, (cz + 0.5) * CELL, 1);
+      const d = distSpawn[this.raster.at(p.x, p.z)];
+      if (d < Infinity && d >= P.monsterMinSpawnDistanceM) mc.push({ p, d });
+    }
+    mc.sort((a, b) => b.d - a.d);
+    const top = mc.slice(0, Math.max(1, Math.ceil(mc.length / 4)));
+    const monster = top.length ? rng.pick(top).p : this.nearestFree((ex.cell % this.w + 0.5) * CELL, (Math.floor(ex.cell / this.w) + 0.5) * CELL);
+
+    // patrol nodes: corridor junctions / corners / ends + room centres
+    const patrol: Vec3[] = [];
+    const addPatrol = (x: number, z: number): void => {
+      const p = this.nearestFree(x, z, 1.5);
+      if (!this.raster.isFree(this.raster.at(p.x, p.z))) return;
+      if (patrol.some((q) => Math.hypot(q.x - p.x, q.z - p.z) < P.patrolSpacingM)) return;
+      patrol.push(rv(p));
+    };
+    for (const i of this.corridor.cells) {
+      const c = this.cells[i];
+      const open = SIDES.filter((s) => c.edges[s] === 'open' || c.edges[s] === 'arch');
+      const straight = open.length === 2 && open[0] % 2 === open[1] % 2;
+      if (!straight) addPatrol((c.cx + 0.5) * CELL, (c.cz + 0.5) * CELL);
+    }
+    for (const r of this.rooms) {
+      if (r.locked || r === this.corridor || r.tpl.shape === 'porch') continue;
+      const cells = r.tpl.shape === 'guest' ? this.groupCells(r, 'bed') : r.cells;
+      let sx = 0, sz = 0;
+      for (const i of cells) { const [cx, cz] = this.cellXZ(i); sx += (cx + 0.5) * CELL; sz += (cz + 0.5) * CELL; }
+      addPatrol(sx / cells.length, sz / cells.length);
+    }
+
+    // shot targets
+    const shotTargets: LevelLayout['shotTargets'] = [];
+    for (const r of this.rooms) {
+      if (r.tplId !== 'guest_room' || r.locked) continue;
+      const cells = this.groupCells(r, 'bed');
+      let sx = 0, sz = 0;
+      for (const i of cells) { const [cx, cz] = this.cellXZ(i); sx += (cx + 0.5) * CELL; sz += (cz + 0.5) * CELL; }
+      shotTargets.push({ kind: 'room', id: r.number!, pos: rv({ x: sx / cells.length, y: 1.2, z: sz / cells.length }), room: r.id });
+    }
+    const elev = this.rooms.find((r) => r.tplId === 'elevator_lobby');
+    if (elev && elev.elevators[0]) {
+      const e = elev.elevators[0];
+      const f = edgeFrame(e.cx, e.cz, e.side);
+      shotTargets.push({ kind: 'elevator', id: e.id, pos: rv({ x: f.ax + f.tx * CELL / 2 + f.nx * 0.2, y: 1.2, z: f.az + f.tz * CELL / 2 + f.nz * 0.2 }), room: elev.id });
+    }
+    const bell = this.reception.named.get('bell');
+    if (bell) shotTargets.push({ kind: 'bell', id: bell.def.id, pos: bell.def.pos, room: this.reception.id });
+    const zoneSeen = new Set<string>();
+    for (const r of this.rooms) {
+      if (r.locked || r.tpl.shape === 'porch' || r.tplId === 'guest_room' || zoneSeen.has(r.zone)) continue;
+      zoneSeen.add(r.zone);
+      let sx = 0, sz = 0;
+      for (const i of r.cells) { const [cx, cz] = this.cellXZ(i); sx += (cx + 0.5) * CELL; sz += (cz + 0.5) * CELL; }
+      const p = this.nearestFree(sx / r.cells.length, sz / r.cells.length, 2);
+      shotTargets.push({ kind: 'zone', id: r.zone, pos: rv({ x: p.x, y: 1.2, z: p.z }), room: r.id });
+    }
+    for (const a of this.anomalies) shotTargets.push({ kind: 'anomaly', id: a.id, pos: a.pos, room: a.room });
+
+    return {
+      version: 1,
+      seed: this.seed,
+      floor: this.rf.id,
+      w: this.w,
+      h: this.h,
+      cells: this.cells,
+      rooms,
+      doors: this.doors,
+      props: this.props,
+      hideSpots: this.hide,
+      items: this.items,
+      lights: this.lights,
+      anomalies: this.anomalies,
+      signs: this.signs,
+      spawn: { players: this.spawnPts, yaw: this.spawnYaw, monster: rv(monster) },
+      panel: this.panel!,
+      exit,
+      shotTargets,
+      patrol,
+    };
+  }
+}
+
+// ───────────────────────────── helpers ─────────────────────────────
+
+function round4(v: number): number { return Math.round(v * 10000) / 10000; }
+
+/** Sign rules placed in the 'door' phase (before furniture). */
+const DOOR_SIGNS: ReadonlySet<string> = new Set(['door_out', 'door_above_out', 'elevator_above', 'elevator_side']);
+/** Half depth of a sign's reserved wall box (from the wall face into the room). */
+const SIGN_HZ = FLOORS.signDefaults.reserveHalfDepth;
+
+/** Hinge end of a door along its edge tangent (-1 = edge start, +1 = edge end). DoorDef.hinge is seen from inside
+ *  the owner cell looking out through the doorway; right(out) = (n_z, -n_x) in the owner's edge frame. */
+export function hingeEndOf(d: Pick<DoorDef, 'cx' | 'cz' | 'side' | 'hinge'>): 1 | -1 {
+  const f = edgeFrame(d.cx, d.cz, d.side);
+  return ((d.hinge === 'right' ? 1 : -1) * Math.sign(f.tx * f.nz - f.tz * f.nx)) as 1 | -1;
+}
+
+function sideFromYaw(yaw: number): Side {
+  // the wall a piece with this object yaw has its back against: the piece faces (sin, cos), the wall is behind it
+  const fx = Math.round(Math.sin(yaw)), fz = Math.round(Math.cos(yaw));
+  return sideFromDir(-fx, -fz);
+}
+
+function furnishRank(r: Room): number {
+  const order = ['reception', 'lounge', 'office', 'electrical', 'elevator_lobby', 'linen', 'storage', 'staff', 'stair', 'tv_room', 'guest_room', 'porch', 'corridor'];
+  const k = order.indexOf(r.tplId);
+  return k < 0 ? 99 : k;
+}
+
+/** Partition a width into parts of 2 or 3. */
+function splitWidths(total: number, rng: Rng): number[] {
+  const out: number[] = [];
+  let left = total;
+  while (left > 0) {
+    if (left === 2 || left === 3) { out.push(left); break; }
+    if (left === 4) { out.push(2, 2); break; }
+    if (left === 5) { out.push(...rng.shuffle([2, 3])); break; }
+    const p = rng.pick([2, 3]);
+    out.push(p);
+    left -= p;
+  }
+  return out;
+}
+
+class MinHeap {
+  private ids: number[] = [];
+  private ks: number[] = [];
+  get size(): number { return this.ids.length; }
+  push(id: number, k: number): void {
+    const ids = this.ids, ks = this.ks;
+    let i = ids.length;
+    ids.push(id); ks.push(k);
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (ks[p] <= k) break;
+      ids[i] = ids[p]; ks[i] = ks[p];
+      i = p;
+    }
+    ids[i] = id; ks[i] = k;
+  }
+  pop(): [number, number] {
+    const ids = this.ids, ks = this.ks;
+    const top: [number, number] = [ids[0], ks[0]];
+    const lid = ids.pop()!, lk = ks.pop()!;
+    const n = ids.length;
+    if (n > 0) {
+      let i = 0;
+      while (true) {
+        const l = 2 * i + 1, r = l + 1;
+        let m = i, mk = lk;
+        if (l < n && ks[l] < mk) { m = l; mk = ks[l]; }
+        if (r < n && ks[r] < mk) { m = r; }
+        if (m === i) break;
+        ids[i] = ids[m]; ks[i] = ks[m];
+        i = m;
+      }
+      ids[i] = lid; ks[i] = lk;
+    }
+    return top;
+  }
+}
+export { MinHeap };
+void doorSlab;

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>net sandbox</title>
+    <style>
+      html, body { margin: 0; background: #0d0f12; color: #cfd6dd; font: 13px/1.45 ui-monospace, Consolas, monospace; }
+      main { display: grid; grid-template-columns: 340px 1fr; gap: 12px; padding: 12px; }
+      section { border: 1px solid #2a3038; padding: 10px; }
+      h1 { font-size: 14px; margin: 0 0 8px; color: #fff; letter-spacing: .04em; }
+      h2 { font-size: 12px; margin: 10px 0 4px; color: #8fa3b5; text-transform: uppercase; letter-spacing: .08em; }
+      button { background: #1d242c; color: #dfe6ee; border: 1px solid #3a4652; padding: 4px 10px; margin: 2px 2px 2px 0; cursor: pointer; font: inherit; }
+      button:hover { background: #26303a; }
+      input { background: #12161b; color: #fff; border: 1px solid #3a4652; padding: 4px 6px; font: inherit; width: 120px; }
+      #code { font-size: 26px; color: #ffd27a; letter-spacing: .08em; }
+      #link { color: #7fb7ff; word-break: break-all; }
+      table { border-collapse: collapse; width: 100%; }
+      td { padding: 1px 6px 1px 0; vertical-align: top; }
+      td:first-child { color: #8fa3b5; white-space: nowrap; }
+      .ok { color: #8be28b; } .bad { color: #ff7b7b; }
+      canvas { background: #07090b; border: 1px solid #2a3038; width: 100%; max-width: 520px; aspect-ratio: 1; }
+      pre { margin: 0; white-space: pre-wrap; max-height: 220px; overflow: auto; color: #9fb0bf; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <section>
+        <h1>EKTOS SEZON / net sandbox</h1>
+        <div>transport: <b id="net"></b> (<a href="?net=local">local</a> | <a href="?net=peer">peer</a>)</div>
+        <h2>session</h2>
+        <button id="bSolo">solo</button><button id="bHost">host</button>
+        <input id="iCode" placeholder="code or link" /><button id="bJoin">join</button>
+        <div><button id="bReady">ready</button><button id="bStart">start</button><button id="bLobby">to lobby</button><button id="bClose">close</button></div>
+        <h2>room</h2>
+        <div id="code">-</div>
+        <div id="link"></div>
+        <h2>lobby</h2>
+        <table id="lobby"></table>
+        <h2>status</h2>
+        <div id="status">idle</div>
+      </section>
+      <section>
+        <h2>stats</h2>
+        <table id="stats"></table>
+        <h2>view (own = filled, interpolated remotes = rings, monster = red)</h2>
+        <canvas id="view" width="520" height="520"></canvas>
+        <h2>log</h2>
+        <pre id="log"></pre>
+      </section>
+    </main>
+    <script type="module" src="/src/sandbox/net.ts"></script>
+  </body>
+</html>
