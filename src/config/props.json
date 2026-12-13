@@ -1,66 +1,1284 @@
 {
   "_doc": "Prop catalogue. Single source for Blender builders, generator placement, collision and view. Local frame: origin at floor contact centre (wall props: centre of the back face on the wall, origin y = floor), front faces +Z, size = [x, y, z] metres (width, height, depth). 'col' boxes are [minX,minY,minZ,maxX,maxY,maxZ] in the local frame; omitted = the full size box. 'hide.eye' and 'hide.exit' are local; 'hide.yaw' is added to the prop yaw. 'mount' for wall props is the height of the origin above the floor.",
   "props": {
-    "bed_double":     { "node": "PROP_bed_double", "size": [1.6, 0.95, 2.05], "placement": "floor", "mats": ["fabric_bed", "wood_dark", "mattress"],
-                        "col": [[-0.8, 0.0, -1.025, 0.8, 0.6, 1.025], [-0.8, 0.0, -1.025, 0.8, 0.95, -0.9]],
-                        "hide": { "kind": "under_bed", "eye": [0.0, 0.18, 0.2], "yaw": 0, "exit": [1.15, 0, 0.2] } },
-    "bed_single":     { "node": "PROP_bed_single", "size": [0.95, 0.9, 2.0], "placement": "floor", "mats": ["fabric_bed", "wood_dark", "mattress"],
-                        "hide": { "kind": "under_bed", "eye": [0.0, 0.18, 0.2], "yaw": 0, "exit": [0.85, 0, 0.2] } },
-    "wardrobe":       { "node": "PROP_wardrobe", "size": [1.1, 2.05, 0.62], "placement": "wall", "mats": ["wood_dark", "brass"],
-                        "hide": { "kind": "wardrobe", "eye": [0.0, 1.55, 0.3], "yaw": 0, "exit": [0, 0, 1.05] }, "interact": [0, 1.1, 0.65] },
-    "nightstand":     { "node": "PROP_nightstand", "size": [0.45, 0.55, 0.4], "placement": "wall", "mats": ["wood_dark", "brass"] },
-    "dresser_tv":     { "node": "PROP_dresser_tv", "size": [1.3, 1.25, 0.5], "placement": "wall", "mats": ["wood_dark", "plastic_old", "crt_screen"],
-                        "col": [[-0.65, 0, 0, 0.65, 0.8, 0.5]] },
-    "armchair":       { "node": "PROP_armchair", "size": [0.85, 0.9, 0.85], "placement": "floor", "mats": ["fabric_chair", "wood_dark"] },
-    "chair":          { "node": "PROP_chair", "size": [0.48, 0.92, 0.5], "placement": "floor", "mats": ["wood_dark", "fabric_chair"] },
-    "sofa":           { "node": "PROP_sofa", "size": [2.1, 0.85, 0.9], "placement": "floor", "mats": ["leather_old", "wood_dark"] },
-    "coffee_table":   { "node": "PROP_coffee_table", "size": [1.1, 0.45, 0.6], "placement": "floor", "mats": ["wood_dark", "glass_dirty"] },
-    "reception_desk": { "node": "PROP_reception_desk", "size": [3.4, 1.12, 0.85], "placement": "floor", "mats": ["wood_panel", "marble_top", "brass"],
-                        "hide": { "kind": "desk", "eye": [0.6, 0.75, -0.55], "yaw": 0, "exit": [0.6, 0, -1.0] } },
-    "key_rack":       { "node": "PROP_key_rack", "size": [1.4, 0.9, 0.12], "placement": "wall", "mount": 1.2, "mats": ["wood_dark", "brass"] },
-    "bell":           { "node": "PROP_bell", "size": [0.12, 0.1, 0.12], "placement": "surface", "mats": ["brass"], "col": [] },
-    "luggage_cart":   { "node": "PROP_luggage_cart", "size": [1.05, 1.85, 0.62], "placement": "floor", "mats": ["brass", "fabric_carpet_red"] },
-    "linen_cart":     { "node": "PROP_linen_cart", "size": [1.2, 1.05, 0.65], "placement": "floor", "mats": ["metal_painted", "fabric_linen"],
-                        "hide": { "kind": "linen_cart", "eye": [0.0, 0.72, 0.0], "yaw": 0, "exit": [0, 0, 0.95] } },
-    "fuse_panel":     { "node": "PROP_fuse_panel", "size": [0.7, 1.0, 0.22], "placement": "wall", "mount": 0.9, "mats": ["metal_painted", "metal_rust", "plastic_old"],
-                        "interact": [0, 0.5, 0.25] },
-    "card_reader":    { "node": "PROP_card_reader", "size": [0.16, 0.24, 0.06], "placement": "wall", "mount": 1.2, "mats": ["plastic_old", "metal_painted"], "col": [] },
-    "generator":      { "node": "PROP_generator", "size": [1.2, 1.0, 0.8], "placement": "floor", "mats": ["metal_painted", "metal_rust"] },
-    "payphone":       { "node": "PROP_payphone", "size": [0.4, 0.7, 0.3], "placement": "wall", "mount": 1.0, "mats": ["metal_painted", "plastic_old"] },
-    "portrait":       { "node": "PROP_portrait", "size": [0.62, 0.82, 0.06], "placement": "wall", "mount": 1.25, "mats": ["wood_frame", "portrait_canvas"], "col": [] },
-    "plant_dead":     { "node": "PROP_plant_dead", "size": [0.55, 1.3, 0.55], "placement": "floor", "mats": ["ceramic", "plant_dry"] },
-    "toilet":         { "node": "PROP_toilet", "size": [0.4, 0.8, 0.7], "placement": "wall", "mats": ["porcelain"] },
-    "sink":           { "node": "PROP_sink", "size": [0.6, 0.9, 0.48], "placement": "wall", "mats": ["porcelain", "metal_chrome", "mirror_dirty"], "col": [[-0.3, 0, 0, 0.3, 0.9, 0.48]] },
-    "bathtub":        { "node": "PROP_bathtub", "size": [0.78, 0.6, 1.7], "placement": "floor", "mats": ["porcelain", "metal_chrome"] },
-    "shelf_service":  { "node": "PROP_shelf_service", "size": [1.2, 1.9, 0.45], "placement": "wall", "mats": ["metal_painted", "cardboard"] },
-    "locker":         { "node": "PROP_locker", "size": [0.6, 1.9, 0.5], "placement": "wall", "mats": ["metal_painted", "metal_rust"],
-                        "hide": { "kind": "locker", "eye": [0.0, 1.58, 0.2], "yaw": 0, "exit": [0, 0, 0.85] }, "interact": [0, 1.1, 0.52] },
-    "desk_office":    { "node": "PROP_desk_office", "size": [1.4, 0.76, 0.75], "placement": "floor", "mats": ["wood_dark", "metal_painted"],
-                        "hide": { "kind": "desk", "eye": [0.0, 0.55, -0.1], "yaw": 3.14159, "exit": [0, 0, -0.85] } },
-    "filing_cabinet": { "node": "PROP_filing_cabinet", "size": [0.5, 1.3, 0.62], "placement": "wall", "mats": ["metal_painted"] },
-    "rug":            { "node": "PROP_rug", "size": [2.0, 0.01, 1.4], "placement": "floor", "mats": ["fabric_carpet_red"], "col": [] },
-    "poster":         { "node": "PROP_poster", "size": [0.6, 0.85, 0.01], "placement": "wall", "mount": 1.2, "mats": ["paper_poster"], "col": [] },
-    "mannequin":      { "node": "PROP_mannequin", "size": [0.5, 1.85, 0.35], "placement": "floor", "mats": ["mannequin_plastic"] },
-    "sun_lounger":    { "node": "PROP_sun_lounger", "size": [0.7, 0.45, 1.9], "placement": "floor", "mats": ["plastic_white", "metal_chrome"] },
-    "pool_ladder":    { "node": "PROP_pool_ladder", "size": [0.6, 1.2, 0.4], "placement": "floor", "mats": ["metal_chrome"], "col": [] },
-    "suitcase":       { "node": "PROP_suitcase", "size": [0.5, 0.7, 0.25], "placement": "floor", "mats": ["leather_old", "brass"] },
-    "crt_tv_floor":   { "node": "PROP_crt_tv_floor", "size": [0.55, 0.48, 0.5], "placement": "floor", "mats": ["plastic_old", "crt_screen"] },
-    "ceiling_fluo":   { "node": "PROP_ceiling_fluo", "size": [1.25, 0.1, 0.3], "placement": "ceiling", "mats": ["metal_painted", "fluo_tube"], "col": [], "lightAnchor": [0, -0.08, 0] },
-    "ceiling_bulb":   { "node": "PROP_ceiling_bulb", "size": [0.35, 0.3, 0.35], "placement": "ceiling", "mats": ["glass_dirty", "brass"], "col": [], "lightAnchor": [0, -0.25, 0] },
-    "wall_sconce":    { "node": "PROP_wall_sconce", "size": [0.25, 0.35, 0.2], "placement": "wall", "mount": 1.85, "mats": ["brass", "glass_dirty"], "col": [], "lightAnchor": [0, 0.15, 0.15] },
-    "chandelier":     { "node": "PROP_chandelier", "size": [1.2, 0.9, 1.2], "placement": "ceiling", "mats": ["brass", "glass_dirty"], "col": [], "lightAnchor": [0, -0.6, 0] },
-    "exit_sign":      { "node": "PROP_exit_sign", "size": [0.4, 0.2, 0.08], "placement": "wall", "mount": 2.35, "mats": ["plastic_old", "exit_sign_emissive"], "col": [], "lightAnchor": [0, 0.1, 0.1] }
+    "bed_double": {
+      "node": "PROP_bed_double",
+      "size": [
+        1.6,
+        0.95,
+        2.05
+      ],
+      "placement": "floor",
+      "mats": [
+        "fabric_bed",
+        "wood_dark",
+        "mattress"
+      ],
+      "col": [
+        [
+          -0.8,
+          0.0,
+          -1.025,
+          0.8,
+          0.6,
+          1.025
+        ],
+        [
+          -0.8,
+          0.0,
+          -1.025,
+          0.8,
+          0.95,
+          -0.9
+        ]
+      ],
+      "hide": {
+        "kind": "under_bed",
+        "eye": [
+          0.0,
+          0.18,
+          0.2
+        ],
+        "yaw": 0,
+        "exit": [
+          1.15,
+          0,
+          0.2
+        ]
+      }
+    },
+    "bed_single": {
+      "node": "PROP_bed_single",
+      "size": [
+        0.95,
+        0.9,
+        2.0
+      ],
+      "placement": "floor",
+      "mats": [
+        "fabric_bed",
+        "wood_dark",
+        "mattress"
+      ],
+      "hide": {
+        "kind": "under_bed",
+        "eye": [
+          0.0,
+          0.18,
+          0.2
+        ],
+        "yaw": 0,
+        "exit": [
+          0.85,
+          0,
+          0.2
+        ]
+      }
+    },
+    "wardrobe": {
+      "node": "PROP_wardrobe",
+      "size": [
+        1.1,
+        2.05,
+        0.62
+      ],
+      "placement": "wall",
+      "mats": [
+        "wood_dark",
+        "brass"
+      ],
+      "hide": {
+        "kind": "wardrobe",
+        "eye": [
+          0.0,
+          1.55,
+          0.3
+        ],
+        "yaw": 0,
+        "exit": [
+          0,
+          0,
+          1.05
+        ]
+      },
+      "interact": [
+        0,
+        1.1,
+        0.65
+      ]
+    },
+    "nightstand": {
+      "node": "PROP_nightstand",
+      "size": [
+        0.45,
+        0.55,
+        0.4
+      ],
+      "placement": "wall",
+      "mats": [
+        "wood_dark",
+        "brass"
+      ]
+    },
+    "dresser_tv": {
+      "node": "PROP_dresser_tv",
+      "size": [
+        1.3,
+        1.25,
+        0.5
+      ],
+      "placement": "wall",
+      "mats": [
+        "wood_dark",
+        "plastic_old",
+        "crt_screen"
+      ],
+      "col": [
+        [
+          -0.65,
+          0,
+          0,
+          0.65,
+          0.8,
+          0.5
+        ]
+      ]
+    },
+    "armchair": {
+      "node": "PROP_armchair",
+      "size": [
+        0.85,
+        0.9,
+        0.85
+      ],
+      "placement": "floor",
+      "mats": [
+        "fabric_chair",
+        "wood_dark"
+      ]
+    },
+    "chair": {
+      "node": "PROP_chair",
+      "size": [
+        0.48,
+        0.92,
+        0.5
+      ],
+      "placement": "floor",
+      "mats": [
+        "wood_dark",
+        "fabric_chair"
+      ]
+    },
+    "sofa": {
+      "node": "PROP_sofa",
+      "size": [
+        2.1,
+        0.85,
+        0.9
+      ],
+      "placement": "floor",
+      "mats": [
+        "leather_old",
+        "wood_dark"
+      ]
+    },
+    "coffee_table": {
+      "node": "PROP_coffee_table",
+      "size": [
+        1.1,
+        0.45,
+        0.6
+      ],
+      "placement": "floor",
+      "mats": [
+        "wood_dark",
+        "glass_dirty"
+      ]
+    },
+    "reception_desk": {
+      "node": "PROP_reception_desk",
+      "size": [
+        3.4,
+        1.12,
+        0.85
+      ],
+      "placement": "floor",
+      "mats": [
+        "wood_panel",
+        "marble_top",
+        "brass"
+      ],
+      "hide": {
+        "kind": "desk",
+        "eye": [
+          0.6,
+          0.75,
+          -0.55
+        ],
+        "yaw": 0,
+        "exit": [
+          0.6,
+          0,
+          -1.0
+        ]
+      }
+    },
+    "key_rack": {
+      "node": "PROP_key_rack",
+      "size": [
+        1.4,
+        0.9,
+        0.12
+      ],
+      "placement": "wall",
+      "mount": 1.2,
+      "mats": [
+        "wood_dark",
+        "brass"
+      ]
+    },
+    "bell": {
+      "node": "PROP_bell",
+      "size": [
+        0.12,
+        0.1,
+        0.12
+      ],
+      "placement": "surface",
+      "mats": [
+        "brass"
+      ],
+      "col": []
+    },
+    "luggage_cart": {
+      "node": "PROP_luggage_cart",
+      "size": [
+        1.05,
+        1.85,
+        0.62
+      ],
+      "placement": "floor",
+      "mats": [
+        "brass",
+        "fabric_carpet_red"
+      ]
+    },
+    "linen_cart": {
+      "node": "PROP_linen_cart",
+      "size": [
+        1.2,
+        1.05,
+        0.65
+      ],
+      "placement": "floor",
+      "mats": [
+        "metal_painted",
+        "fabric_linen"
+      ],
+      "hide": {
+        "kind": "linen_cart",
+        "eye": [
+          0.0,
+          0.72,
+          0.0
+        ],
+        "yaw": 0,
+        "exit": [
+          0,
+          0,
+          0.95
+        ]
+      }
+    },
+    "fuse_panel": {
+      "node": "PROP_fuse_panel",
+      "size": [
+        0.7,
+        1.0,
+        0.22
+      ],
+      "placement": "wall",
+      "mount": 0.9,
+      "mats": [
+        "metal_painted",
+        "metal_rust",
+        "plastic_old"
+      ],
+      "interact": [
+        0,
+        0.5,
+        0.25
+      ]
+    },
+    "card_reader": {
+      "node": "PROP_card_reader",
+      "size": [
+        0.16,
+        0.24,
+        0.06
+      ],
+      "placement": "wall",
+      "mount": 1.2,
+      "mats": [
+        "plastic_old",
+        "metal_painted"
+      ],
+      "col": []
+    },
+    "generator": {
+      "node": "PROP_generator",
+      "size": [
+        1.2,
+        1.0,
+        0.8
+      ],
+      "placement": "floor",
+      "mats": [
+        "metal_painted",
+        "metal_rust"
+      ]
+    },
+    "payphone": {
+      "node": "PROP_payphone",
+      "size": [
+        0.4,
+        0.7,
+        0.3
+      ],
+      "placement": "wall",
+      "mount": 1.0,
+      "mats": [
+        "metal_painted",
+        "plastic_old"
+      ]
+    },
+    "portrait": {
+      "node": "PROP_portrait",
+      "size": [
+        0.62,
+        0.82,
+        0.06
+      ],
+      "placement": "wall",
+      "mount": 1.25,
+      "mats": [
+        "wood_frame",
+        "portrait_canvas"
+      ],
+      "col": []
+    },
+    "plant_dead": {
+      "node": "PROP_plant_dead",
+      "size": [
+        0.55,
+        1.3,
+        0.55
+      ],
+      "placement": "floor",
+      "mats": [
+        "ceramic",
+        "plant_dry"
+      ]
+    },
+    "toilet": {
+      "node": "PROP_toilet",
+      "size": [
+        0.4,
+        0.8,
+        0.7
+      ],
+      "placement": "wall",
+      "mats": [
+        "porcelain"
+      ]
+    },
+    "sink": {
+      "node": "PROP_sink",
+      "size": [
+        0.6,
+        0.9,
+        0.48
+      ],
+      "placement": "wall",
+      "mats": [
+        "porcelain",
+        "metal_chrome",
+        "mirror_dirty"
+      ],
+      "col": [
+        [
+          -0.3,
+          0,
+          0,
+          0.3,
+          0.9,
+          0.48
+        ]
+      ]
+    },
+    "bathtub": {
+      "node": "PROP_bathtub",
+      "size": [
+        0.78,
+        0.6,
+        1.7
+      ],
+      "placement": "floor",
+      "mats": [
+        "porcelain",
+        "metal_chrome"
+      ]
+    },
+    "shelf_service": {
+      "node": "PROP_shelf_service",
+      "size": [
+        1.2,
+        1.9,
+        0.45
+      ],
+      "placement": "wall",
+      "mats": [
+        "metal_painted",
+        "cardboard"
+      ]
+    },
+    "locker": {
+      "node": "PROP_locker",
+      "size": [
+        0.6,
+        1.9,
+        0.5
+      ],
+      "placement": "wall",
+      "mats": [
+        "metal_painted",
+        "metal_rust"
+      ],
+      "hide": {
+        "kind": "locker",
+        "eye": [
+          0.0,
+          1.58,
+          0.2
+        ],
+        "yaw": 0,
+        "exit": [
+          0,
+          0,
+          0.85
+        ]
+      },
+      "interact": [
+        0,
+        1.1,
+        0.52
+      ]
+    },
+    "desk_office": {
+      "node": "PROP_desk_office",
+      "size": [
+        1.4,
+        0.76,
+        0.75
+      ],
+      "placement": "floor",
+      "mats": [
+        "wood_dark",
+        "metal_painted"
+      ],
+      "hide": {
+        "kind": "desk",
+        "eye": [
+          0.0,
+          0.55,
+          -0.1
+        ],
+        "yaw": 3.14159,
+        "exit": [
+          0,
+          0,
+          -0.85
+        ]
+      }
+    },
+    "filing_cabinet": {
+      "node": "PROP_filing_cabinet",
+      "size": [
+        0.5,
+        1.3,
+        0.62
+      ],
+      "placement": "wall",
+      "mats": [
+        "metal_painted"
+      ]
+    },
+    "rug": {
+      "node": "PROP_rug",
+      "size": [
+        2.0,
+        0.01,
+        1.4
+      ],
+      "placement": "floor",
+      "mats": [
+        "fabric_carpet_red"
+      ],
+      "col": []
+    },
+    "poster": {
+      "node": "PROP_poster",
+      "size": [
+        0.6,
+        0.85,
+        0.01
+      ],
+      "placement": "wall",
+      "mount": 1.2,
+      "mats": [
+        "paper_poster"
+      ],
+      "col": []
+    },
+    "mannequin": {
+      "node": "PROP_mannequin",
+      "size": [
+        0.5,
+        1.85,
+        0.35
+      ],
+      "placement": "floor",
+      "mats": [
+        "mannequin_plastic"
+      ]
+    },
+    "sun_lounger": {
+      "node": "PROP_sun_lounger",
+      "size": [
+        0.7,
+        0.45,
+        1.9
+      ],
+      "placement": "floor",
+      "mats": [
+        "plastic_white",
+        "metal_chrome"
+      ]
+    },
+    "pool_ladder": {
+      "node": "PROP_pool_ladder",
+      "size": [
+        0.6,
+        1.2,
+        0.4
+      ],
+      "placement": "floor",
+      "mats": [
+        "metal_chrome"
+      ],
+      "col": []
+    },
+    "suitcase": {
+      "node": "PROP_suitcase",
+      "size": [
+        0.5,
+        0.7,
+        0.25
+      ],
+      "placement": "floor",
+      "mats": [
+        "leather_old",
+        "brass"
+      ]
+    },
+    "crt_tv_floor": {
+      "node": "PROP_crt_tv_floor",
+      "size": [
+        0.55,
+        0.48,
+        0.5
+      ],
+      "placement": "floor",
+      "mats": [
+        "plastic_old",
+        "crt_screen"
+      ]
+    },
+    "ceiling_fluo": {
+      "node": "PROP_ceiling_fluo",
+      "size": [
+        1.25,
+        0.1,
+        0.3
+      ],
+      "placement": "ceiling",
+      "mats": [
+        "metal_painted",
+        "fluo_tube"
+      ],
+      "col": [],
+      "lightAnchor": [
+        0,
+        -0.08,
+        0
+      ]
+    },
+    "ceiling_bulb": {
+      "node": "PROP_ceiling_bulb",
+      "size": [
+        0.35,
+        0.3,
+        0.35
+      ],
+      "placement": "ceiling",
+      "mats": [
+        "glass_dirty",
+        "brass"
+      ],
+      "col": [],
+      "lightAnchor": [
+        0,
+        -0.25,
+        0
+      ]
+    },
+    "wall_sconce": {
+      "node": "PROP_wall_sconce",
+      "size": [
+        0.25,
+        0.35,
+        0.2
+      ],
+      "placement": "wall",
+      "mount": 1.85,
+      "mats": [
+        "brass",
+        "glass_dirty"
+      ],
+      "col": [],
+      "lightAnchor": [
+        0,
+        0.15,
+        0.15
+      ]
+    },
+    "chandelier": {
+      "node": "PROP_chandelier",
+      "size": [
+        1.2,
+        0.9,
+        1.2
+      ],
+      "placement": "ceiling",
+      "mats": [
+        "brass",
+        "glass_dirty"
+      ],
+      "col": [],
+      "lightAnchor": [
+        0,
+        -0.6,
+        0
+      ]
+    },
+    "exit_sign": {
+      "node": "PROP_exit_sign",
+      "size": [
+        0.4,
+        0.2,
+        0.08
+      ],
+      "placement": "wall",
+      "mount": 2.35,
+      "mats": [
+        "plastic_old",
+        "exit_sign_emissive"
+      ],
+      "col": [],
+      "lightAnchor": [
+        0,
+        0.1,
+        0.1
+      ]
+    },
+    "ice_machine": {
+      "node": "PROP_ice_machine",
+      "size": [
+        0.8,
+        1.6,
+        0.7
+      ],
+      "placement": "wall",
+      "mats": [
+        "metal_painted",
+        "plastic_old",
+        "metal_chrome"
+      ]
+    },
+    "room_service_tray": {
+      "node": "PROP_room_service_tray",
+      "size": [
+        0.5,
+        0.12,
+        0.35
+      ],
+      "placement": "floor",
+      "mats": [
+        "metal_chrome",
+        "porcelain"
+      ],
+      "col": []
+    },
+    "minibar": {
+      "node": "PROP_minibar",
+      "size": [
+        0.5,
+        0.8,
+        0.5
+      ],
+      "placement": "wall",
+      "mats": [
+        "wood_dark",
+        "metal_chrome"
+      ]
+    },
+    "stove_industrial": {
+      "node": "PROP_stove_industrial",
+      "size": [
+        1.2,
+        0.9,
+        0.8
+      ],
+      "placement": "wall",
+      "mats": [
+        "steel_kitchen",
+        "metal_rust"
+      ]
+    },
+    "counter_steel": {
+      "node": "PROP_counter_steel",
+      "size": [
+        1.8,
+        0.9,
+        0.7
+      ],
+      "placement": "floor",
+      "mats": [
+        "steel_kitchen"
+      ],
+      "hide": {
+        "kind": "desk",
+        "eye": [
+          0.0,
+          0.55,
+          0.0
+        ],
+        "yaw": 0,
+        "exit": [
+          0,
+          0,
+          0.75
+        ]
+      }
+    },
+    "sink_steel": {
+      "node": "PROP_sink_steel",
+      "size": [
+        1.2,
+        0.9,
+        0.6
+      ],
+      "placement": "wall",
+      "mats": [
+        "steel_kitchen",
+        "metal_chrome"
+      ]
+    },
+    "fridge_tall": {
+      "node": "PROP_fridge_tall",
+      "size": [
+        0.8,
+        2.0,
+        0.75
+      ],
+      "placement": "wall",
+      "mats": [
+        "steel_kitchen",
+        "plastic_old"
+      ]
+    },
+    "washing_machine": {
+      "node": "PROP_washing_machine",
+      "size": [
+        0.7,
+        1.1,
+        0.75
+      ],
+      "placement": "wall",
+      "mats": [
+        "plastic_white",
+        "metal_chrome",
+        "glass_dirty"
+      ]
+    },
+    "dryer": {
+      "node": "PROP_dryer",
+      "size": [
+        0.7,
+        1.1,
+        0.75
+      ],
+      "placement": "wall",
+      "mats": [
+        "plastic_white",
+        "metal_chrome",
+        "glass_dirty"
+      ]
+    },
+    "laundry_table": {
+      "node": "PROP_laundry_table",
+      "size": [
+        2.0,
+        0.9,
+        0.8
+      ],
+      "placement": "floor",
+      "mats": [
+        "steel_kitchen",
+        "fabric_linen"
+      ],
+      "hide": {
+        "kind": "desk",
+        "eye": [
+          0.0,
+          0.5,
+          0.0
+        ],
+        "yaw": 0,
+        "exit": [
+          0,
+          0,
+          0.85
+        ]
+      }
+    },
+    "boiler": {
+      "node": "PROP_boiler",
+      "size": [
+        1.6,
+        2.2,
+        1.2
+      ],
+      "placement": "floor",
+      "mats": [
+        "metal_rust",
+        "metal_painted",
+        "brass"
+      ]
+    },
+    "water_heater": {
+      "node": "PROP_water_heater",
+      "size": [
+        0.7,
+        1.8,
+        0.7
+      ],
+      "placement": "wall",
+      "mats": [
+        "metal_painted",
+        "metal_rust"
+      ]
+    },
+    "pipe_run": {
+      "node": "PROP_pipe_run",
+      "size": [
+        2.5,
+        0.35,
+        0.3
+      ],
+      "placement": "wall",
+      "mount": 2.1,
+      "mats": [
+        "metal_rust",
+        "metal_painted"
+      ],
+      "col": []
+    },
+    "valve_panel": {
+      "node": "PROP_valve_panel",
+      "size": [
+        0.8,
+        0.8,
+        0.25
+      ],
+      "placement": "wall",
+      "mount": 1.0,
+      "mats": [
+        "metal_painted",
+        "metal_rust",
+        "brass"
+      ],
+      "col": []
+    },
+    "mop_bucket": {
+      "node": "PROP_mop_bucket",
+      "size": [
+        0.45,
+        1.3,
+        0.45
+      ],
+      "placement": "floor",
+      "mats": [
+        "plastic_old",
+        "wood_dark",
+        "fabric_linen"
+      ]
+    },
+    "lifeguard_chair": {
+      "node": "PROP_lifeguard_chair",
+      "size": [
+        0.8,
+        2.0,
+        0.9
+      ],
+      "placement": "floor",
+      "mats": [
+        "plastic_white",
+        "metal_chrome"
+      ]
+    },
+    "shower_head": {
+      "node": "PROP_shower_head",
+      "size": [
+        0.25,
+        0.6,
+        0.3
+      ],
+      "placement": "wall",
+      "mount": 1.6,
+      "mats": [
+        "metal_chrome"
+      ],
+      "col": []
+    },
+    "sauna_bench": {
+      "node": "PROP_sauna_bench",
+      "size": [
+        2.0,
+        0.9,
+        0.6
+      ],
+      "placement": "wall",
+      "mats": [
+        "sauna_wood"
+      ],
+      "hide": {
+        "kind": "under_bed",
+        "eye": [
+          0.0,
+          0.2,
+          0.1
+        ],
+        "yaw": 0,
+        "exit": [
+          0,
+          0,
+          0.9
+        ]
+      }
+    },
+    "towel_rack": {
+      "node": "PROP_towel_rack",
+      "size": [
+        0.6,
+        1.0,
+        0.15
+      ],
+      "placement": "wall",
+      "mount": 0.8,
+      "mats": [
+        "metal_chrome",
+        "fabric_linen"
+      ],
+      "col": []
+    },
+    "grand_piano": {
+      "node": "PROP_grand_piano",
+      "size": [
+        1.5,
+        1.0,
+        1.9
+      ],
+      "placement": "floor",
+      "mats": [
+        "wood_lacquer_black",
+        "ivory"
+      ]
+    },
+    "bar_counter": {
+      "node": "PROP_bar_counter",
+      "size": [
+        2.4,
+        1.1,
+        0.65
+      ],
+      "placement": "floor",
+      "mats": [
+        "wood_panel",
+        "marble_top",
+        "brass"
+      ],
+      "hide": {
+        "kind": "desk",
+        "eye": [
+          0.6,
+          0.75,
+          -0.5
+        ],
+        "yaw": 3.14159,
+        "exit": [
+          0.6,
+          0,
+          -0.95
+        ]
+      }
+    },
+    "bar_stool": {
+      "node": "PROP_bar_stool",
+      "size": [
+        0.42,
+        0.8,
+        0.42
+      ],
+      "placement": "floor",
+      "mats": [
+        "brass",
+        "leather_old"
+      ]
+    },
+    "bed_king": {
+      "node": "PROP_bed_king",
+      "size": [
+        2.0,
+        1.1,
+        2.15
+      ],
+      "placement": "wall",
+      "mats": [
+        "fabric_bed",
+        "wood_dark",
+        "mattress",
+        "velvet"
+      ],
+      "hide": {
+        "kind": "under_bed",
+        "eye": [
+          0.0,
+          0.18,
+          1.0
+        ],
+        "yaw": 0,
+        "exit": [
+          1.35,
+          0,
+          1.0
+        ]
+      }
+    },
+    "floor_lamp": {
+      "node": "PROP_floor_lamp",
+      "size": [
+        0.45,
+        1.65,
+        0.45
+      ],
+      "placement": "floor",
+      "mats": [
+        "brass",
+        "fabric_linen"
+      ]
+    },
+    "bookshelf": {
+      "node": "PROP_bookshelf",
+      "size": [
+        1.2,
+        2.0,
+        0.35
+      ],
+      "placement": "wall",
+      "mats": [
+        "wood_dark",
+        "cardboard",
+        "paper_poster"
+      ]
+    },
+    "wall_safe": {
+      "node": "PROP_wall_safe",
+      "size": [
+        0.5,
+        0.45,
+        0.12
+      ],
+      "placement": "wall",
+      "mount": 1.1,
+      "mats": [
+        "metal_painted",
+        "brass"
+      ],
+      "col": []
+    },
+    "suite_wardrobe": {
+      "node": "PROP_suite_wardrobe",
+      "size": [
+        1.6,
+        2.2,
+        0.65
+      ],
+      "placement": "wall",
+      "mats": [
+        "wood_lacquer_black",
+        "brass",
+        "mirror_dirty"
+      ],
+      "hide": {
+        "kind": "wardrobe",
+        "eye": [
+          0.0,
+          1.55,
+          0.3
+        ],
+        "yaw": 0,
+        "exit": [
+          0,
+          0,
+          1.1
+        ]
+      },
+      "interact": [
+        0,
+        1.1,
+        0.68
+      ]
+    }
   },
   "items": {
-    "fuse":        { "node": "ITEM_fuse", "size": [0.06, 0.14, 0.06], "mats": ["ceramic", "brass"] },
-    "keycard":     { "node": "ITEM_keycard", "size": [0.085, 0.004, 0.055], "mats": ["plastic_white"] },
-    "manager_key": { "node": "ITEM_manager_key", "size": [0.09, 0.02, 0.03], "mats": ["brass", "fabric_chair"] },
-    "fuel_can":    { "node": "ITEM_fuel_can", "size": [0.3, 0.38, 0.18], "mats": ["metal_painted"] },
-    "battery":     { "node": "ITEM_battery", "size": [0.035, 0.065, 0.035], "mats": ["plastic_old", "metal_chrome"] },
-    "note":        { "node": "ITEM_note", "size": [0.15, 0.002, 0.21], "mats": ["paper_note"] }
+    "fuse": {
+      "node": "ITEM_fuse",
+      "size": [
+        0.06,
+        0.14,
+        0.06
+      ],
+      "mats": [
+        "ceramic",
+        "brass"
+      ]
+    },
+    "keycard": {
+      "node": "ITEM_keycard",
+      "size": [
+        0.085,
+        0.004,
+        0.055
+      ],
+      "mats": [
+        "plastic_white"
+      ]
+    },
+    "manager_key": {
+      "node": "ITEM_manager_key",
+      "size": [
+        0.09,
+        0.02,
+        0.03
+      ],
+      "mats": [
+        "brass",
+        "fabric_chair"
+      ]
+    },
+    "fuel_can": {
+      "node": "ITEM_fuel_can",
+      "size": [
+        0.3,
+        0.38,
+        0.18
+      ],
+      "mats": [
+        "metal_painted"
+      ]
+    },
+    "battery": {
+      "node": "ITEM_battery",
+      "size": [
+        0.035,
+        0.065,
+        0.035
+      ],
+      "mats": [
+        "plastic_old",
+        "metal_chrome"
+      ]
+    },
+    "note": {
+      "node": "ITEM_note",
+      "size": [
+        0.15,
+        0.002,
+        0.21
+      ],
+      "mats": [
+        "paper_note"
+      ]
+    },
+    "room_key": {
+      "node": "ITEM_room_key",
+      "size": [
+        0.09,
+        0.03,
+        0.13
+      ],
+      "mats": [
+        "brass",
+        "wood_dark"
+      ]
+    }
   },
   "handheld": {
-    "flashlight": { "node": "HELD_flashlight", "size": [0.05, 0.05, 0.22], "mats": ["metal_painted", "glass_dirty"], "lightAnchor": [0, 0, 0.11] },
-    "camcorder":  { "node": "HELD_camcorder", "size": [0.09, 0.11, 0.2], "mats": ["plastic_old", "glass_dirty"], "lensAnchor": [0, 0.02, 0.1] }
+    "flashlight": {
+      "node": "HELD_flashlight",
+      "size": [
+        0.05,
+        0.05,
+        0.22
+      ],
+      "mats": [
+        "metal_painted",
+        "glass_dirty"
+      ],
+      "lightAnchor": [
+        0,
+        0,
+        0.11
+      ]
+    },
+    "camcorder": {
+      "node": "HELD_camcorder",
+      "size": [
+        0.09,
+        0.11,
+        0.2
+      ],
+      "mats": [
+        "plastic_old",
+        "glass_dirty"
+      ],
+      "lensAnchor": [
+        0,
+        0.02,
+        0.1
+      ]
+    }
   }
 }

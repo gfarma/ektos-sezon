@@ -22,7 +22,12 @@
     "KIT_wall_damaged": "half-wall with peeled plaster and exposed brick patch",
     "KIT_wall_arch": "wide opening 2.0 m with arch top, for open plan zones",
     "KIT_pillar": "pillar x pillar square, full height, placed on grid vertices where walls meet",
-    "KIT_baseboard": "included inside every wall piece, not separate"
+    "KIT_baseboard": "included inside every wall piece, not separate",
+    "KIT_wall_stairs": "doorway half-wall to a stairwell: heavy fire door frame (same opening as doorway), push plate, a sign mount ANCHOR_sign above",
+    "KIT_pool_basin": "one pool cell: water surface plane at y = -0.35 (material M_pool_water), basin bottom at y = -1.6 (M_pool_tile), NO side walls; x,z in [-cell/2, cell/2]",
+    "KIT_pool_side": "edge piece for a pool cell whose neighbour is not pool: a tiled wall going DOWN from y = 0 to y = -1.6 on the edge line (inner face toward the pool cell = +Z), plus a 0.3 m stone coping lip at y = 0 (M_marble_top), spans x in [-cell/2, cell/2]"
   },
-  "materialSlots": "Kit pieces use slot names M_wall (room-side face, swapped per cell wallMat), M_floor, M_ceiling, M_trim, M_frame, M_glass, M_curtain, M_brick"
+  "materialSlots": "Kit pieces use slot names M_wall (room-side face, swapped per cell wallMat), M_floor, M_ceiling, M_trim, M_frame, M_glass, M_curtain, M_brick",
+  "poolDepth": 1.6,
+  "poolWaterY": -0.35
 }
