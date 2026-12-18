@@ -1,0 +1,17 @@
+asset: ambientcg:Carpet008
+page: https://ambientcg.com/a/Carpet008
+download: https://ambientcg.com/get?file=Carpet008_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: carpet_suite
+maps: color, normal, orm
+process: {"duotone":{"dark":"#0e2518","mid":"#1e3b26","light":"#b08a3c"}}
+orm_sources: ao=map roughness=map metalness=white(scalar decides)
+hash: bfac3394f315f8ec
+file: color.ktx2 238715
+file: normal.ktx2 1351419
+file: orm.ktx2 242671
+file: color_512.ktx2 78516
+file: normal_512.ktx2 328983
+file: orm_512.ktx2 78800

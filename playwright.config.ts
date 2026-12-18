@@ -4,6 +4,9 @@ import { defineConfig, devices } from '@playwright/test';
 // perf runs with the GPU (ANGLE/D3D11 on Windows); the others accept whatever WebGL the browser gives.
 const PORT = Number(process.env.ES_PORT ?? 5190);
 const GPU_ARGS = ['--autoplay-policy=no-user-gesture-required', '--ignore-gpu-blocklist', '--enable-gpu', '--use-angle=d3d11', '--enable-features=Vulkan'];
+// Several players' pages in one browser: on their own machines each page is in front. Background tabs here must not
+// be throttled (timers, rendering) or a host page that is not in front stops serving the round.
+const MULTI_ARGS = [...GPU_ARGS, '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'];
 
 export default defineConfig({
   testDir: 'tests',
@@ -20,8 +23,13 @@ export default defineConfig({
   },
   projects: [
     { name: 'smoke', testMatch: /smoke\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 }, launchOptions: { args: GPU_ARGS } } },
-    { name: 'coop', testMatch: /coop\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 960, height: 540 }, launchOptions: { args: GPU_ARGS } } },
+    { name: 'coop', testMatch: /coop\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 960, height: 540 }, launchOptions: { args: MULTI_ARGS } } },
     { name: 'perf', testMatch: /perf\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, launchOptions: { args: GPU_ARGS } } },
+    { name: 'floors', testMatch: /floors\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, launchOptions: { args: GPU_ARGS } } },
+    { name: 'hunt', testMatch: /hunt\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 960, height: 540 }, launchOptions: { args: MULTI_ARGS } } },
+    { name: 'reel', testMatch: /reel\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, launchOptions: { args: GPU_ARGS } } },
+    { name: 'monsters', testMatch: /monsters\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, launchOptions: { args: GPU_ARGS } } },
+    { name: 'finale', testMatch: /finale\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, launchOptions: { args: GPU_ARGS } } },
   ],
   webServer: {
     command: `npx vite --config tests/vite.e2e.config.ts --port ${PORT} --strictPort --bypass-lock`,

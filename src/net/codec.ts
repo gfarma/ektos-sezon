@@ -2,13 +2,20 @@
 // - Rare, reliable messages: objects with one-letter keys ({"t":"l","l":...}).
 // - Frequent, unreliable messages (intent, snapshot, ping, pong): positional arrays whose first element is the tag,
 //   numbers quantised to integers (net.json:quant), enums as indexes into the tables in protocol.ts.
-// Decoders validate everything they read and return null for anything malformed (a client is never trusted).
+// - RoundResult.reel (the highlight-reel frames, 100 KB+ as plain JSON) travels packed inside its roundEnd event:
+//   positional arrays, net.json:reelQuant (mm / mrad / ms), entity ids as indexes. Exact for frames rounded to at most
+//   3 decimals: the host's src/sim/reel.ts ReelRecorder (objectives.json reel.posDecimals/angleDecimals) and
+//   src/replay/frames.ts. The layout (REEL_REV, REEL_OPT) lives in protocol.ts, inside the version hash.
+// Decoders validate everything they read and return null for anything malformed (a client is never trusted). A reel
+// that fails to pack or unpack is dropped with a console message; its roundEnd still goes through.
 
 import type {
-  Action, GameEvent, Intent, LobbyState, MonsterSnap, PlayerSnap, Snapshot, Vec3,
+  Action, GameEvent, Intent, LobbyState, MonsterSnap, PlayerSnap, ReelData, ReelEntityFrame, ReelFrame, RosterEntry,
+  RoundResult, Snapshot, Vec3,
 } from '../sim/types';
 import {
-  AI_STATES, GAITS, ITEM_KINDS, LIVES, MONSTER_KINDS, NET, NET_ERROR_CODES, PHASES, PING_KINDS, POSES, ROLES, STANCES,
+  AI_STATES, FLOORS, GAITS, ITEM_KINDS, LIVES, MONSTER_KINDS, NET, NET_ERROR_CODES, PHASES, PING_KINDS, POSES, REEL_OPT, REEL_REV,
+  ROLES, STANCES,
   type ClientMsg, type HostMsg, type NetErrorCode, type Profile,
 } from './protocol';
 
@@ -129,19 +136,35 @@ function decPlayer(v: unknown): PlayerSnap {
   };
 }
 
+/** 13 fixed fields, then the optional ones only when present: [13] variant (null = absent), [14] disguise
+ *  (0 = null, [outfit, name]). A Clerk snapshot is byte-identical to wireRev 1. */
 function encMonster(m: MonsterSnap): unknown[] {
-  return [
+  const a: unknown[] = [
     m.id, idx(MONSTER_KINDS, m.kind), qp(m.pos.x), qp(m.pos.y), qp(m.pos.z), qa(m.yaw), qa(m.headYaw), qa(m.headPitch),
     idx(POSES, m.pose), idx(AI_STATES, m.ai), encId(m.targetId), encId(m.controlledBy), encId(m.dragging),
   ];
+  const hasV = m.variant !== undefined && Number.isFinite(m.variant);
+  const d = m.disguise;
+  if (hasV || d !== undefined) a.push(hasV ? m.variant : null);
+  if (d !== undefined) a.push(d === null ? 0 : [d.outfit, d.name]);
+  return a;
+}
+function decDisguise(v: unknown): { outfit: string; name: string } | null {
+  if (v === 0) return null;
+  const d = arr(v, 2);
+  return { outfit: str(d[0]), name: str(d[1]) };
 }
 function decMonster(v: unknown): MonsterSnap {
-  const a = arr(v, 13);
-  return {
+  const a = arr(v);
+  if (a.length < 13 || a.length > 15) fail();
+  const m: MonsterSnap = {
     id: str(a[0]), kind: pick(MONSTER_KINDS, a[1]), pos: { x: dp(a[2]), y: dp(a[3]), z: dp(a[4]) },
     yaw: da(a[5]), headYaw: da(a[6]), headPitch: da(a[7]), pose: pick(POSES, a[8]), ai: pick(AI_STATES, a[9]),
     targetId: decId(a[10]), controlledBy: decId(a[11]), dragging: decId(a[12]),
   };
+  if (a.length >= 14 && a[13] !== null) m.variant = num(a[13]);
+  if (a.length === 15) m.disguise = decDisguise(a[14]);
+  return m;
 }
 
 function encSnapshot(n: number, k: number, s: Snapshot): unknown[] {
@@ -157,6 +180,164 @@ function decSnapshot(a: unknown[]): { n: number; k: number; snap: Snapshot } {
       players: arr(a[8]).map(decPlayer), monsters: arr(a[9]).map(decMonster),
     },
   };
+}
+
+// ───────────────────────────── reel (RoundResult.reel) ─────────────────────────────
+// Packed form: an ARRAY [rev, seed, floorIdx, hz, roster, ids, frames, events] (a ReelData is an object, so the two
+// can never be confused) put in place of result.reel inside its roundEnd event; key order of everything else is kept.
+//   roster   [[id, name, outfit, gear[], roleIdx], ...]
+//   ids      entity id strings; an entity refers to its id by index
+//   frames   [[t, entity, entity, ...], ...]          t in reelQuant.time units
+//   entity   [idIdx*2 + (monster ? 1 : 0), x, y, z, yaw, pitch, mask, ...present optional fields in REEL_OPT order]
+//   events   [[t, GameEvent], ...]                    the events themselves as plain JSON (host trusted)
+const RQ = NET.reelQuant;
+const fin = (v: number) => (Number.isFinite(v) ? v : 0); // a non-finite number must not cost the whole reel
+const rqp = (v: number) => Math.round(fin(v) * RQ.pos);
+const rqa = (v: number) => Math.round(fin(v) * RQ.angle);
+const rqt = (v: number) => Math.round(fin(v) * RQ.time);
+const rdp = (v: unknown) => int(v) / RQ.pos;
+const rda = (v: unknown) => int(v) / RQ.angle;
+const rdt = (v: unknown) => int(v) / RQ.time;
+
+// Optional ReelEntityFrame fields in mask-bit order: protocol.ts REEL_OPT (part of the version hash).
+type ReelOpt = (typeof REEL_OPT)[number];
+const REEL_OPT_COMPLETE: [Exclude<Exclude<keyof ReelEntityFrame, 'id' | 'kind' | 'pos' | 'yaw' | 'pitch'>, ReelOpt>] extends [never] ? true : false = true;
+void REEL_OPT_COMPLETE; // tsc fails here when sim/types.ts adds a ReelEntityFrame field without a REEL_OPT entry
+
+function encReelEntity(e: ReelEntityFrame, idIndex: Map<string, number>, ids: string[]): unknown[] {
+  let i = idIndex.get(e.id);
+  if (i === undefined) { i = ids.length; ids.push(e.id); idIndex.set(e.id, i); }
+  const out: unknown[] = [i * 2 + (e.kind === 'monster' ? 1 : 0), rqp(e.pos.x), rqp(e.pos.y), rqp(e.pos.z), rqa(e.yaw), rqa(e.pitch), 0];
+  let mask = 0;
+  REEL_OPT.forEach((k, b) => {
+    const v = e[k];
+    if (v === undefined) return;
+    mask |= 1 << b;
+    switch (k) {
+      case 'gait': out.push(idx(GAITS, v as ReelEntityFrame['gait'])); break;
+      case 'stance': out.push(idx(STANCES, v as ReelEntityFrame['stance'])); break;
+      case 'life': out.push(idx(LIVES, v as ReelEntityFrame['life'])); break;
+      case 'flashlight': case 'camcorder': out.push(v ? 1 : 0); break;
+      case 'monsterKind': out.push(idx(MONSTER_KINDS, v as ReelEntityFrame['monsterKind'])); break;
+      case 'pose': out.push(idx(POSES, v as ReelEntityFrame['pose'])); break;
+      case 'headYaw': case 'headPitch': out.push(rqa(v as number)); break;
+      case 'variant': out.push(fin(v as number)); break;
+      case 'disguise': { const d = v as ReelEntityFrame['disguise']; out.push(d ? [d.outfit, d.name] : 0); break; }
+    }
+  });
+  out[6] = mask;
+  return out;
+}
+
+function decReelEntity(v: unknown, ids: readonly string[]): ReelEntityFrame {
+  const a = arr(v);
+  if (a.length < 7) fail();
+  const head = int(a[0]);
+  if (head < 0) fail();
+  const e: ReelEntityFrame = {
+    id: ids[head >> 1] ?? fail(), kind: head & 1 ? 'monster' : 'player',
+    pos: { x: rdp(a[1]), y: rdp(a[2]), z: rdp(a[3]) }, yaw: rda(a[4]), pitch: rda(a[5]),
+  };
+  const mask = int(a[6]);
+  if (mask < 0 || mask >= 1 << REEL_OPT.length) fail();
+  let k = 7;
+  REEL_OPT.forEach((key, b) => {
+    if (!(mask & (1 << b))) return;
+    if (k >= a.length) fail();
+    const x = a[k++];
+    switch (key) {
+      case 'gait': e.gait = pick(GAITS, x); break;
+      case 'stance': e.stance = pick(STANCES, x); break;
+      case 'life': e.life = pick(LIVES, x); break;
+      case 'flashlight': e.flashlight = int(x) === 1; break;
+      case 'camcorder': e.camcorder = int(x) === 1; break;
+      case 'monsterKind': e.monsterKind = pick(MONSTER_KINDS, x); break;
+      case 'pose': e.pose = pick(POSES, x); break;
+      case 'headYaw': e.headYaw = rda(x); break;
+      case 'headPitch': e.headPitch = rda(x); break;
+      case 'variant': e.variant = num(x); break;
+      case 'disguise': e.disguise = decDisguise(x); break;
+    }
+  });
+  if (k !== a.length) fail();
+  return e;
+}
+
+function decRoster(v: unknown): RosterEntry {
+  const a = arr(v, 5);
+  return { id: str(a[0]), name: str(a[1]), outfit: str(a[2]), gear: arr(a[3]).map(str), role: pick(ROLES, a[4]) };
+}
+
+const packedReels = new WeakMap<ReelData, unknown[]>();
+
+/** ReelData → packed array (cached per reel object: a roundEnd goes to every player, packed once). Throws on a value
+ *  outside the enum tables. */
+export function packReel(r: ReelData): unknown[] {
+  const hit = packedReels.get(r);
+  if (hit) return hit;
+  const ids: string[] = [];
+  const idIndex = new Map<string, number>();
+  const frames = r.frames.map((f) => [rqt(f.t), ...f.entities.map((e) => encReelEntity(e, idIndex, ids))]);
+  const out = [
+    REEL_REV, r.seed, idx(FLOORS, r.floor), r.hz,
+    r.roster.map((p) => [p.id, p.name, p.outfit, [...p.gear], idx(ROLES, p.role)]),
+    ids, frames, r.events.map((e) => [rqt(e.t), e.ev]),
+  ];
+  packedReels.set(r, out);
+  return out;
+}
+
+/** Packed array → ReelData, or null if anything in it is malformed. */
+export function unpackReel(v: unknown): ReelData | null {
+  try {
+    const a = arr(v, 8);
+    if (a[0] !== REEL_REV) fail();
+    const ids = arr(a[5]).map(str);
+    const frames: ReelFrame[] = arr(a[6]).map((fv) => {
+      const f = arr(fv);
+      if (f.length < 1) fail();
+      const entities: ReelEntityFrame[] = [];
+      for (let i = 1; i < f.length; i++) entities.push(decReelEntity(f[i], ids));
+      return { t: rdt(f[0]), entities };
+    });
+    const events = arr(a[7]).map((ev) => {
+      const e = arr(ev, 2);
+      const o = obj(e[1]);
+      str(o.e);
+      return { t: rdt(e[0]), ev: o as unknown as GameEvent };
+    });
+    return { seed: num(a[1]), floor: pick(FLOORS, a[2]), hz: num(a[3]), frames, events, roster: arr(a[4]).map(decRoster) };
+  } catch {
+    return null;
+  }
+}
+
+/** roundEnd with a reel: the reel goes packed (a reel that cannot be packed is dropped, never the roundEnd). */
+function encEvent(ev: GameEvent): GameEvent | Record<string, unknown> {
+  if (ev.e !== 'roundEnd' || !ev.result.reel) return ev;
+  try {
+    return { ...ev, result: { ...ev.result, reel: packReel(ev.result.reel) } };
+  } catch (e) {
+    console.error('[net] RoundResult.reel could not be packed; roundEnd sent without it', e);
+    const { reel: _drop, ...rest } = ev.result;
+    return { ...ev, result: rest };
+  }
+}
+
+function decEvent(v: unknown): GameEvent {
+  const o = obj(v);
+  str(o.e);
+  if (o.e === 'roundEnd') {
+    const result = obj(o.result);
+    if (Array.isArray(result.reel)) {
+      const reel = unpackReel(result.reel);
+      if (!reel) console.warn('[net] RoundResult.reel is malformed; roundEnd delivered without it');
+      const out = { ...result, reel: reel ?? undefined } as Record<string, unknown>;
+      if (!reel) delete out.reel;
+      return { e: 'roundEnd', result: out as unknown as RoundResult };
+    }
+  }
+  return o as unknown as GameEvent;
 }
 
 // ───────────────────────────── client → host ─────────────────────────────
@@ -202,7 +383,7 @@ export function encodeHost(m: HostMsg): string {
   switch (m.t) {
     case 'welcome': return JSON.stringify({ t: 'w', id: m.yourId, l: m.lobby, v: m.version, ir: m.inRound ? 1 : 0, k: m.k });
     case 'lobby': return JSON.stringify({ t: 'l', l: m.lobby, ir: m.inRound ? 1 : 0 });
-    case 'ev': return JSON.stringify({ t: 'e', k: m.k, e: m.events });
+    case 'ev': return JSON.stringify({ t: 'e', k: m.k, e: m.events.map(encEvent) });
     case 'snap': return JSON.stringify(encSnapshot(m.n, m.k, m.snap));
     case 'pong': return JSON.stringify(['po', m.c, Math.round(m.s * 1e4) / 1e4, m.k]);
     case 'reject': return JSON.stringify({ t: 'x', c: m.code });
@@ -214,6 +395,7 @@ function decLobby(v: unknown): LobbyState {
   const o = obj(v);
   arr(o.players);
   str(o.code); str(o.hostId);
+  if (o.inRound !== undefined && typeof o.inRound !== 'boolean') fail();
   return o as unknown as LobbyState; // the host is trusted for lobby content; shape checked above
 }
 
@@ -229,7 +411,7 @@ export function decodeHost(s: string): HostMsg | null {
     switch (o.t) {
       case 'w': return { t: 'welcome', yourId: str(o.id), lobby: decLobby(o.l), version: str(o.v), inRound: o.ir === 1, k: int(o.k) };
       case 'l': return { t: 'lobby', lobby: decLobby(o.l), inRound: o.ir === 1 };
-      case 'e': return { t: 'ev', k: int(o.k), events: arr(o.e).map((e) => { const eo = obj(e); str(eo.e); return eo as unknown as GameEvent; }) };
+      case 'e': return { t: 'ev', k: int(o.k), events: arr(o.e).map(decEvent) };
       case 'x': return { t: 'reject', code: NET_ERROR_CODES.includes(o.c as NetErrorCode) ? (o.c as NetErrorCode) : fail() };
       case 'b': return { t: 'bye' };
       default: return null;

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import type { GameEvent, LobbyState, MonsterSnap, PlayerSnap, Snapshot } from '../sim/types';
-import { decodeClient, decodeHost, encodeClient, encodeHost, sanitizeAction, wireBytes } from './codec';
-import { NET, PROTOCOL_VERSION, WIRE_SHAPE, protocolFingerprint, type ClientMsg, type HostMsg } from './protocol';
+import type { GameEvent, LobbyState, MonsterSnap, PlayerSnap, ReelData, RoundResult, Snapshot } from '../sim/types';
+import { decodeClient, decodeHost, encodeClient, encodeHost, packReel, sanitizeAction, unpackReel, wireBytes } from './codec';
+import { makeTestReel } from './testing';
+import { NET, PROTOCOL_VERSION, REEL_OPT, REEL_REV, WIRE_SHAPE, protocolFingerprint, type ClientMsg, type HostMsg } from './protocol';
 import pkg from '../../package.json';
 
 const player = (i: number, over: Partial<PlayerSnap> = {}): PlayerSnap => ({
@@ -59,6 +60,10 @@ describe('codec', () => {
       ['position quantisation 1 mm', { ...WIRE_SHAPE, quant: { ...WIRE_SHAPE.quant, pos: 1000 } }],
       ['wireRev bumped', { ...WIRE_SHAPE, wireRev: WIRE_SHAPE.wireRev + 1 }],
       ['snapshots moved to rel', { ...WIRE_SHAPE, channel: { ...WIRE_SHAPE.channel, snap: 'rel' } }],
+      ['a reel entity field appended', { ...WIRE_SHAPE, reel: { ...WIRE_SHAPE.reel, opt: [...WIRE_SHAPE.reel.opt, 'aura'] } }],
+      ['two reel entity fields swapped', { ...WIRE_SHAPE, reel: { ...WIRE_SHAPE.reel, opt: [WIRE_SHAPE.reel.opt[1], WIRE_SHAPE.reel.opt[0], ...WIRE_SHAPE.reel.opt.slice(2)] } }],
+      ['reel rev bumped', { ...WIRE_SHAPE, reel: { ...WIRE_SHAPE.reel, rev: WIRE_SHAPE.reel.rev + 1 } }],
+      ['reel positions in cm', { ...WIRE_SHAPE, reelQuant: { ...WIRE_SHAPE.reelQuant, pos: 100 } }],
     ];
     for (const [what, shape] of variants) expect(protocolFingerprint(shape), what).not.toBe(base);
     expect(protocolFingerprint(JSON.parse(JSON.stringify(WIRE_SHAPE)))).toBe(base); // stable for equal content
@@ -154,5 +159,160 @@ describe('codec', () => {
     expect(sanitizeAction({ a: 'hit' })).toBeNull();
     expect(sanitizeAction({ a: 'nope' })).toBeNull();
     expect(sanitizeAction(null)).toBeNull();
+  });
+});
+
+// ───────────────────────────── wave 2: monster variant/disguise, lobby inRound, reel ─────────────────────────────
+
+describe('codec: wave-2 monster fields', () => {
+  const snapWith = (monsters: MonsterSnap[]): Snapshot => ({ tick: 5, time: 1.5, phase: 'play', timeLeft: 300, tension: 0.2, players: [player(1)], monsters });
+  const rt = (s: Snapshot) => decodeHost(encodeHost({ t: 'snap', n: 1, k: 1, snap: s }));
+
+  it('variant and disguise round-trip exactly, absent stays absent, a Clerk snapshot keeps the wave-1 layout', () => {
+    const cases: MonsterSnap[] = [
+      monster(),
+      monster({ id: 'm2', kind: 'mannequins', variant: 3 }),
+      monster({ id: 'm3', kind: 'mannequins', variant: 0 }),
+      monster({ id: 'm4', kind: 'guest214', disguise: null }),
+      monster({ id: 'm5', kind: 'guest214', disguise: { outfit: 'raincoat', name: '\u039c\u03b1\u03c1\u03af\u03b1' } }),
+      monster({ id: 'm6', kind: 'guest214', variant: 1, disguise: { outfit: 'coat', name: 'Nikos' } }),
+    ];
+    const d = rt(snapWith(cases));
+    expect(d?.t).toBe('snap');
+    if (d?.t !== 'snap') return;
+    d.snap.monsters.forEach((m, i) => {
+      const c = cases[i];
+      expect('variant' in m).toBe(c.variant !== undefined);
+      expect('disguise' in m).toBe(c.disguise !== undefined);
+      expect(m.variant).toBe(c.variant);
+      expect(m.disguise).toEqual(c.disguise);
+    });
+    expect(rt(d.snap)).toEqual(d); // fixed point
+    const wire = JSON.parse(encodeHost({ t: 'snap', n: 1, k: 1, snap: snapWith(cases) })) as unknown[];
+    expect((wire[9] as unknown[][]).map((m) => m.length)).toEqual([13, 14, 14, 15, 15, 15]);
+  });
+
+  it('malformed optional monster fields are rejected (planted: each one fails the snapshot)', () => {
+    const good = JSON.parse(encodeHost({ t: 'snap', n: 1, k: 1, snap: snapWith([monster({ variant: 2, disguise: { outfit: 'a', name: 'b' } })]) })) as unknown[];
+    expect(decodeHost(JSON.stringify(good))).not.toBeNull();
+    const m = (good[9] as unknown[][])[0];
+    const bad = [
+      [...m, 1], // 16 fields
+      [...m.slice(0, 13), 'x'], // variant not a number
+      [...m.slice(0, 14), ['a']], // disguise of 1 field
+      [...m.slice(0, 14), [1, 'b']], // outfit not a string
+      [...m.slice(0, 14), 1], // disguise neither 0 nor a pair
+    ];
+    for (const b of bad) expect(decodeHost(JSON.stringify([...good.slice(0, 9), [b]]))).toBeNull();
+  });
+
+  it('snapshot sizes with the wave-2 monsters (4 players + 6 mannequins; 4 players + a disguised Guest)', () => {
+    const mannequins = Array.from({ length: 6 }, (_, i) => monster({ id: `m${i + 1}`, kind: 'mannequins', pose: 'frozen', ai: 'stalk', targetId: null, dragging: null, variant: i }));
+    const players = [player(1), player(2), player(3), player(4)];
+    players.forEach((p) => { p.carrying = []; p.hiddenIn = null; });
+    const mann = wireBytes(encodeHost({ t: 'snap', n: 900, k: 1, snap: { ...snapWith(mannequins), players } }));
+    const guest = wireBytes(encodeHost({ t: 'snap', n: 900, k: 1, snap: { ...snapWith([monster({ kind: 'guest214', disguise: { outfit: 'raincoat', name: '\u039c\u03b1\u03c1\u03af\u03b1' } })]), players } }));
+    const clerk = wireBytes(encodeHost({ t: 'snap', n: 900, k: 1, snap: { ...snapWith([monster()]), players } }));
+    console.log(`[codec] snapshot 4p+clerk ${clerk} B, 4p+guest(disguised) ${guest} B, 4p+6 mannequins ${mann} B`);
+    expect(guest - clerk).toBeLessThanOrEqual(40);
+    expect(mann).toBeLessThan(1200);
+  });
+});
+
+describe('codec: lobby inRound', () => {
+  it('LobbyState.inRound round-trips; a non-boolean is rejected', () => {
+    const lobby: LobbyState = { code: 'KMB-482', players: [], mode: 'coop', floor: 'pool', monster: 'pool_lady', monsterPlayer: 'random', hostId: 'p1', inRound: true };
+    expect(decodeHost(encodeHost({ t: 'lobby', lobby, inRound: true }))).toEqual({ t: 'lobby', lobby, inRound: true });
+    expect(decodeHost(JSON.stringify({ t: 'l', l: { ...lobby, inRound: 'yes' }, ir: 1 }))).toBeNull();
+  });
+});
+
+describe('codec: the reel layout is inside the version hash', () => {
+  it('the codec packs with exactly the rev and mask-bit order WIRE_SHAPE hashes (planted: a codec-local REEL_OPT)', () => {
+    expect(WIRE_SHAPE.reel).toEqual({ rev: REEL_REV, opt: REEL_OPT });
+    const base = makeTestReel({ frames: 1, players: 2, mannequins: 1 });
+    const all = base.frames[0].entities;
+    // one optional field at a time: its mask bit must be its index in WIRE_SHAPE.reel.opt
+    const covered: string[] = [];
+    for (const key of WIRE_SHAPE.reel.opt) {
+      const src = all.find((e) => e[key as keyof typeof e] !== undefined);
+      if (!src) continue;
+      const only = { ...src } as Record<string, unknown>;
+      for (const k of WIRE_SHAPE.reel.opt) if (k !== key) delete only[k];
+      const packed = packReel({ ...base, frames: [{ t: 0, entities: [only as unknown as typeof src] }] }) as unknown[];
+      expect(packed[0], 'reel rev').toBe(WIRE_SHAPE.reel.rev);
+      const ent = (packed[6] as unknown[][])[0][1] as unknown[];
+      expect(ent[6], `mask bit of ${key}`).toBe(1 << WIRE_SHAPE.reel.opt.indexOf(key));
+      covered.push(key);
+    }
+    expect(covered).toEqual([...WIRE_SHAPE.reel.opt]); // every optional field was exercised
+  });
+});
+
+describe('codec: RoundResult.reel', () => {
+  const reel400 = makeTestReel({ plainChars: 400_000 });
+  const result = (reel?: ReelData): RoundResult => ({
+    outcome: 'some_escaped', shotDone: true, clips: [{ player: 'p2', t0: 13, t1: 20, score: 9, tags: ['monster_close'] }], monsterWon: false,
+    stats: { p1: { shots: 2, downs: 1, revives: 0, timeAlive: 300, escaped: true, points: 120, itemsDelivered: 1 } }, ...(reel ? { reel } : {}), finale: false,
+  });
+
+  it('pack/unpack is exact for replay-shaped frames (mm/mrad/ms) and 3-5x smaller than plain JSON', () => {
+    const plain = JSON.stringify(reel400);
+    const t0 = performance.now();
+    const packed = JSON.stringify(packReel(reel400));
+    const t1 = performance.now();
+    const back = unpackReel(JSON.parse(packed));
+    const t2 = performance.now();
+    expect(back).not.toBeNull();
+    expect(JSON.stringify(back)).toBe(plain); // byte-exact, same key order
+    const wb = wireBytes(packed), pb = wireBytes(plain);
+    console.log(`[codec] reel ${reel400.frames.length} frames x ${reel400.frames[0].entities.length} entities, ${reel400.events.length} events: plain ${pb} B, packed ${wb} B (x${(pb / wb).toFixed(2)}), pack ${(t1 - t0).toFixed(1)} ms, unpack ${(t2 - t1).toFixed(1)} ms`);
+    expect(pb / wb).toBeGreaterThan(3);
+    // mannequin variants and disguise null/object kept
+    const withMann = makeTestReel({ frames: 50, mannequins: 6 });
+    expect(unpackReel(JSON.parse(JSON.stringify(packReel(withMann))))).toEqual(withMann);
+  });
+
+  it('a roundEnd with a reel crosses encodeHost/decodeHost whole, without touching the Sim object; other events intact', () => {
+    const res = result(reel400);
+    const events: GameEvent[] = [{ e: 'phase', phase: 'ended' }, { e: 'roundEnd', result: res }, { e: 'scare', kind: 'x' }];
+    const wire = encodeHost({ t: 'ev', k: 7, events });
+    expect(res.reel).toBe(reel400); // not mutated
+    const d = decodeHost(wire);
+    expect(d).toEqual({ t: 'ev', k: 7, events });
+    console.log(`[codec] 'ev' message with phase+roundEnd(reel 400 KB plain)+scare: ${wireBytes(wire)} B on the wire`);
+    // a roundEnd without a reel is unchanged
+    expect(decodeHost(encodeHost({ t: 'ev', k: 7, events: [{ e: 'roundEnd', result: result() }] }))).toEqual({ t: 'ev', k: 7, events: [{ e: 'roundEnd', result: result() }] });
+  });
+
+  it('a malformed reel is dropped but its roundEnd and the rest of the batch still arrive (planted)', () => {
+    const wire = JSON.parse(encodeHost({ t: 'ev', k: 3, events: [{ e: 'roundEnd', result: result(makeTestReel({ frames: 20 })) }, { e: 'phase', phase: 'lobby' }] })) as { e: Array<{ result: { reel: unknown[] } }> };
+    const packed = wire.e[0].result.reel;
+    const frames = packed[6] as unknown[][];
+    (frames[3][1] as unknown[])[0] = 999; // entity id index out of range
+    const warn = console.warn;
+    let warned = 0;
+    console.warn = () => { warned++; };
+    let d: ReturnType<typeof decodeHost>;
+    try { d = decodeHost(JSON.stringify(wire)); } finally { console.warn = warn; }
+    expect(d?.t).toBe('ev');
+    if (d?.t !== 'ev') return;
+    expect(d.events.map((e) => e.e)).toEqual(['roundEnd', 'phase']);
+    const re = d.events[0] as Extract<GameEvent, { e: 'roundEnd' }>;
+    expect('reel' in re.result).toBe(false);
+    expect(re.result.outcome).toBe('some_escaped');
+    expect(warned).toBe(1);
+  });
+
+  it('a reel that cannot be packed (value outside the tables) is dropped at the host, never the roundEnd', () => {
+    const r = makeTestReel({ frames: 5 });
+    (r.frames[2].entities[0] as { gait: string }).gait = 'moonwalk';
+    const err = console.error;
+    let logged = 0;
+    console.error = () => { logged++; };
+    let d: ReturnType<typeof decodeHost>;
+    try { d = decodeHost(encodeHost({ t: 'ev', k: 1, events: [{ e: 'roundEnd', result: result(r) }] })); } finally { console.error = err; }
+    expect(logged).toBe(1);
+    expect(d).toEqual({ t: 'ev', k: 1, events: [{ e: 'roundEnd', result: result() }] });
   });
 });

@@ -1,17 +1,138 @@
 // In-round HUD. update() runs every frame. Every write goes through a compare-first step on cached primitives
 // (seconds, quantized fractions, names), so an unchanged model touches the DOM zero times AND builds no strings,
 // arrays or closures (measured in the sandbox: MutationObserver records and heap bytes per call).
-import { t } from '../core/strings';
+import { hasString, t } from '../core/strings';
 import { el, setAttr, setClass, setText, svg } from './dom';
-import { groupCarried, splitPrompt, tapeCounter } from './format';
-import type { AbilityModel, HudModel, ObjectiveLine } from './models';
+import { groupCarried, splitPrompt, tapeCounter, tn } from './format';
+import type { AbilityModel, HudModel, HunterHudModel, ObjectiveLine } from './models';
 import UI_CFG from './ui.json';
 import { TUNING } from '../core/config';
+import { hunterHints, unlockName } from './catalog';
 
 const H = UI_CFG.hud;
 const RING_R = H.downedRingRadius;
 const RING_C = 2 * Math.PI * RING_R;
+const AB_R = H.abilityRingRadius;
+const AB_C = 2 * Math.PI * AB_R;
 const NONE: readonly string[] = [];
+
+/**
+ * Shown name of an ability: strings ui.ability.<id> when it exists (one name in the lobby briefing and on the HUD,
+ * whatever label a caller passes), else the model's label, else ''.
+ */
+export function abilityName(a: Pick<AbilityModel, 'id' | 'label'>): string {
+  if (a.id && hasString(`ui.ability.${a.id}`)) return t(`ui.ability.${a.id}`);
+  return a.label ?? '';
+}
+
+/** Whole seconds left on a cooldown for display (ceil: "1" until it is ready); -1 = none to show. */
+export function cooldownSeconds(cooldown01: number, seconds: number | undefined): number {
+  if (!(cooldown01 > 0) || seconds === undefined || !(seconds > 0)) return -1;
+  return Math.min(999, Math.ceil(seconds - 1e-6));
+}
+
+/**
+ * One ability (or the grab) as a ring around its key cap: the ring fills back as the cooldown runs out
+ * (dashoffset = circumference x cooldown01, quantized to ui.json hud.abilityQuantum), the seconds left sit under
+ * the key, and the name under the ring. set() writes only what changed.
+ */
+export class AbilityTile {
+  readonly el: HTMLElement;
+  readonly fg: SVGCircleElement;
+  private keyEl = el('span.es-ab-key');
+  private secEl = el('span.es-ab-sec');
+  private nameEl = el('div.es-ab-name');
+  private step = -1;
+  private sec = -2;
+  private key = '';
+  private name = '';
+  private readonly steps = Math.round(1 / H.abilityQuantum);
+
+  constructor(extraClass = '') {
+    this.fg = svg('circle', { class: 'es-ab-fg', cx: 20, cy: 20, r: AB_R, 'stroke-dasharray': AB_C.toFixed(2), 'stroke-dashoffset': '0', transform: 'rotate(-90 20 20)' });
+    const ring = svg('svg', { class: 'es-ab-ring', viewBox: '0 0 40 40', 'aria-hidden': 'true' },
+      svg('circle', { class: 'es-ab-bg', cx: 20, cy: 20, r: AB_R }), this.fg);
+    this.el = el('div', { class: `es-ab${extraClass ? ' ' + extraClass : ''}` },
+      el('div.es-ab-dial', null, ring, el('div.es-ab-cap', null, this.keyEl, this.secEl)), this.nameEl);
+  }
+
+  set(key: string, name: string, cooldown01: number, seconds?: number): void {
+    if (key !== this.key) { this.key = key; setText(this.keyEl, key); }
+    if (name !== this.name) { this.name = name; setText(this.nameEl, name); }
+    const step = cooldown01 > 0 ? (cooldown01 < 1 ? Math.round(cooldown01 * this.steps) : this.steps) : 0;
+    if (step !== this.step) {
+      this.step = step;
+      setAttr(this.fg, 'stroke-dashoffset', (AB_C * (step / this.steps)).toFixed(2));
+      setClass(this.el, 'is-ready', step === 0);
+    }
+    const sec = cooldownSeconds(cooldown01, seconds);
+    if (sec !== this.sec) { this.sec = sec; setText(this.secEl, sec < 0 ? '' : String(sec)); }
+  }
+}
+
+/** An open eye (the "they are looking at you" mark). */
+function eyeIcon(): SVGSVGElement {
+  return svg('svg', { class: 'es-eye', viewBox: '0 0 32 18', 'aria-hidden': 'true' },
+    svg('path', { d: 'M1 9 C 8 0, 24 0, 31 9 C 24 18, 8 18, 1 9 Z', fill: 'none', stroke: 'currentColor', 'stroke-width': 2 }),
+    svg('circle', { cx: 16, cy: 9, r: 4.2, fill: 'currentColor' }));
+}
+
+/**
+ * Hunt mode, the monster player: survivors left (pips + text), the grab hint on the hit key, "they are looking at
+ * you" for statue monsters, and reminder lines derived from the monster's config (catalog hunterHints).
+ */
+export class HunterView {
+  readonly el: HTMLElement;
+  readonly grab = new AbilityTile('is-grab');
+  private pips: HTMLElement;
+  private pipEls: HTMLElement[] = [];
+  private count = el('div.es-hunt-count');
+  private observed: HTMLElement;
+  private hints = el('div.es-hunt-hints');
+  private reach = el('div.es-ab-reach', { text: t('ui.hunt.in_reach') });
+  private monster = '';
+  private left = -1; private total = -1;
+  private obs: boolean | null = null;
+  private inRange: boolean | null = null;
+
+  constructor() {
+    this.pips = el('div.es-hunt-pips', { 'aria-hidden': 'true' });
+    this.observed = el('div.es-hunt-observed', { hidden: true, role: 'status' }, eyeIcon(), el('span', { text: t('ui.hunt.observed') }));
+    this.grab.el.append(this.reach);
+    this.el = el('div.es-hunter', null, el('div.es-hunt-top', null, this.pips, this.count), this.observed, this.hints);
+  }
+
+  update(m: HunterHudModel): void {
+    if (m.monster !== this.monster) {
+      this.monster = m.monster;
+      this.hints.textContent = '';
+      this.hints.append(el('div.es-hunt-name', { text: unlockName('monsters', m.monster) }));
+      for (const line of hunterHints(m.monster)) this.hints.append(el('div', { text: line }));
+    }
+    const total = Math.max(0, Math.min(H_PIPS, m.survivors.total | 0));
+    const left = Math.max(0, Math.min(total, m.survivors.left | 0));
+    if (total !== this.total) {
+      this.total = total;
+      this.pips.textContent = '';
+      this.pipEls = Array.from({ length: total }, () => el('i'));
+      this.pips.append(...this.pipEls);
+      this.left = -1;
+    }
+    if (left !== this.left) {
+      this.left = left;
+      lightCells(this.pipEls, left);
+      setText(this.count, tn('ui.hunt.survivors', left, { total: m.survivors.total }));
+    }
+    const obs = !!m.observed;
+    if (obs !== this.obs) { this.obs = obs; this.observed.hidden = !obs; }
+    this.grab.set(m.grab.key, t('ui.ability.grab'), m.grab.cooldown01);
+    if (m.grab.inRange !== this.inRange) {
+      this.inRange = m.grab.inRange;
+      setClass(this.grab.el, 'is-reach', m.grab.inRange);
+    }
+  }
+}
+const H_PIPS = UI_CFG.hunt.maxPips;
 
 /** Whole seconds for counters as a small integer (never negative, NaN -> 0, capped at ~68 years). */
 export function wholeSeconds(s: number): number {
@@ -114,8 +235,14 @@ export class Hud {
   private downed: HTMLElement; private ringFg: SVGCircleElement; private downedHits: HTMLElement;
   private downedWait: HTMLElement; private bleed: HTMLElement; private bleedBar: Bar;
   private spectator: HTMLElement; private spectatorName: HTMLElement; private escaped: HTMLElement;
-  private abilities: HTMLElement; private abilityKeys: string[] = []; private abilityLabels: string[] = [];
-  private abilityEls: Array<{ root: HTMLElement; cd: Bar }> = [];
+  private abilities: HTMLElement; private abilityRow: HTMLElement; private abilityIds: Array<string | undefined> = [];
+  private abilityLabels: Array<string | undefined> = [];
+  private abilityTiles: AbilityTile[] = [];
+  /** shown names, resolved when the tile list is rebuilt (never per frame) */
+  private names: string[] = [];
+  private hunter: HunterView | null = null;
+  private strikeEl = el('div.es-strike', { role: 'status', 'aria-live': 'polite' });
+  private strikeTimer: ReturnType<typeof setTimeout> | null = null;
   private promptValue: string | null = null;
   // last values written (compare-first)
   private tClosing: boolean | null = null;
@@ -167,8 +294,13 @@ export class Hud {
     this.spectatorName = el('div.es-spectator-name');
     this.spectator = el('div.es-spectator', { hidden: true }, el('div.es-spectator-tag', { text: t('ui.hud.spectator') }), this.spectatorName);
     this.escaped = el('div.es-escaped', { hidden: true, text: t('ui.hud.escaped') });
-    this.abilities = el('div.es-abilities', { hidden: true });
-    this.el.append(this.downed, this.obj.el, this.timer, vitals, this.carry, this.reticle, this.promptEl, this.reviving, this.spectator, this.escaped, this.abilities);
+    this.abilityRow = el('div.es-ab-row');
+    this.abilities = el('div.es-abilities', { hidden: true }, this.abilityRow);
+    this.strikeEl.hidden = true;
+    // the strike line's CSS fades run on the same ui.json numbers as its hide timer
+    this.strikeEl.style.setProperty('--strike-in', `${H.strikeInS}s`);
+    this.strikeEl.style.setProperty('--strike-out', `${H.strikeFadeS}s`);
+    this.el.append(this.downed, this.obj.el, this.timer, vitals, this.carry, this.reticle, this.promptEl, this.reviving, this.spectator, this.escaped, this.abilities, this.strikeEl);
   }
 
   update(m: HudModel): void {
@@ -186,6 +318,7 @@ export class Hud {
       setText(this.spectatorName, t('ui.hud.spectating', { name: this.spectating }));
     }
     this.show(this.escaped, m.life === 'escaped');
+    this.updateHunter(m.hunter ?? null);
     this.updateAbilities(m.abilities ?? null);
     setClass(this.reticle, 'is-hidden', m.life !== 'alive');
     const showFps = m.fps !== null && m.fps !== undefined;
@@ -281,26 +414,60 @@ export class Hud {
     this.revivingBar.set(r.progress);
   }
 
+  /** A short line over the view (survivors: an ability of the monster player hit them). Replaces the previous one. */
+  strike(text: string): void {
+    if (this.strikeTimer) clearTimeout(this.strikeTimer);
+    this.strikeEl.textContent = text;
+    this.strikeEl.hidden = false;
+    // restart the fade-in animation
+    this.strikeEl.classList.remove('is-on', 'is-out');
+    void this.strikeEl.offsetWidth;
+    this.strikeEl.classList.add('is-on');
+    this.strikeTimer = setTimeout(() => {
+      this.strikeEl.classList.add('is-out');
+      this.strikeTimer = setTimeout(() => { this.strikeEl.hidden = true; this.strikeTimer = null; }, H.strikeFadeS * 1000);
+    }, H.strikeS * 1000);
+  }
+
+  dispose(): void { if (this.strikeTimer) clearTimeout(this.strikeTimer); this.strikeTimer = null; }
+
+  private updateHunter(m: HunterHudModel | null): void {
+    if (!m) {
+      if (this.hunter) { this.hunter.el.remove(); this.hunter.grab.el.remove(); this.hunter = null; this.el.classList.remove('is-hunter'); }
+      return;
+    }
+    if (!this.hunter) {
+      this.hunter = new HunterView();
+      this.el.append(this.hunter.el);
+      this.abilities.prepend(this.hunter.grab.el);
+      this.el.classList.add('is-hunter');
+    }
+    this.hunter.update(m);
+  }
+
   private updateAbilities(list: readonly AbilityModel[] | null): void {
-    this.show(this.abilities, !!list && list.length > 0);
-    if (!list) return;
-    let same = list.length === this.abilityKeys.length;
-    for (let i = 0; same && i < list.length; i++) same = list[i].key === this.abilityKeys[i] && list[i].label === this.abilityLabels[i];
+    this.show(this.abilities, (!!list && list.length > 0) || !!this.hunter);
+    if (!list) {
+      if (this.abilityTiles.length) { this.abilityRow.textContent = ''; this.abilityTiles = []; this.abilityIds = []; this.abilityLabels = []; this.names = []; }
+      return;
+    }
+    let same = list.length === this.abilityTiles.length;
+    for (let i = 0; same && i < list.length; i++) same = list[i].id === this.abilityIds[i] && list[i].label === this.abilityLabels[i];
     if (!same) {
-      this.abilityKeys = list.map((a) => a.key);
+      this.abilityIds = list.map((a) => a.id);
       this.abilityLabels = list.map((a) => a.label);
-      this.abilities.textContent = '';
-      this.abilityEls = list.map((a) => {
-        const cd = el('div.es-ability-cd');
-        const root = el('div.es-ability', null, cd, el('div.es-ability-key', { text: a.key }), el('div.es-ability-name', { text: a.label }));
-        this.abilities.append(root);
-        return { root, cd: new Bar(cd, H.abilityQuantum, 'Y') };
+      this.names = list.map(abilityName);
+      this.abilityRow.textContent = '';
+      this.abilityTiles = list.map((a) => {
+        const tile = new AbilityTile();
+        if (a.id) tile.el.dataset.ability = a.id;
+        this.abilityRow.append(tile.el);
+        return tile;
       });
     }
     for (let i = 0; i < list.length; i++) {
-      const e = this.abilityEls[i];
-      setClass(e.root, 'is-ready', list[i].cooldown01 <= 0);
-      e.cd.set(list[i].cooldown01);
+      const a = list[i];
+      this.abilityTiles[i].set(a.key, this.names[i], a.cooldown01, a.seconds);
     }
   }
 }

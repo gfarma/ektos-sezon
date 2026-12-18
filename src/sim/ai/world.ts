@@ -3,7 +3,8 @@
 import type { LevelLayout } from '../../level/layout';
 import type { ICollisionWorld, INavGrid } from '../../level/api';
 import type {
-  AIMemory, EntityId, Gait, MonsterAIState, MonsterKind, MonsterPose, MonsterSnap, PlayerId, PlayerLife, RoundPhase, Stance, Vec3,
+  AIMemory, EntityId, Gait, MonsterAIState, MonsterKind, MonsterPose, MonsterSnap, PingKind, PlayerId, PlayerLife, RosterEntry, RoundPhase,
+  Stance, Vec3,
 } from '../types';
 import type { DoorRuntime, HideRuntime, NoiseRec } from '../state';
 import type { HearResult } from '../noise';
@@ -14,6 +15,8 @@ export interface SurvivorView {
   yaw: number; pitch: number;
   life: PlayerLife; hiddenIn: EntityId | null; stance: Stance; gait: Gait; moving: boolean;
   flashlight: boolean; camcorder: boolean; lit: boolean; graceT: number; draggedBy: EntityId | null;
+  /** The flashlight's reach for this player (tuning flashlight.distance x gear). */
+  flashRangeM: number;
 }
 
 export interface HeardNoise { noise: NoiseRec; hear: HearResult }
@@ -25,7 +28,13 @@ export interface AIWorld {
   readonly time: number;
   readonly phase: RoundPhase;
   readonly closing: boolean;
+  /** Closing, or the finale's last part: the monster knows where every survivor is and never pauses. */
+  readonly relentless: boolean;
   readonly solo: boolean;
+  /** Hunt mode: a player drives one monster body; the brains of the other bodies only keep their senses. */
+  readonly huntMode: boolean;
+  /** Seconds since the play phase started (0 before). */
+  readonly playTime: number;
   readonly layout: LevelLayout;
   readonly collision: ICollisionWorld;
   readonly nav: INavGrid;
@@ -49,6 +58,14 @@ export interface AIWorld {
   endDrag(pid: PlayerId, by: EntityId): void;
   /** The monster opens a hide spot (presentation event). Returns the occupant, if any. */
   openHideSpot(hideId: EntityId, by: EntityId): PlayerId | null;
+  /** The survivors of the roster (lobby look: name, outfit), in roster order. */
+  roster(): readonly RosterEntry[];
+  /** Every monster body of the round (the Mannequins keep apart, the mimic avoids its kin). */
+  monsters(): readonly MonsterBrain[];
+  /** A ping that looks like it came from survivor `from` (the mimic). Delivered like a real one. */
+  fakePing(from: PlayerId, kind: PingKind, pos: Vec3): void;
+  /** A wet footprint (scare 'wet_print') under the monster's foot: side -1 left, +1 right. */
+  footprint(by: EntityId, pos: Vec3, yaw: number, side: number): void;
 }
 
 export interface MonsterDebug {
@@ -80,7 +97,13 @@ export interface MonsterBrain {
   /** A survivor left the round or escaped: forget them. */
   forget(pid: PlayerId): void;
   /** Hunt mode: the monster player's intent drives the body. */
-  setControlled(pos: Vec3, yaw: number, pitch: number, moving: boolean, running: boolean): void;
+  setControlled(pos: Vec3, yaw: number, pitch: number, moving: boolean, running: boolean, lunging: boolean): void;
+  /** Round start (after the AIWorld exists): one-time choices such as the mimic's disguise. */
+  start(w: AIWorld): void;
+  /** Statue rule: observed right now (never moves while true). Always false for brains without the rule. */
+  frozen(): boolean;
+  /** The round is over in a way that stops the monster (finale): pose 'still', no more updates. */
+  halt(): void;
   snapshot(): MonsterSnap;
   debug(): MonsterDebug;
 }

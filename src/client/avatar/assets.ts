@@ -5,7 +5,8 @@ import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { originalName } from './procedural';
 
-export type CharacterNode = 'CHR_survivor' | 'CHR_clerk';
+export type CharacterNode = 'CHR_survivor' | 'CHR_clerk' | 'CHR_pool_lady' | 'CHR_mannequin';
+export const CHARACTER_NODES: readonly CharacterNode[] = ['CHR_survivor', 'CHR_clerk', 'CHR_pool_lady', 'CHR_mannequin'];
 export type HeldNode = 'HELD_flashlight' | 'HELD_camcorder';
 
 const CHARACTERS_URL = 'assets/models/characters.glb';
@@ -71,6 +72,29 @@ export function cloneCharacter(node: CharacterNode): THREE.Object3D {
   copy.quaternion.identity();
   copy.scale.set(1, 1, 1);
   return copy;
+}
+
+/**
+ * One first-person arm (characters.glb CHR_fp_arm_<side>, a plain mesh) re-rooted at its ANCHOR_fp_hand_<side>: the
+ * returned group's origin and axes are the held item's grip frame (+Z item forward, +Y up), so it sits on an item
+ * seated at its grip (cloneHeld) with an identity transform; its ANCHOR_fp_hand_<side> stays inside, at that origin. Geometry
+ * is shared; materials are the GLB's (callers clone).
+ */
+export function cloneFpArm(side: 'L' | 'R'): THREE.Group {
+  if (!characters) throw new Error('avatar assets not loaded (call HumanoidView.load first)');
+  const src = findByOriginalName(characters.scene, `CHR_fp_arm_${side}`);
+  if (!src) throw new Error(`characters.glb has no node CHR_fp_arm_${side}`);
+  const arm = src.clone(true);
+  const anchor = findByOriginalName(arm, `ANCHOR_fp_hand_${side}`);
+  if (!anchor) throw new Error(`characters.glb CHR_fp_arm_${side} has no ANCHOR_fp_hand_${side}`);
+  anchor.updateMatrix();
+  const inv = anchor.matrix.clone().invert();
+  arm.matrixAutoUpdate = true;
+  inv.decompose(arm.position, arm.quaternion, arm.scale);
+  const g = new THREE.Group();
+  g.name = `fp_arm_${side}`;
+  g.add(arm);
+  return g;
 }
 
 export function heldSource(): 'glb' | 'placeholder' | 'not-loaded' {

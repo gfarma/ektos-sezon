@@ -148,7 +148,13 @@ describe('profile and progress', () => {
       expect(isAvailable('monsters', m)).toBe(false);
       expect(buyUnlock('monsters', m)).toEqual({ ok: false, reason: 'unavailable' });
     }
-    expect(buyUnlock('floors', 'rooms')).toEqual({ ok: false, reason: 'unavailable' });
+    // every floor: buyable exactly when floors.json makes it available (the level workstream flips them as they land)
+    for (const f of FLOORS) {
+      if (f.cost === 0 || f.requiresAllNotes) continue;
+      const r = buyUnlock('floors', f.id);
+      if (isAvailable('floors', f.id)) expect(r.ok, f.id).toBe(true);
+      else expect(r, f.id).toEqual({ ok: false, reason: 'unavailable' });
+    }
     for (const g of GEAR) {
       const applied = Object.keys(g.effects).every((e) => UNLOCKS.availability.effectsApplied.includes(e));
       expect(isAvailable('gear', g.id), g.id).toBe(applied);
@@ -190,7 +196,9 @@ describe('gear effects', () => {
         expect(targets.length, k).toBeGreaterThan(0);
         for (const path of targets) {
           const v = path.split('.').reduce<unknown>((o, key) => (o as Record<string, unknown>)?.[key], tuning);
-          expect(typeof v, path).toBe('number');
+          // a number, or a list of numbers (revive.hitsPerDown: hits per down, scaled element by element)
+          const ok = typeof v === 'number' || (Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'number'));
+          expect(ok, path).toBe(true);
         }
       }
     }

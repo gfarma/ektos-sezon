@@ -1,15 +1,18 @@
 // characters.glb contract (owner: characters), read back with @gltf-transform (not the tool that wrote it):
-// - CHR_survivor / CHR_clerk each have ONE skin with exactly the 22 bone names (SPEC "Names");
+// - CHR_survivor / CHR_clerk / CHR_pool_lady / CHR_mannequin each have ONE skin with exactly the 22 bone names;
 // - every skinned vertex's weights sum to 1 (±0.01);
 // - skeleton height measured on the joints (head joint + rig.json headLength along its own +Y) = tuning.player.height
-//   (survivor) / monsters.json clerk.height (clerk), ±2 mm;
+//   (survivor) / monsters.json <kind>.height (clerk, pool_lady, mannequins), ±2 mm;
 // - rest pose: lowest vertex on the floor (|y| < 0.5 mm), nothing taller than height + 3 cm (hair). Positions are
 //   skinned the way a renderer does it (joint world matrix x inverse bind matrix, weighted), so a moved armature node,
 //   joint or bind matrix is seen; skinned mesh nodes must carry an identity transform (glTF ignores it for skinned
 //   meshes, but the runtime's bounding spheres and rest-vertex caches assume mesh space = character space);
-// - triangle budgets (survivor 8k, clerk 9k);
+// - triangle budgets (survivor 8k, clerk 9k, pool lady 9k, mannequin 6k, first-person arms 3k);
 // - every unlocks.json partNames entry exists as CHR_survivor_part_<name>; every outfit colour slot exists as a
-//   survivor material M_<slot> (Blender's '.001' suffix ignored); both clerk face meshes exist.
+//   survivor material M_<slot> (Blender's '.001' suffix ignored); the normal and wrong face meshes of the clerk and the
+//   survivor (the Guest in 214 wears it) exist;
+// - every monsters.json model resolves (anim.json monsterViews.modelAlias) to a characters.glb node with a presenter;
+// - first-person arms: CHR_fp_arm_R / _L are plain meshes (no skin) with an ANCHOR_fp_hand_<side> child each.
 import { readFileSync } from 'node:fs';
 import { NodeIO } from '@gltf-transform/core';
 
@@ -20,7 +23,9 @@ export const BONES = [
   'root', 'pelvis', 'spine', 'chest', 'neck', 'head', 'shoulder_L', 'shoulder_R', 'upperarm_L', 'upperarm_R',
   'forearm_L', 'forearm_R', 'hand_L', 'hand_R', 'thigh_L', 'thigh_R', 'shin_L', 'shin_R', 'foot_L', 'foot_R', 'toe_L', 'toe_R',
 ];
-const BUDGET = { CHR_survivor: 8000, CHR_clerk: 9000 };
+const BUDGET = { CHR_survivor: 8000, CHR_clerk: 9000, CHR_pool_lady: 9000, CHR_mannequin: 6000 };
+const FP_BUDGET = 3000;
+const FACES = { CHR_clerk: ['CHR_clerk_face_normal', 'CHR_clerk_face_wrong'], CHR_survivor: ['CHR_survivor_face_normal', 'CHR_survivor_face_wrong'] };
 const json = (p) => JSON.parse(readFileSync(p, 'utf8'));
 
 function descendants(n, out = []) {
@@ -104,6 +109,8 @@ export function check(doc, cfg) {
   const want = [
     { node: 'CHR_survivor', key: 'survivor', height: cfg.tuning.player.height },
     { node: 'CHR_clerk', key: 'clerk', height: cfg.monsters.clerk.height },
+    { node: 'CHR_pool_lady', key: 'lady', height: cfg.monsters.pool_lady.height },
+    { node: 'CHR_mannequin', key: 'mannequin', height: cfg.monsters.mannequins.height },
   ];
   const reports = [];
   for (const c of want) {
@@ -136,18 +143,49 @@ export function check(doc, cfg) {
       if (!surv.mats.includes(`M_${s}`)) violations.push(`CHR_survivor: no material M_${s} for outfit colour '${s}'`);
     }
   }
-  const clerk = reports.find((r) => r.node === 'CHR_clerk');
-  if (clerk) for (const f of ['CHR_clerk_face_normal', 'CHR_clerk_face_wrong']) {
-    checked++;
-    if (!clerk.meshes.includes(f)) violations.push(`CHR_clerk: ${f} missing`);
+  for (const [node, faces] of Object.entries(FACES)) {
+    const r = reports.find((x) => x.node === node);
+    if (r) for (const f of faces) {
+      checked++;
+      if (!r.meshes.includes(f)) violations.push(`${node}: ${f} missing`);
+    }
   }
-  return { checked, violations, reports };
+  // monsters.json models -> characters.glb nodes with a presenter (anim.json monsterViews)
+  const nodes = doc.getRoot().listNodes();
+  const has = (n) => nodes.some((x) => x.getName() === n);
+  const mv = cfg.anim.monsterViews;
+  for (const [kind, def] of Object.entries(cfg.monsters)) {
+    if (!def || typeof def !== 'object' || !def.model) continue;
+    checked++;
+    const node = mv.modelAlias[def.model] ?? def.model;
+    if (!has(node)) violations.push(`monsters.json ${kind}.model ${def.model} -> ${node}: no such node in characters.glb`);
+    else if (!mv.byModel[node]) violations.push(`monsters.json ${kind}.model ${node}: no presenter in anim.json monsterViews.byModel`);
+  }
+  // first-person arms
+  let fpTris = 0;
+  for (const side of ['R', 'L']) {
+    const arm = nodes.find((x) => x.getName() === `CHR_fp_arm_${side}`);
+    checked++;
+    if (!arm) { violations.push(`CHR_fp_arm_${side} missing`); continue; }
+    checked++;
+    if (arm.getSkin() || descendants(arm).some((d) => d.getSkin())) violations.push(`CHR_fp_arm_${side} is skinned (must be a plain mesh)`);
+    checked++;
+    if (!arm.listChildren().some((c) => c.getName() === `ANCHOR_fp_hand_${side}`)) violations.push(`CHR_fp_arm_${side}: no ANCHOR_fp_hand_${side} child`);
+    for (const n of [arm, ...descendants(arm)]) {
+      const m = n.getMesh();
+      if (m) for (const prim of m.listPrimitives()) { const idx = prim.getIndices(); fpTris += (idx ? idx.getCount() : prim.getAttribute('POSITION').getCount()) / 3; }
+    }
+  }
+  checked++;
+  if (fpTris > FP_BUDGET) violations.push(`first-person arms ${fpTris} triangles > ${FP_BUDGET}`);
+  return { checked, violations, reports, fpTris };
 }
 
 export function configs() {
   return {
     tuning: json('src/config/tuning.json'), monsters: json('src/config/monsters.json'),
     unlocks: json('src/config/unlocks.json'), rig: json('src/client/avatar/rig.json'),
+    anim: json('src/client/avatar/anim.json'),
   };
 }
 
@@ -159,8 +197,9 @@ export async function run() {
 
 /**
  * Planted: a vertex 5 cm under the floor, a renamed joint, a broken weight, a missing part, the survivor's armature
- * node lowered 5 cm (only visible through the joint matrices), a moved skinned mesh node, a suffixed material name.
- * Must report all.
+ * node lowered 5 cm (only visible through the joint matrices), a moved skinned mesh node, a suffixed material name,
+ * the survivor's wrong face missing, the lady's head joint 4 cm high, a first-person anchor renamed, a monster model
+ * that resolves to nothing. Must report all.
  */
 export async function selftest() {
   const io = new NodeIO();
@@ -182,5 +221,14 @@ export async function selftest() {
   root.listNodes().find((n) => n.getName() === 'CHR_clerk_face_normal')?.setTranslation([0, 0.02, 0]);
   const m0 = sk.getMesh().listPrimitives()[0].getMaterial();
   m0?.setName(`${m0.getName()}.001`);
-  return check(doc, configs());
+  // wave 2: the Guest's camcorder face gone, the lady's head joint moved up 4 cm (skeleton height), a first-person
+  // anchor renamed, and a monster model pointing at a node that does not exist
+  root.listNodes().find((n) => n.getName() === 'CHR_survivor_face_wrong')?.setName('CHR_survivor_face_gone');
+  const lady = root.listNodes().find((n) => n.getName() === 'CHR_pool_lady');
+  const ladyHead = lady && descendants(lady).find((n) => n.getName() === 'head');
+  if (ladyHead) { const h = ladyHead.getTranslation(); ladyHead.setTranslation([h[0], h[1] + 0.04, h[2]]); }
+  root.listNodes().find((n) => n.getName() === 'ANCHOR_fp_hand_L')?.setName('ANCHOR_fp_hand_left');
+  const cfg = configs();
+  cfg.monsters = { ...cfg.monsters, pool_lady: { ...cfg.monsters.pool_lady, model: 'CHR_pool_lady_gone' } };
+  return check(doc, cfg);
 }

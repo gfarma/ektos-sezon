@@ -243,7 +243,8 @@ export function pauseScreen(h: PauseHandlers, m: PauseModel): Screen {
   const resume = item(t('ui.pause.resume'), () => h.resume());
   const box = el('div.es-pause', null,
     el('h1.es-h1', { text: t('ui.pause.title') }),
-    m.solo ? null : el('p.es-lede', { text: t('ui.pause.live') }),
+    // solo: the client stopped the Sim (session.setPaused); together: the round goes on without you
+    el('p', { class: `es-lede es-pause-state${m.solo ? ' is-paused' : ' is-live'}`, text: t(m.solo ? 'ui.pause.solo' : 'ui.pause.live') }),
     el('ul.es-ledger', null, resume, item(t('ui.pause.settings'), () => h.settings()), el('li', null, leave)),
     warn);
   return { el: screen(box, { veil: true, scan: false }), focus: resume.firstElementChild as HTMLElement };
@@ -269,7 +270,8 @@ export function errorScreen(key: string, h: ErrorHandlers, params: Record<string
 
 // ───────────────────────────── credits ─────────────────────────────
 
-export function creditsScreen(h: BackHandler, assetRows?: readonly LicenceRow[]): Screen {
+/** backLabel: the leave button's text (default "Back"; after the ending "Continue"). */
+export function creditsScreen(h: BackHandler, assetRows?: readonly LicenceRow[], backLabel?: string): Screen {
   const soft = el('ul', null, ...CREDITS.software.map((s) => el('li', null,
     el('a', { href: s.url, target: '_blank', rel: 'noopener noreferrer', text: s.name }), el('span.es-lic', { text: s.licence }))),
   ...CREDITS.tools.map((name) => el('li', { text: name })));
@@ -291,6 +293,6 @@ export function creditsScreen(h: BackHandler, assetRows?: readonly LicenceRow[])
   const right = el('section.es-scroll', null,
     el('h2.es-h2', { text: t('ui.credits.assets') }), assets,
     el('h2.es-h2', { text: t('ui.credits.ccby') }), ccby);
-  const back = backButton(() => h.back());
+  const back = backLabel ? button(backLabel, () => h.back(), 'is-primary') : backButton(() => h.back());
   return { el: screen(page({ title: t('ui.credits.title'), body: el('div.es-credits', null, left, right), foot: [back] })), focus: back, onEsc: () => h.back() };
 }

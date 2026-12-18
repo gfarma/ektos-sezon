@@ -6,7 +6,7 @@ import type { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
 import materialsJson from '../config/materials.json';
 import { QUALITY } from '../core/config';
 import type { QualityPreset } from '../core/config';
-import { applyAO, getMaterial, getMaterialWithAO, initMaterials, materialDef, materialIds, preloadMaterials } from './materials';
+import { applyAO, getMaterial, getMaterialWithAO, initMaterials, materialDef, materialIds, preloadMaterials, updateMaterials } from './materials';
 
 const requested: string[] = [];
 const fakeLoader = {
@@ -106,5 +106,76 @@ describe('materials', () => {
     expect(p.aoMap?.channel).toBe(0);
     expect(p.aoMapIntensity).toBeCloseTo(0.5);
     expect(own).toBeInstanceOf(THREE.MeshStandardMaterial);
+  });
+
+  it('a normal-only material (pool_water) loads only its normal map and keeps its scalar colour/roughness', async () => {
+    const def = materialDef('pool_water')!;
+    expect(def.maps && Object.keys(def.maps)).toEqual(['normal']);
+    await preloadMaterials(['pool_water'], medium); // (first test already started it; URLs are requested once per file)
+    const asked = requested.filter((u) => u.includes('/pool_water/'));
+    expect(asked.length).toBe(1);
+    expect(asked[0].endsWith('pool_water/normal.ktx2')).toBe(true);
+    const m = getMaterial('pool_water', medium);
+    expect(m.normalMap).not.toBeNull();
+    expect(m.map).toBeNull();
+    expect(m.roughnessMap).toBeNull();
+    expect('#' + m.color.getHexString()).toBe(def.color.toLowerCase());
+    expect(m.roughness).toBeCloseTo(def.roughness);
+    expect(m.transparent).toBe(def.transparent === true);
+  });
+
+  it('updateMaterials scrolls by metres/second over tiling, absolute in time, wrapping at one repeat', async () => {
+    const def = materialDef('pool_water')!;
+    const [su, sv] = def.scroll!;
+    const t = def.tiling as number;
+    await preloadMaterials(['pool_water', 'concrete'], medium);
+    updateMaterials(3);
+    const n = getMaterial('pool_water', medium).normalMap!;
+    expect(n.offset.x).toBeCloseTo(((su * 3) / t) % 1, 6);
+    expect(n.offset.y).toBeCloseTo(((sv * 3) / t) % 1, 6);
+    updateMaterials(3); // absolute: same time, same phase
+    expect(n.offset.x).toBeCloseTo(((su * 3) / t) % 1, 6);
+    updateMaterials(1e5);
+    expect(Math.abs(n.offset.x)).toBeLessThan(1);
+    expect(getMaterial('concrete', medium).map!.offset.x).toBe(0); // no scroll field: untouched
+  });
+
+  it('macro variation: define exactly when textureSize >= macro.minTextureSize, uniform per material, one program key per family', async () => {
+    await preloadMaterials(['carpet_hotel', 'terrazzo'], medium);
+    const a = getMaterial('carpet_hotel', medium), b = getMaterial('terrazzo', medium);
+    const minSize = (materialsJson as unknown as { macro: { minTextureSize: number } }).macro.minTextureSize;
+    const sizeOf = (q: QualityPreset): number => (q.textureSize <= 512 ? 512 : 1024);
+    expect(a.defines?.ES_MACRO !== undefined).toBe(sizeOf(medium) >= minSize);
+    expect(getMaterial('carpet_hotel', low).defines?.ES_MACRO !== undefined).toBe(sizeOf(low) >= minSize);
+    expect(a.defines?.ES_MACRO).toBe(''); // the current config enables it at Medium (and Low)
+    expect(a.customProgramCacheKey()).toBe(b.customProgramCacheKey());
+    const shader = {
+      fragmentShader: THREE.ShaderLib.physical.fragmentShader,
+      vertexShader: THREE.ShaderLib.physical.vertexShader,
+      uniforms: {},
+    } as unknown as THREE.WebGLProgramParametersWithUniforms;
+    a.onBeforeCompile(shader, {} as THREE.WebGLRenderer);
+    // Every hook must land (fails if three renames a chunk).
+    expect(shader.vertexShader).toContain('vEsWorld = ( modelMatrix * esWorld ).xyz;');
+    expect(shader.fragmentShader).toContain('uniform vec4 esMacro;');
+    expect(shader.fragmentShader).toContain('diffuseColor.rgb *= 1.0 + esMacro.y');
+    expect(shader.fragmentShader).toContain('diffuseColor.rgb *= 1.0 - esMacro.y * esM;');
+    expect(shader.fragmentShader).toContain('roughnessFactor = clamp( roughnessFactor * esMacroR, 0.0, 1.0 );');
+    expect(shader.fragmentShader).not.toContain('reflectedLight.directDiffuse *= esAO;'); // base material: no direct AO
+    const u = (shader.uniforms as Record<string, { value: THREE.Vector4 }>).esMacro.value;
+    const macro = materialDef('carpet_hotel')!.macro;
+    if (macro) {
+      expect(u.x).toBeCloseTo(1 / macro[0]);
+      expect(u.y).toBeCloseTo(macro[1]);
+      expect(u.z).toBeCloseTo(macro[2]);
+      expect(u.w).toBeCloseTo(macro[3] ?? 0);
+    } else expect(u.y + u.z).toBe(0);
+    // patch form (4th value) reaches the uniform too
+    const wet = materialDef('concrete_wet')!.macro!;
+    expect(wet.length).toBe(4);
+    await preloadMaterials(['concrete_wet'], medium);
+    const sh2 = { fragmentShader: THREE.ShaderLib.physical.fragmentShader, vertexShader: THREE.ShaderLib.physical.vertexShader, uniforms: {} } as unknown as THREE.WebGLProgramParametersWithUniforms;
+    getMaterial('concrete_wet', medium).onBeforeCompile(sh2, {} as THREE.WebGLRenderer);
+    expect((sh2.uniforms as Record<string, { value: THREE.Vector4 }>).esMacro.value.w).toBeCloseTo(wet[3]);
   });
 });

@@ -101,7 +101,12 @@ export function check(d) {
       key(`ui.effect.${eff}`, `gear effect ${eff}`);
       const targets = u.effectTargets[eff];
       if (!targets?.length) v.push(`unlocks.json: effect ${eff} has no effectTargets`);
-      for (const p of targets ?? []) { checked++; if (typeof at(d.tuning, p) !== 'number') v.push(`unlocks.json effectTargets ${eff}: tuning.${p} is not a number`); }
+      for (const p of targets ?? []) {
+        checked++;
+        const x = at(d.tuning, p);
+        const ok = typeof x === 'number' || (Array.isArray(x) && x.length > 0 && x.every((n) => typeof n === 'number'));
+        if (!ok) v.push(`unlocks.json effectTargets ${eff}: tuning.${p} is not a number or a number array`);
+      }
     }
   }
   if (!(Number.isInteger(u.gearSlots) && u.gearSlots > 0)) v.push('unlocks.json: gearSlots must be a positive integer');

@@ -1,0 +1,17 @@
+asset: ambientcg:Tiles020
+page: https://ambientcg.com/a/Tiles020
+download: https://ambientcg.com/get?file=Tiles020_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: pool_tile
+maps: color, normal, orm
+process: {"modulate":{"saturation":0.72,"brightness":0.9},"stains":{"seed":5,"cells":4,"coverage":0.18,"strength":0.25,"color":"#5a6a50","rim":0.12}}
+orm_sources: ao=white roughness=map metalness=white(scalar decides)
+hash: dce22de67ba08049
+file: color.ktx2 180308
+file: normal.ktx2 514144
+file: orm.ktx2 166195
+file: color_512.ktx2 63439
+file: normal_512.ktx2 158593
+file: orm_512.ktx2 51669

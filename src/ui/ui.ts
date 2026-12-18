@@ -10,13 +10,18 @@ import { el } from './dom';
 import { Hud } from './hud';
 import { CamHud, PingWheel, Scoreboard, Toasts } from './overlays';
 import { keyLabel } from './format';
+import { hasString, t } from '../core/strings';
 import { loadSettings, onSaved } from '../persist/store';
+import { abilityReaches } from './catalog';
 import type {
-  ArchiveModel, BackHandler, BrightnessHandlers, CamHudModel, DebriefHandlers, DebriefModel, ErrorHandlers, HudModel,
-  JoinHandlers, LobbyHandlers, LobbyModel, MainMenuHandlers, MainMenuModel, PauseHandlers, PauseModel, PingWheelModel,
-  ProfileHandlers, ProfileModel, ScoreboardModel, ScreenId, SettingsHandlers, SettingsModel, ToastKind, UnlocksHandlers,
-  UnlocksModel,
+  AbilityHitAt, ArchiveModel, BackHandler, BrightnessHandlers, CamHudModel, DebriefHandlers, DebriefModel, EndingHandlers, ErrorHandlers,
+  HudModel, JoinHandlers, LobbyHandlers, LobbyModel, MainMenuHandlers, MainMenuModel, NoteReaderHandlers, PauseHandlers,
+  PauseModel, PingWheelModel, ProfileHandlers, ProfileModel, ScoreboardModel, ScreenId, SettingsHandlers, SettingsModel,
+  ToastKind, UnlocksHandlers, UnlocksModel,
 } from './models';
+import { NoteReader } from './reader';
+import { EndingScreen, endingLines } from './screens/ending';
+import UI_CFG from './ui.json';
 import { scrollHint, type Screen } from './screens/common';
 import type { LicenceRow } from './licenses';
 import {
@@ -56,17 +61,25 @@ export class UI {
   private board: Scoreboard | null = null;
   private toasts = new Toasts();
   private bindings = loadSettings().bindings;
+  private reader: NoteReader;
   private offSaved: () => void;
   private onKey = (e: KeyboardEvent) => {
-    if (e.code !== 'Escape' || this.capturingInput || !this.current?.s.onEsc) return;
+    if (this.capturingInput || !this.current) return;
+    const s = this.current.s;
+    if (e.code !== 'Escape') { s.onKey?.(e); return; }
+    if (!s.onEsc) return;
     e.preventDefault();
     e.stopImmediatePropagation();
-    this.current.s.onEsc();
+    s.onEsc();
   };
 
   constructor(parent: HTMLElement = document.body) {
     this.root = el('div.es-root', { 'data-es-ui': '1' }, this.hudLayer, this.camLayer, this.screenLayer, this.overlayLayer, this.toastLayer);
     this.toastLayer.append(this.toasts.el);
+    // the note reader closes on the keys bound to ui.json note.closeKeys actions (use, menu) and on clicks
+    this.reader = new NoteReader(() => UI_CFG.note.closeKeys.flatMap((a) => this.bindings[a] ?? []));
+    this.reader.keyName = () => this.key('use');
+    this.overlayLayer.append(this.reader.el);
     parent.append(this.root);
     addEventListener('keydown', this.onKey, true);
     this.offSaved = onSaved('settings', (s) => { this.bindings = s.bindings; });
@@ -177,8 +190,10 @@ export class UI {
     s.update(f01, labelKey);
   }
 
+  /** In solo the client also pauses the Sim (session.setPaused); the screen says which of the two it is. */
   pause(h: PauseHandlers | null, model: PauseModel = { solo: false, host: false }): void {
     if (!h) { if (this.current?.id === 'pause') this.closeScreen(); return; }
+    this.reader.close(); // a menu over the round puts the note down
     this.open('pause', pauseScreen(h, model));
   }
 
@@ -188,9 +203,40 @@ export class UI {
     return this.open('debrief', new DebriefScreen(model, h)).reel;
   }
 
-  /** Highlight the clip the reel is playing. */
-  debriefClip(index: number): void {
-    if (this.current?.id === 'debrief') (this.current.s as DebriefScreen).setClip(index);
+  /**
+   * The clip the reel is playing (index into DebriefModel.clips) and how far into it (0..1): caption
+   * "Shot 2/5 · name · 02:14 · points", the progress strip and the clip index follow. Call it every frame while a
+   * clip plays (only visible changes touch the DOM). -1 = not started yet ("the tape rewinds").
+   */
+  debriefClip(index: number, progress01 = 0): void {
+    if (this.current?.id === 'debrief') (this.current.s as DebriefScreen).setClip(index, progress01);
+  }
+
+  /**
+   * The clips the reel really plays, in order (indices into DebriefModel.clips), e.g. replay/reel reelClips(...)
+   * .map((c) => c.index): "Shot n/total", the strip and the clip index numbers then count only those. Call it once
+   * the reel exists (before or while it plays). Without it every listed clip is assumed to play, in list order.
+   */
+  debriefPlaylist(indices: readonly number[] | null): void {
+    if (this.current?.id === 'debrief') (this.current.s as DebriefScreen).setPlaylist(indices);
+  }
+
+  /**
+   * The reel finished (or was skipped to the end): full strip, "end of tape", no skip button. A looping reel never
+   * finishes: it keeps calling debriefClip(), the strip starts over when it comes back to the first clip, and the
+   * skip button stays (it moves on to the next clip, wrapping to the first).
+   */
+  debriefReelDone(): void {
+    if (this.current?.id === 'debrief') (this.current.s as DebriefScreen).done();
+  }
+
+  /**
+   * The true ending: the finale.ending lines one by one (slow fades, white on black), the title card, then the
+   * credits; h.done() when the credits are left. opts are for the sandbox and tests (other lines, faster clock).
+   */
+  ending(h: EndingHandlers, opts: { lines?: readonly string[]; timeScale?: number } = {}): void {
+    this.clear();
+    this.open('ending', new EndingScreen(opts.lines ?? endingLines(), () => this.credits({ back: () => h.done() }, undefined, t('ui.ending.continue')), opts.timeScale ?? 1));
   }
 
   unlocks(model: UnlocksModel, h: UnlocksHandlers): void { this.open('unlocks', new UnlocksScreen(model, h)); }
@@ -198,16 +244,22 @@ export class UI {
   archive(model: ArchiveModel, h: BackHandler): void { this.open('archive', new ArchiveScreen(model, h)); }
 
   /** assets: licence rows to list (default: docs/licenses/*.md parsed at build time; the sandbox passes fixtures) */
-  credits(h: BackHandler, assets?: readonly LicenceRow[]): void { this.open('credits', creditsScreen(h, assets)); }
+  credits(h: BackHandler, assets?: readonly LicenceRow[], backLabel?: string): void { this.open('credits', creditsScreen(h, assets, backLabel)); }
 
   /** key: a NetErrorCode ('ice_failed') or a strings key ('err.ice_failed'); unknown codes show err.unknown. */
   error(key: string, h: ErrorHandlers, params?: Record<string, string | number>): void { this.open('error', errorScreen(key, h, params)); }
 
   // ───────────── in round ─────────────
 
-  /** Every frame. null hides the HUD. */
+  /** Every frame. null hides the HUD (and puts down a note being read). */
   hud(model: HudModel | null): void {
-    if (!model) { if (this.hudView) { this.hudView.el.remove(); this.hudView = null; } return; }
+    if (!model) {
+      this.reader.close();
+      if (this.hudView) { this.hudView.dispose(); this.hudView.el.remove(); this.hudView = null; }
+      return;
+    }
+    // downed, caught, out: the paper drops (the catch is its own moment)
+    if (model.life !== 'alive' && this.reader.open) this.reader.close();
     if (!this.hudView) {
       this.hudView = new Hud();
       this.hudView.pingKey = () => this.key('ping');
@@ -247,8 +299,38 @@ export class UI {
 
   toast(text: string, kind: ToastKind = 'info'): void { this.toasts.add(text, kind); }
 
+  /**
+   * Survivors: a monster player used an ability (GameEvent 'ability' that is not ours). Shows a short line over the
+   * view from strings ui.hunt.hit.<id> only when it reached this player (ui.json hunt.hitReach): the bell for
+   * everyone; cut_lights / slam_door only within their reach of at.pos (the event's pos) from at.listener (where
+   * this player's view is: the body, or the followed player when spectating). Without both positions a ranged
+   * ability shows nothing. Abilities without a line (lunge, grab, the deceptive ones) never show one.
+   * Returns whether a line was shown.
+   */
+  abilityHit(id: string, at?: AbilityHitAt): boolean {
+    const key = `ui.hunt.hit.${id}`;
+    if (!this.hudView || !hasString(key) || !abilityReaches(id, at)) return false;
+    this.hudView.strike(t(key));
+    return true;
+  }
+
+  /**
+   * A story note picked up in the round (id from notes.el.json), held up over the view without pausing anything.
+   * Closes on the 'use' key, Esc, a click, pause(), a non-alive HUD, or readNote(null). Shows the Archive count
+   * (stored notes + this one) and, when this note completes the Archive, that the finale is open. A note already
+   * up is put down first (its closed() fires). Returns false for an unknown id (nothing shown).
+   */
+  readNote(id: string | null, h?: NoteReaderHandlers): boolean {
+    if (!id) { this.reader.close(); return false; }
+    return this.reader.show(id, h);
+  }
+
+  /** id of the note being read, or null */
+  get noteOpen(): string | null { return this.reader.open; }
+
   /** Everything off: screen, HUD, OSD, overlays, toasts. */
   clear(): void {
+    this.reader.close();
     this.closeScreen();
     this.promptText = null; // a new HUD must not show an old round's prompt
     this.hud(null); this.camHud(null); this.pingWheel(null); this.scoreboard(null);
@@ -257,6 +339,7 @@ export class UI {
 
   dispose(): void {
     this.clear();
+    this.reader.dispose();
     removeEventListener('keydown', this.onKey, true);
     this.offSaved();
     this.root.remove();

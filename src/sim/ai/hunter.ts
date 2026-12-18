@@ -90,12 +90,16 @@ export class HunterBrain implements MonsterBrain {
   protected openT = 0;
   protected controlledMoving = false;
   protected controlledRunning = false;
+  protected controlledMoved = 0; // distance the monster player moved the body since the last update (wet prints)
+  protected halted = false;
+  protected printDist = 0;
+  protected printSide = 1;
 
   constructor(init: BrainInit) {
     this.id = init.id;
     this.kind = init.kind;
     this.cfg = monsterConfig(init.kind);
-    this.beh = hunterBehaviour(init.kind);
+    this.beh = this.behaviour(init.kind);
     this.rng = init.rng;
     this.pos = copy(init.pos);
     this.yaw = init.yaw;
@@ -105,8 +109,24 @@ export class HunterBrain implements MonsterBrain {
 
   // ───────────────────────────── public ─────────────────────────────
 
+  /** The behaviour numbers this brain runs on (monsters.json; brains built on the hunter may merge defaults). */
+  protected behaviour(kind: MonsterKind): HunterBehaviour { return hunterBehaviour(kind); }
+
   hearingMult(w: AIWorld): number {
     return this.cfg.senses.hearing * this.aggression(w);
+  }
+
+  start(_w: AIWorld): void { /* nothing to choose at round start */ }
+  frozen(): boolean { return false; }
+  halt(): void {
+    this.halted = true;
+    this.ai = 'dormant';
+    this.pose = 'still';
+    this.motion = 'move';
+    this.lungeT = 0;
+    this.movedLast = 0;
+    this.speedNow = 0;
+    this.path = [];
   }
 
   protected aggression(w: AIWorld): number { return w.solo ? this.beh.soloAggression : 1; }
@@ -123,7 +143,8 @@ export class HunterBrain implements MonsterBrain {
     this.twitchT -= dt;
     this.lookingAround = false;
     this.searchPose = false;
-    if (this.controlledBy) return;
+    if (this.halted) return;
+    if (this.controlledBy) { this.controlledPrints(w); return; }
     if (w.phase === 'arrival' || w.phase === 'lobby' || w.phase === 'loading') {
       this.ai = 'dormant';
       this.pose = 'still';
@@ -135,7 +156,7 @@ export class HunterBrain implements MonsterBrain {
     const survivors = w.survivors();
     this.sense(w, dt, survivors, heard);
 
-    if (w.closing && this.ai !== 'catch' && this.ai !== 'drag') this.relentlessTarget(w, survivors);
+    if (w.relentless && this.ai !== 'catch' && this.ai !== 'drag') this.relentlessTarget(w, survivors);
 
     if (this.ai !== 'catch' && this.ai !== 'drag') this.reactToSenses(w, survivors, heard);
 
@@ -156,7 +177,7 @@ export class HunterBrain implements MonsterBrain {
   }
 
   onHideEnter(w: AIWorld, pid: PlayerId, hideId: EntityId): void {
-    if (this.sights[pid]?.visible || w.closing) this.sawEnter[hideId] = pid;
+    if (this.sights[pid]?.visible || w.relentless) this.sawEnter[hideId] = pid;
   }
 
   onHideExit(_pid: PlayerId, hideId: EntityId): void { delete this.sawEnter[hideId]; }
@@ -169,15 +190,37 @@ export class HunterBrain implements MonsterBrain {
     for (const k of Object.keys(this.sawEnter)) if (this.sawEnter[k] === pid) delete this.sawEnter[k];
   }
 
-  setControlled(pos: Vec3, yaw: number, pitch: number, moving: boolean, running: boolean): void {
+  setControlled(pos: Vec3, yaw: number, pitch: number, moving: boolean, running: boolean, lunging: boolean): void {
+    this.controlledMoved += dist2(this.pos, pos);
     this.pos = copy(pos);
     this.yaw = yaw;
     this.headWorld = yaw;
     this.headPitch = pitch;
     this.controlledMoving = moving;
     this.controlledRunning = running;
-    this.pose = moving ? (running ? 'run' : 'walk') : 'still';
-    this.ai = 'chase';
+    this.pose = lunging ? 'lunge' : moving ? (running ? 'run' : 'walk') : 'still';
+    // What the survivors' music/tension reads: a running hunter is a chase, a walking one is looking around.
+    this.ai = running || lunging ? 'chase' : moving ? 'investigate' : 'patrol';
+  }
+
+  /** Wet prints for a body the monster player walks (the AI's own walking leaves them in moveTo). */
+  protected controlledPrints(w: AIWorld): void {
+    const moved = this.controlledMoved;
+    this.controlledMoved = 0;
+    if (moved > 0) this.leavePrints(w, moved);
+  }
+
+  /** behaviour.wetFootprints: a 'wet_print' every ai.wetPrintSpacingM walked, alternating feet. */
+  protected leavePrints(w: AIWorld, moved: number): void {
+    if (!this.cfg.behaviour.wetFootprints) return;
+    this.printDist += moved;
+    while (this.printDist >= AI.wetPrintSpacingM) {
+      this.printDist -= AI.wetPrintSpacingM;
+      this.printSide = -this.printSide;
+      const r = { x: Math.cos(this.yaw), z: -Math.sin(this.yaw) }; // right of the facing (geom.right)
+      const at = { x: this.pos.x + r.x * AI.wetPrintSideM * this.printSide, y: 0, z: this.pos.z + r.z * AI.wetPrintSideM * this.printSide };
+      w.footprint(this.id, at, this.yaw, this.printSide);
+    }
   }
 
   snapshot(): MonsterSnap {
@@ -726,6 +769,10 @@ export class HunterBrain implements MonsterBrain {
       if (d.open) continue;
       if (dist2(this.pos, d.def.pos) > AI.doorDetectM + AI.doorScanExtraM) continue;
       if (segmentsCross2D(this.pos, probe, d.a, d.b) || (segmentsCross2D(this.pos, ahead, d.a, d.b) && dist2(this.pos, d.def.pos) <= AI.doorDetectM)) return d;
+      // Standing still next to a door beside the way ahead: open it (the crossing test can miss a leaf at an angle).
+      // Not a locked one it cannot open: the nav path never leads through it, and returning it would only block the
+      // body where it stands (a Mannequin that stopped while watched next to a locked door never moved again).
+      if (d.locked && !this.allowLocked(w)) continue;
       if (dist2(this.pos, d.def.pos) <= AI.doorDetectM && pointSegDist2D(d.def.pos, this.pos, probe) <= AI.doorPathM && this.movedLast === 0) return d;
     }
     return null;
@@ -779,6 +826,7 @@ export class HunterBrain implements MonsterBrain {
     const moved = dist2(res.pos, this.pos);
     this.pos = { x: res.pos.x, y: Math.max(0, res.pos.y), z: res.pos.z };
     this.movedLast = moved;
+    if (moved > 0) this.leavePrints(w, moved);
     this.speedNow = dt > 0 ? moved / dt : 0;
     if (moved < step * AI.stuckMinFrac) this.stuckT += dt; else this.stuckT = 0;
     if (this.stuckT > AI.stuckS) {
@@ -793,7 +841,7 @@ export class HunterBrain implements MonsterBrain {
   // ───────────────────────────── motion style ─────────────────────────────
 
   protected updateMotion(w: AIWorld, dt: number, allowStill: boolean): void {
-    if (!allowStill || w.closing) { if (this.motion === 'still') this.motion = 'move'; return; }
+    if (!allowStill || w.relentless) { if (this.motion === 'still') this.motion = 'move'; return; }
     this.motionT -= dt;
     switch (this.motion) {
       case 'move':

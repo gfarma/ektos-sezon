@@ -1,0 +1,17 @@
+asset: ambientcg:Metal011
+page: https://ambientcg.com/a/Metal011
+download: https://ambientcg.com/get?file=Metal011_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: steel_kitchen
+maps: color, normal, orm
+process: {}
+orm_sources: ao=white roughness=map metalness=map
+hash: edeed7f015354eca
+file: color.ktx2 171543
+file: normal.ktx2 275714
+file: orm.ktx2 141000
+file: color_512.ktx2 56276
+file: normal_512.ktx2 98590
+file: orm_512.ktx2 49252

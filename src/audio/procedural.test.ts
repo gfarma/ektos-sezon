@@ -56,7 +56,7 @@ describe('procedural generators', () => {
 
   it('ambience beds: rain and noise loops are finite, unit peak, seamless', () => {
     const rng = new Rng(5);
-    const rain = rainLoop(SR, bankJson.ambience.rain, () => rng.next());
+    const rain = rainLoop(SR, bankJson.ambience.beds.rain, () => rng.next());
     expect(peakOf(rain)).toBeCloseTo(1, 5);
     for (const k of ['white', 'pink', 'brown'] as const) {
       const x = noiseLoop(k, 2, SR, 0.2, () => rng.next());

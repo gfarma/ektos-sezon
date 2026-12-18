@@ -7,24 +7,26 @@ import type { LevelLayout } from '../level/layout';
 import type { ICollisionWorld, INavGrid } from '../level/api';
 import type {
   Action, AIMemory, ClipRef, DoorStateMsg, EntityId, FullState, GameEvent, Gait, Intent, ItemStateMsg, LightMode, LightStateMsg,
-  MonsterSnap, NoiseKind, ObjectiveState, PingKind, PlayerId, PlayerSnap, RoundOutcome, RoundPhase, RoundResult, RoundStart, SimHost,
-  Snapshot, Vec3,
+  MonsterSnap, NoiseKind, ObjectiveState, PingKind, PlayerId, PlayerSnap, RosterEntry, RoundOutcome, RoundPhase, RoundResult, RoundStart,
+  SimHost, Snapshot, Vec3,
 } from './types';
 import {
-  CAMCORDER, DIRECTOR, DOWNED_EYE_Y, OBJECTIVES, RULES, TUNING, monsterConfig, noiseRadius,
+  CAMCORDER, DIRECTOR, DOWNED_EYE_Y, HUNT, OBJECTIVES, RULES, SCORING, TUNING, gearMultipliers, huntAbilities, monsterConfig, noiseRadius,
 } from './params';
 import { clamp, copy, dist2, withY } from './geom';
 import {
-  emptyStats, makeDoor, type DoorRuntime, type HideRuntime, type ItemRuntime, type LightRuntime, type NoiseRec, type PlayerState,
+  emptyStats, gearMult, makeDoor, type DoorRuntime, type HideRuntime, type ItemRuntime, type LightRuntime, type NoiseRec, type PlayerState,
   type SimLevel,
 } from './state';
 import { propagate, type HearResult } from './noise';
 import { camView, camViewAny, losSlack, type CamPose } from './camview';
-import { chooseObjective, type ObjectiveRuntime, type ShotTarget } from './objective';
+import { chooseObjective, findShotTargets, type ObjectiveRuntime, type ShotTarget } from './objective';
 import { ClipRecorder, topClips } from './clips';
-import { createBrain } from './ai/brains';
+import { createBrain, spawnBodies, type MimicBrain } from './ai/brains';
 import type { AIWorld, HeardNoise, MonsterBrain, MonsterDebug, SurvivorView } from './ai/world';
 import { Director, type DirectorSurvivor, type DirectorWorld } from './director/director';
+import { HuntController, type HuntCtx } from './hunt';
+import { ReelRecorder } from './reel';
 
 export type { SimLevel } from './state';
 
@@ -38,9 +40,32 @@ export interface SimFlags {
   monsterYaw?: number;
   /** Tests: the monster ignores the shot-room patrol bias and director hints (guard scenarios). */
   monsterNoBias?: boolean;
+  /** Tests: spawn only this many bodies (a statue test with one Mannequin). */
+  monsterCount?: number;
+  /** Tests: monsters never catch (a bot can film them up close). */
+  noCatch?: boolean;
 }
 
 export interface SimOptions { start: RoundStart; host: SimHost; level?: SimLevel; flags?: SimFlags }
+
+/** Sim.test: tests and the e2e harness force rule outcomes. Each call is queued and applied at the start of the next
+ *  step(), through the same code paths as the real rule (events drain normally). */
+export interface SimTestApi {
+  /** The survivor goes down as if caught (caught + downed events; solo: the round ends). */
+  down(pid: PlayerId): void;
+  /** The survivor becomes a spectator (drops what it carries). */
+  spectator(pid: PlayerId): void;
+  /** The round ends now (outcome from the current state). */
+  end(): void;
+  /** Teleport a survivor (feet position); the player gets a 'correct'. */
+  move(pid: PlayerId, pos: Vec3): void;
+}
+
+/** Per-player points by part (they add up to stats.points before rounding). */
+export interface PointsBreakdown {
+  objectiveTeam: number; objectiveOwn: number; shotTeam: number; shotOwn: number; escape: number; allEscaped: number;
+  revives: number; clips: number; finale: number; total: number;
+}
 
 export type EventTarget = 'all' | 'hunter' | PlayerId;
 export interface OutEvent { to: EventTarget; ev: GameEvent }
@@ -60,6 +85,9 @@ export interface SimDebug {
   objective: { state: ObjectiveState; target: ShotTarget; activeUntil: number; hold: Record<PlayerId, number>; realItems: EntityId[] };
   clips: ClipRef[];
   lights: { on: number; flicker: number; dying: number; off: number };
+  hunt: { hunter: PlayerId | null; body: EntityId | null; abilities: string[]; cooldowns: Record<string, number>; budget: number; lunging: boolean } | null;
+  finale: { relentless: boolean; done: boolean };
+  reel: { frames: number; capacity: number };
 }
 
 const GAIT_RANK: Record<Gait, number> = { idle: 0, sneak: 1, walk: 2, run: 3 };
@@ -120,10 +148,33 @@ export class SimCore {
   private svCache: { tick: number; list: DirectorSurvivor[] } = { tick: -1, list: [] };
   private readonly playerList: PlayerState[] = []; // survivors in roster order (never removed: leavers become spectators)
   private readonly monsterIds = new Set<EntityId>();
-  private monsterIntentSeq = -Infinity;
   private readonly aiWorld: AIWorld;
   private readonly dirWorld: DirectorWorld;
   private readonly dt = 1 / TUNING.sim.hz;
+  private readonly rngHunt: Rng;
+  private readonly roster: RosterEntry[];
+  /** Hunt mode state: the hunter's move budget, last intent seq, lunge, 'frozen' correction sent. */
+  private readonly hunt = new HuntController();
+  private huntCtx: HuntCtx | null = null;
+  private hunterBudget = 0;
+  private hunterSeq = -Infinity;
+  private lungeUntil = -Infinity;
+  private hunterHeld = false;
+  /** Monster speeds measured over the last step (m/s), for 'monster_moving' shots and debug. */
+  private readonly monsterSpeed = new Map<EntityId, number>();
+  private readonly monsterPrev = new Map<EntityId, Vec3>();
+  /** The finale's exit item was picked up: the monster hunts relentlessly. */
+  private finaleRelentless = false;
+  private finaleDone = false;
+  private readonly testQueue: Array<() => void> = [];
+  private forcing = false;
+  /** M4: replay frames and events for the debrief reel. */
+  readonly reel: ReelRecorder;
+  /** Per-player points by part, set at round end. */
+  points: Record<PlayerId, PointsBreakdown> = {};
+  /** Gear actually applied per player (ids) and ignored (unknown / beyond gearSlots). */
+  readonly gearUsed: Record<PlayerId, { used: string[]; ignored: string[] }> = {};
+  readonly test: SimTestApi;
 
   constructor(opts: SimOptions) {
     if (!opts.level) throw new Error('SimCore needs a level (use Sim from sim/sim.ts for the real one)');
@@ -138,7 +189,10 @@ export class SimCore {
     const rngAI = root.fork('ai');
     const rngDir = root.fork('director');
     this.rngMisc = root.fork('misc');
-    const survivors = opts.start.roster.filter((r) => r.role === 'survivor');
+    this.rngHunt = root.fork('hunt');
+    const hunterEntry = opts.start.mode === 'hunt' ? opts.start.roster.find((r) => r.role === 'monster') : undefined;
+    const survivors = opts.start.roster.filter((r) => r.role === 'survivor' || (opts.start.mode !== 'hunt' && r.role === 'monster'));
+    this.roster = survivors.map((r) => ({ ...r, gear: (r.gear ?? []).slice() }));
     this.solo = opts.start.solo || survivors.length === 1;
     this.memory = sanitizeMemory(opts.host.loadAIMemory());
 
@@ -151,7 +205,7 @@ export class SimCore {
       this.collision.setDoorOpen(d.def.id, d.open);
       this.nav.setDoorState(d.def.id, d.open, d.locked);
     }
-    this.objective = chooseObjective({ layout: this.layout, nav: this.nav, collision: this.collision }, rngObj);
+    this.objective = chooseObjective({ layout: this.layout, nav: this.nav, collision: this.collision, floor: opts.start.floor, monster: opts.start.monster }, rngObj);
     const exitDoor = this.doorById.get(this.layout.exit.doorId);
     if (exitDoor && this.objective.state.exit.open) {
       exitDoor.locked = false; exitDoor.open = true;
@@ -179,24 +233,32 @@ export class SimCore {
     survivors.forEach((r, i) => {
       const sp = this.layout.spawn.players[i % Math.max(1, this.layout.spawn.players.length)] ?? this.nav.randomPoint(this.rngMisc);
       const p = newPlayer(r.id, r.name, i, sp, this.layout.spawn.yaw, Math.max(1, Math.round(RULES.speedWindowS / this.dt)));
+      const g = gearMultipliers(r.gear);
+      p.gear = g.mult;
+      this.gearUsed[r.id] = { used: g.used, ignored: g.ignored };
       this.players.set(r.id, p);
       this.playerList.push(p);
     });
-    const hunter = opts.start.mode === 'hunt' ? opts.start.roster.find((r) => r.role === 'monster') : undefined;
-    this.monsterPlayer = hunter?.id ?? null;
+    this.monsterPlayer = hunterEntry?.id ?? null;
 
-    const mc = monsterConfig(opts.start.monster);
-    for (let i = 0; i < Math.max(1, mc.count); i++) {
-      let pos = opts.flags?.monsterSpawn ?? this.layout.spawn.monster;
-      if (i > 0) pos = this.nav.randomPoint(this.rngMisc, (p) => dist2(p, this.layout.spawn.monster) <= DIRECTOR.ai.spawnSpreadM);
-      const brain = createBrain(opts.start.monster, { id: `m${i + 1}`, kind: opts.start.monster, pos: this.nav.nearestWalkable(pos), yaw: opts.flags?.monsterYaw ?? 0, rng: rngAI.fork(`m${i + 1}`) });
+    const spawns = spawnBodies({ layout: this.layout, nav: this.nav, collision: this.collision, rng: this.rngMisc, kind: opts.start.monster, first: opts.flags?.monsterSpawn })
+      .slice(0, Math.max(1, opts.flags?.monsterCount ?? Infinity));
+    spawns.forEach((pos, i) => {
+      const brain = createBrain(opts.start.monster, { id: `m${i + 1}`, kind: opts.start.monster, pos, yaw: opts.flags?.monsterYaw ?? 0, rng: rngAI.fork(`m${i + 1}`) });
       if (i === 0 && this.monsterPlayer) brain.controlledBy = this.monsterPlayer;
       this.monsters.push(brain);
       this.monsterIds.add(brain.id);
-    }
+      this.monsterPrev.set(brain.id, copy(brain.pos));
+      this.monsterSpeed.set(brain.id, 0);
+    });
     this.director = new Director({ rng: rngDir, solo: this.solo });
     this.aiWorld = this.makeAIWorld();
     this.dirWorld = this.makeDirectorWorld();
+    for (const m of this.monsters) m.start(this.aiWorld);
+    if (this.monsterPlayer) this.huntCtx = this.makeHuntCtx(this.monsterPlayer);
+    this.hunterBudget = this.hunterRate() * HUNT.moveBudgetStartS;
+    this.reel = new ReelRecorder(opts.start.durationSeconds + TUNING.round.closingSeconds);
+    this.test = this.makeTestApi();
     this.evalLit(true);
     this.emit({ e: 'phase', phase: 'arrival' });
   }
@@ -207,19 +269,68 @@ export class SimCore {
     if (this.ended) return;
     this.tick++;
     this.time += dt;
+    this.runTestQueue();
+    if (this.ended) return;
     this.runTimers();
     this.updatePhase();
     if (this.ended) return;
     this.updatePlayers(dt);
+    this.updateHunter(dt);
     this.evalLit(false, dt);
     if (!this.flags.directorDisabled) this.director.update(this.dirWorld, dt);
     this.updateMonsters(dt);
+    this.measureMonsters(dt);
     if (this.ended) return; // a solo catch ends the round inside updateMonsters: nothing may follow roundEnd
     this.evalShot(dt);
     this.evalClips(dt);
     this.recentCatches = this.recentCatches.filter((c) => this.time - c.t <= RULES.catchWindowS);
+    if (this.reel.due(this.time)) this.reel.sample(this.time, this.survivorList().map((p) => this.playerSnap(p)), this.monsterSnaps());
     this.checkEnd();
   }
+
+  private runTestQueue(): void {
+    if (!this.testQueue.length) return;
+    const q = this.testQueue.splice(0);
+    for (const fn of q) { if (this.ended) return; fn(); }
+  }
+
+  private makeTestApi(): SimTestApi {
+    return {
+      down: (pid) => this.testQueue.push(() => {
+        const p = this.players.get(pid);
+        if (p && p.life === 'alive') { p.graceT = 0; this.forcing = true; this.catchPlayer(pid, this.monsters[0]?.id ?? 'm1'); this.forcing = false; }
+      }),
+      spectator: (pid) => this.testQueue.push(() => {
+        const p = this.players.get(pid);
+        if (!p || p.life === 'spectator' || p.life === 'escaped') return;
+        if (p.hiddenIn) this.leaveHide(p, true);
+        this.toSpectator(p);
+        this.checkEnd();
+      }),
+      end: () => this.testQueue.push(() => this.endRound()),
+      move: (pid, pos) => this.testQueue.push(() => {
+        const p = this.players.get(pid);
+        if (!p || !pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.z)) return;
+        if (p.hiddenIn) this.leaveHide(p, true);
+        p.pos = { x: pos.x, y: clamp(Number.isFinite(pos.y) ? pos.y : 0, 0, RULES.maxStepUpM), z: pos.z };
+        p.moveBudget = 0;
+        this.stopMotion(p);
+        this.correct(p);
+      }),
+    };
+  }
+
+  /** Speed of every body over the last step, from its displacement (AI walking and the hunter's intents alike). */
+  private measureMonsters(dt: number): void {
+    for (const m of this.monsters) {
+      const prev = this.monsterPrev.get(m.id) ?? m.pos;
+      this.monsterSpeed.set(m.id, dt > 0 ? dist2(prev, m.pos) / dt : 0);
+      this.monsterPrev.set(m.id, copy(m.pos));
+    }
+  }
+
+  /** Measured speed of a monster body over the last step (m/s). */
+  monsterSpeedOf(id: EntityId): number { return this.monsterSpeed.get(id) ?? 0; }
 
   applyIntent(pid: PlayerId, intent: Intent): void {
     if (this.ended) return;
@@ -347,6 +458,15 @@ export class SimCore {
       },
       clips: this.clips.clipsSoFar(),
       lights: lc,
+      hunt: this.monsterPlayer ? (() => {
+        const b = this.hunterBody();
+        const abilities = b ? huntAbilities(b.kind) : [];
+        const cooldowns: Record<string, number> = {};
+        for (const a of abilities) cooldowns[a] = round3(this.hunt.cooldownLeft(a, this.time));
+        return { hunter: this.monsterPlayer, body: b?.id ?? null, abilities, cooldowns, budget: round3(this.hunterBudget), lunging: this.hunterLunging() };
+      })() : null,
+      finale: { relentless: this.finaleRelentless, done: this.finaleDone },
+      reel: { frames: this.reel.frameCount, capacity: this.reel.capacity },
     };
   }
 
@@ -396,7 +516,8 @@ export class SimCore {
     const escaped = surv.filter((p) => p.life === 'escaped').length;
     const shotDone = this.objective.state.shot.done;
     let outcome: RoundOutcome;
-    if (escaped === 0) outcome = 'none_escaped';
+    if (this.finaleDone) outcome = 'finale_complete';
+    else if (escaped === 0) outcome = 'none_escaped';
     else if (!shotDone) outcome = 'escaped_no_shot';
     else if (escaped === surv.length) outcome = 'all_escaped';
     else if (escaped === 1) outcome = 'one_escaped';
@@ -404,6 +525,8 @@ export class SimCore {
     const all = this.clips.finish();
     const top = topClips(all);
     const S = TUNING.scoring;
+    const team = SCORING.teamShare;
+    const ex = this.objective.state.exit;
     const stats: RoundResult['stats'] = {};
     for (const p of surv) {
       const mine = all.filter((c) => c.player === p.id);
@@ -411,23 +534,32 @@ export class SimCore {
       p.stats.shots = mine.length;
       p.stats.timeAlive = round3(p.aliveT);
       p.stats.escaped = p.life === 'escaped';
-      let pts = 0;
-      if (this.objective.state.exit.open) pts += S.objective;
-      if (shotDone) pts += S.shot;
-      if (p.stats.escaped) pts += S.escape * (shotDone ? 1 : S.noShotEscapeFactor);
-      if (outcome === 'all_escaped' && surv.length > 1) pts += S.allEscapedBonus;
-      pts += p.stats.revives * S.revive;
-      pts += topMine.reduce((a, c) => a + c.score, 0) * S.clip;
-      p.stats.points = Math.round(pts);
+      const b: PointsBreakdown = { objectiveTeam: 0, objectiveOwn: 0, shotTeam: 0, shotOwn: 0, escape: 0, allEscaped: 0, revives: 0, clips: 0, finale: 0, total: 0 };
+      // objective: a team share for everyone once the exit opened (or the finale completed), the rest by items delivered
+      if (ex.open) b.objectiveTeam = S.objective * team;
+      if (ex.required > 0) b.objectiveOwn = S.objective * (1 - team) * Math.min(1, p.stats.itemsDelivered / ex.required);
+      // shot: a team share for everyone, the rest to whoever filmed it
+      if (shotDone) { b.shotTeam = S.shot * team; if (this.objective.state.shot.by === p.id) b.shotOwn = S.shot * (1 - team); }
+      if (p.stats.escaped) b.escape = S.escape * (shotDone ? 1 : S.noShotEscapeFactor);
+      if (outcome === 'all_escaped' && surv.length > 1) b.allEscaped = S.allEscapedBonus;
+      b.revives = p.stats.revives * S.revive;
+      b.clips = topMine.reduce((a, c) => a + c.score, 0) * S.clip;
+      if (this.finaleDone && (p.life === 'alive' || p.life === 'downed')) b.finale = SCORING.finaleComplete;
+      b.total = b.objectiveTeam + b.objectiveOwn + b.shotTeam + b.shotOwn + b.escape + b.allEscaped + b.revives + b.clips + b.finale;
+      p.stats.points = Math.round(b.total);
+      this.points[p.id] = b;
       stats[p.id] = { ...p.stats };
     }
-    const monsterWon = this.start.mode === 'hunt' && escaped === 0;
-    if (this.monsterPlayer) {
+    const monsterWon = this.start.mode === 'hunt' && escaped === 0 && !this.finaleDone;
+    if (this.monsterPlayer || (this.start.mode === 'hunt' && hunterId(this.start))) {
+      const hid = this.monsterPlayer ?? hunterId(this.start)!;
       const st = emptyStats();
       st.points = Math.round((monsterWon ? S.huntMonsterWin : 0) + this.downsCaused * S.huntMonsterDown);
-      stats[this.monsterPlayer] = st;
+      stats[hid] = st;
     }
-    this.result = { outcome, shotDone, stats, clips: top, monsterWon };
+    const reel = this.reel.build(top, { seed: this.start.seed, floor: this.start.floor, roster: this.start.roster });
+    this.result = { outcome, shotDone, stats, clips: top, monsterWon, reel };
+    if (this.finaleDone) this.result.finale = true;
     // AI memory: learning across rounds (host's machine).
     const m = this.memory;
     m.rounds += 1;
@@ -464,7 +596,7 @@ export class SimCore {
         // window lags a few ticks); a client hiding a run behind a 'walk' claim is held back by the move budget
         const running = !p.hiddenIn && p.moving && p.gait === 'run' && this.effectiveGait(p) === 'run';
         if (running) {
-          p.stamina -= P.staminaRunDrain * dt; p.sinceStaminaUse = 0;
+          p.stamina -= P.staminaRunDrain * gearMult(p, 'player.staminaRunDrain') * dt; p.sinceStaminaUse = 0;
           if (p.stamina <= 0) p.exhausted = true;
         } else if (p.hiddenIn && p.holdBreath) {
           p.stamina -= P.staminaBreathDrain * dt; p.sinceStaminaUse = 0;
@@ -480,7 +612,11 @@ export class SimCore {
         const g = this.effectiveGait(p);
         if (!p.hiddenIn && p.moving && g !== 'idle') {
           const stride = STRIDE[g];
-          if (p.stepDist >= stride) { p.stepDist = Math.min(p.stepDist - stride, stride); this.noise(`step_${g}` as NoiseKind, p.pos, p.id); }
+          if (p.stepDist >= stride) {
+            p.stepDist = Math.min(p.stepDist - stride, stride);
+            const kind = `step_${g}` as NoiseKind;
+            this.noise(kind, p.pos, p.id, noiseRadius(kind) * gearMult(p, `noise.${kind}`));
+          }
         } else p.stepDist = 0;
         // breathing while hidden (holding breath = inaudible)
         if (p.hiddenIn && !p.holdBreath) {
@@ -502,7 +638,7 @@ export class SimCore {
         const beingRevived = p.sinceHit < TUNING.revive.hitCooldownS + RULES.reviveDrainDelayS;
         if (!beingRevived) {
           p.reviveProgress = Math.max(0, p.reviveProgress - TUNING.revive.drainPerSecond * dt);
-          p.bleedout = Math.max(0, p.bleedout - dt / TUNING.revive.bleedoutSeconds);
+          p.bleedout = Math.max(0, p.bleedout - dt / (TUNING.revive.bleedoutSeconds * gearMult(p, 'revive.bleedoutSeconds')));
           if (p.bleedout <= 0) this.toSpectator(p);
         }
       }
@@ -512,10 +648,10 @@ export class SimCore {
   private drainBatteries(p: PlayerState, dt: number): void {
     const E = TUNING.equipment;
     if (p.flashlight) {
-      p.flashBattery = Math.max(0, p.flashBattery - dt / E.flashBatterySeconds);
+      p.flashBattery = Math.max(0, p.flashBattery - dt / (E.flashBatterySeconds * gearMult(p, 'equipment.flashBatterySeconds')));
       if (p.flashBattery <= 0) p.flashlight = false;
     }
-    p.camBattery = Math.max(0, p.camBattery - (p.camcorder ? dt : dt * E.camIdleDrainFactor) / E.camBatterySeconds);
+    p.camBattery = Math.max(0, p.camBattery - (p.camcorder ? dt : dt * E.camIdleDrainFactor) / (E.camBatterySeconds * gearMult(p, 'equipment.camBatterySeconds')));
     if (p.camBattery <= 0) p.camcorder = false;
   }
 
@@ -598,8 +734,9 @@ export class SimCore {
   private use(p: PlayerState, id: EntityId): void {
     if (p.life !== 'alive') return;
     if (p.hiddenIn) { if (id === p.hiddenIn) this.leaveHide(p); return; }
-    if (id === this.layout.exit.id || (id === this.layout.exit.doorId && this.objective.state.exit.open)) { this.useExit(p); return; }
-    if (id === this.layout.panel.id) { this.usePanel(p); return; }
+    if (id === this.layout.exit.id || (id === this.layout.exit.doorId && this.objective.state.exit.open && !this.objective.finale)) { this.useExit(p); return; }
+    if (id === this.objective.state.exit.targetId) { this.usePanel(p); return; }
+    if (id === this.layout.panel.id) return; // a panel this round's exit does not use
     const door = this.doorById.get(id);
     if (door) { this.useDoor(p, door); return; }
     const item = this.itemById.get(id);
@@ -645,7 +782,8 @@ export class SimCore {
   }
 
   private pickup(p: PlayerState, it: ItemRuntime): void {
-    if (it.used || it.heldBy || !this.inRange(p, it.pos)) return;
+    // An item lies ON something (a bed, a shelf): the line of sight goes to just above it, not into the surface.
+    if (it.used || it.heldBy || !this.inRange(p, withY(it.pos, it.pos.y + RULES.itemLosLiftM))) return;
     if (it.kind === 'battery') {
       p.flashBattery = Math.min(1, p.flashBattery + TUNING.equipment.batteryPickup);
       it.used = true;
@@ -655,6 +793,7 @@ export class SimCore {
     } else {
       it.heldBy = p.id;
       p.carrying.push(it.def.id);
+      if (this.objective.relentlessAfterPickup && (this.objective.needs[it.kind] ?? 0) > 0 && it.real) this.finaleRelentless = true;
     }
     this.noise('item_pick', it.pos, p.id);
     this.emit({ e: 'item', item: this.itemMsg(it) });
@@ -676,24 +815,55 @@ export class SimCore {
     this.emit({ e: 'item', item: this.itemMsg(it) });
   }
 
+  /** Where the exit's items go: the panel, or the exit's target prop (the finale's reception bell). */
+  exitTargetPos(): Vec3 {
+    const id = this.objective.state.exit.targetId;
+    if (id === this.layout.panel.id) return this.layout.panel.pos;
+    return this.layout.props.find((q) => q.id === id)?.pos ?? this.layout.panel.pos;
+  }
+
   private usePanel(p: PlayerState): void {
-    if (!this.inRange(p, this.layout.panel.pos)) return;
-    const ex = this.objective.state.exit;
-    if (ex.open) return;
-    const carried = p.carrying.filter((id) => this.itemById.get(id)?.kind === ex.itemKind);
-    if (!carried.length) return;
+    const o = this.objective;
+    const ex = o.state.exit;
+    const at = this.exitTargetPos();
+    if (!this.inRange(p, at)) return;
+    const prop = this.layout.props.find((q) => q.id === ex.targetId);
+    if (ex.open) { if (prop) this.useProp(p, prop.id, prop.kind, prop.pos); return; }
+    const wanted = (id: EntityId) => { const k = this.itemById.get(id)?.kind; return !!k && (o.delivered[k] ?? 0) < (o.needs[k] ?? 0); };
+    const carried = p.carrying.filter(wanted);
+    if (!carried.length) { if (prop) this.useProp(p, prop.id, prop.kind, prop.pos); return; } // the bell still rings
     for (const id of carried) {
-      if (ex.inserted >= ex.required) break;
+      if (ex.inserted >= ex.required || !wanted(id)) continue;
       const it = this.itemById.get(id)!;
-      it.used = true; it.heldBy = null; it.pos = copy(this.layout.panel.pos);
+      it.used = true; it.heldBy = null; it.pos = copy(at);
       p.carrying = p.carrying.filter((c) => c !== id);
+      o.delivered[it.kind] = (o.delivered[it.kind] ?? 0) + 1;
       ex.inserted++;
       p.stats.itemsDelivered++;
       this.emit({ e: 'item', item: this.itemMsg(it) });
     }
-    this.noise('panel', this.layout.panel.pos, p.id);
+    this.noise('panel', at, p.id);
+    if (ex.inserted >= ex.required && o.finale) { this.completeFinale(p, at); return; }
     if (ex.inserted >= ex.required) this.openExit();
+    this.emit({ e: 'objective', objective: cloneObjective(o.state) });
+  }
+
+  /** M6 true ending: the key of 214 is back at the reception bell. The monster stops, every light comes on, the round
+   *  ends with outcome finale_complete (RoundResult.finale = true). */
+  private completeFinale(p: PlayerState, at: Vec3): void {
+    const ex = this.objective.state.exit;
+    ex.open = true;
+    this.finaleDone = true;
     this.emit({ e: 'objective', objective: cloneObjective(this.objective.state) });
+    this.emit({ e: 'scare', kind: 'bell_ring', id: ex.targetId, pos: copy(at), params: { by: p.id, finale: 1 } });
+    for (const m of this.monsters) m.halt();
+    for (const l of this.lights) {
+      if (l.mode === 'on' && l.working) continue;
+      l.working = true;
+      l.mode = 'on';
+      this.emit({ e: 'light', light: this.lightMsg(l) });
+    }
+    this.endRound();
   }
 
   private openExit(): void {
@@ -789,38 +959,180 @@ export class SimCore {
     if (p.life === 'downed' && kind === 'help') this.noise('help_ping', p.pos, p.id);
   }
 
-  // ───────────────────────────── hunt mode (minimal, M3) ─────────────────────────────
+  // ───────────────────────────── hunt mode (M3) ─────────────────────────────
 
-  private monsterIntentT = 0;
-  private applyMonsterIntent(intent: Intent): void {
-    const m = this.monsters.find((q) => q.controlledBy === this.monsterPlayer);
-    if (!m || !intent.pos) return;
-    if (!(intent.seq > this.monsterIntentSeq)) return; // stale or duplicate (unreliable channel), as for survivors
-    this.monsterIntentSeq = intent.seq;
-    const c = monsterConfig(m.kind);
-    const elapsed = clamp(this.time - this.monsterIntentT, this.dt, RULES.moveBudgetCapS); // a long gap is not a speed budget
-    this.monsterIntentT = this.time;
-    const max = c.speed.chase * c.hunt.speedMult * TUNING.net.speedTolerance * elapsed + 1e-6;
-    const d = dist2(m.pos, intent.pos);
-    let pos = { x: intent.pos.x, y: 0, z: intent.pos.z };
-    if (d > max) pos = { x: m.pos.x + (pos.x - m.pos.x) * (max / d), y: 0, z: m.pos.z + (pos.z - m.pos.z) * (max / d) };
-    if (this.collision.overlapsCapsule(pos, c.radius * RULES.validateRadiusFactor, c.height)) pos = copy(m.pos);
-    m.setControlled(pos, intent.yaw, intent.pitch, d / elapsed > RULES.moveMinSpeed, intent.gait === 'run');
+  /** The body the monster player drives (null when no hunter, or it left). */
+  hunterBody(): MonsterBrain | null {
+    if (!this.monsterPlayer) return null;
+    return this.monsters.find((q) => q.controlledBy === this.monsterPlayer) ?? null;
   }
 
-  private applyMonsterAction(action: Action): void {
-    if (action.a !== 'ability' || action.id !== 'grab') return;
-    const m = this.monsters.find((q) => q.controlledBy === this.monsterPlayer);
-    if (!m) return;
+  private hunterLunging(): boolean { return this.time < this.lungeUntil; }
+
+  /** The hunter's allowed speed now: chase (lunge while lunging) x hunt.speedMult (x closingSpeedMult in closing). */
+  private hunterSpeed(): number {
+    const m = this.hunterBody() ?? this.monsters[0];
+    if (!m) return 0;
     const c = monsterConfig(m.kind);
-    const eye = withY(m.pos, c.height * DIRECTOR.ai.eyeHeightFrac);
-    for (const p of this.survivorList()) {
-      if (p.life !== 'alive' || p.hiddenIn || p.graceT > 0) continue;
-      if (dist2(p.pos, m.pos) > TUNING.catch.rangeM) continue;
-      if (!this.collision.lineOfSight(eye, this.chest(p))) continue;
-      this.catchPlayer(p.id, m.id);
+    const base = this.hunterLunging() && c.speed.lunge > 0 ? c.speed.lunge : c.speed.chase;
+    return base * c.hunt.speedMult * (this.phase === 'closing' ? c.behaviour.closingSpeedMult : 1);
+  }
+  private hunterRate(): number { return this.hunterSpeed() * TUNING.net.speedTolerance; }
+
+  private updateHunter(dt: number): void {
+    if (!this.monsterPlayer) return;
+    const rate = this.hunterRate();
+    this.hunterBudget = Math.min(rate * RULES.moveBudgetCapS, this.hunterBudget + rate * dt);
+  }
+
+  private correctHunter(m: MonsterBrain): void {
+    if (this.monsterPlayer) this.emit({ e: 'correct', id: this.monsterPlayer, pos: copy(m.pos) }, this.monsterPlayer);
+  }
+
+  /** Host validation of the monster player's body, like a survivor's: seq, speed budget, collision; frozen while the
+   *  arrival lasts and (statue rule) while a survivor observes the body. */
+  private applyMonsterIntent(intent: Intent): void {
+    const m = this.hunterBody();
+    if (!m || !intent) return;
+    if (!(intent.seq > this.hunterSeq)) return; // stale or duplicate (unreliable channel), as for survivors
+    this.hunterSeq = intent.seq;
+    const ip = intent.pos;
+    if (!ip || !Number.isFinite(ip.x) || !Number.isFinite(ip.z)) { this.correctHunter(m); return; }
+    const held = this.phase === 'arrival' || m.frozen();
+    if (held) {
+      // not one centimetre, not even a turn; one correction per hold (the client reads the frozen pose)
+      if (!this.hunterHeld && dist2(m.pos, ip) > 1e-3) this.correctHunter(m);
+      this.hunterHeld = true;
       return;
     }
+    this.hunterHeld = false;
+    const c = monsterConfig(m.kind);
+    const target = { x: ip.x, y: 0, z: ip.z };
+    const d = dist2(m.pos, target);
+    let pos = target;
+    if (d > this.hunterBudget + 1e-6) {
+      const allowed = Math.max(0, this.hunterBudget);
+      const f = d > 1e-9 ? allowed / d : 0;
+      pos = { x: m.pos.x + (target.x - m.pos.x) * f, y: 0, z: m.pos.z + (target.z - m.pos.z) * f };
+      this.hunterBudget = 0;
+      if (d - allowed > TUNING.net.maxCorrectionM) this.pendingHunterCorrect = true;
+    } else this.hunterBudget -= d;
+    if (this.collision.overlapsCapsule(pos, c.radius * RULES.validateRadiusFactor, c.height)) { pos = copy(m.pos); this.pendingHunterCorrect = true; }
+    const moved = dist2(m.pos, pos);
+    const yaw = Number.isFinite(intent.yaw) ? intent.yaw : m.yaw;
+    const pitch = Number.isFinite(intent.pitch) ? clamp(intent.pitch, -P.pitchLimitDeg * Math.PI / 180, P.pitchLimitDeg * Math.PI / 180) : 0;
+    m.setControlled(pos, yaw, pitch, moved > RULES.moveMinSpeed * this.dt, intent.gait === 'run', this.hunterLunging());
+    if (this.pendingHunterCorrect) { this.pendingHunterCorrect = false; this.correctHunter(m); }
+  }
+  private pendingHunterCorrect = false;
+
+  private applyMonsterAction(action: Action): void {
+    const m = this.hunterBody();
+    if (!m || this.phase === 'arrival' || !this.huntCtx) return;
+    if (action.a === 'use') { this.hunterUse(m, action.id); return; }
+    if (action.a !== 'ability') return;
+    const out = this.hunt.use(this.huntCtx, m, String(action.id), action.aim ?? null, huntAbilities(m.kind));
+    if (!out || !out.res.ok) return;
+    const body = this.hunterBody() ?? m; // swap moved control: the event names the body that acted
+    this.emit({ e: 'ability', by: m.id, id: String(action.id), pos: out.res.pos ? copy(out.res.pos) : copy(body.pos), cooldown: out.cfg.cooldownS }, out.cfg.announce === 'all' ? 'all' : 'hunter');
+  }
+
+  /** The monster player's 'use': doors (open/close, not locked ones) and hide spots (open it; whoever is inside is caught). */
+  private hunterUse(m: MonsterBrain, id: EntityId): void {
+    const c = monsterConfig(m.kind);
+    const eye = withY(m.pos, c.height * DIRECTOR.ai.eyeHeightFrac);
+    const near = (pos: Vec3) => dist2(m.pos, pos) <= P.interactRange + RULES.interactSlackM
+      && losSlack(this.collision, eye, withY(pos, Math.max(pos.y, RULES.interactTargetMinY)), RULES.interactLosSlackM);
+    const d = this.doorById.get(id);
+    if (d) {
+      if (!near(d.def.pos) || (m.frozen() && c.behaviour.observedFreeze)) return;
+      if (d.locked && !(this.phase === 'closing' && DIRECTOR.ai.monsterOpensLockedInClosing)) return;
+      if (d.locked) { d.locked = false; this.nav.setDoorState(d.def.id, d.open, false); }
+      if (this.setDoor(d, !d.open, m.id)) this.noise('door', d.def.pos, m.id);
+      return;
+    }
+    const h = this.hideById.get(id);
+    if (h && (near(h.def.exit) || near(h.def.eye))) {
+      if (c.behaviour.catchOnlyUnseen && m.frozen()) return;
+      if (!this.hunt.consume('grab', this.time)) return;
+      const occ = this.aiWorld.openHideSpot(h.def.id, m.id);
+      if (occ) this.catchPlayer(occ, m.id);
+      this.emit({ e: 'ability', by: m.id, id: 'grab', pos: copy(h.def.eye), cooldown: HUNT.abilities.grab.cooldownS }, HUNT.abilities.grab.announce === 'all' ? 'all' : 'hunter');
+    }
+  }
+
+  /** A human hunter's grab: the nearest alive, unhidden survivor within tuning.catch.rangeM with line of sight. */
+  private hunterGrab(m: MonsterBrain): PlayerId | null {
+    const c = monsterConfig(m.kind);
+    if (c.behaviour.catchOnlyUnseen && m.frozen()) return null;
+    const eye = withY(m.pos, c.height * DIRECTOR.ai.eyeHeightFrac);
+    let best: PlayerState | null = null, bd = Infinity;
+    for (const p of this.survivorList()) {
+      if (p.life !== 'alive' || p.hiddenIn || p.graceT > 0) continue;
+      const d = dist2(p.pos, m.pos);
+      if (d > TUNING.catch.rangeM || d >= bd) continue;
+      if (!this.collision.lineOfSight(eye, this.chest(p)) && !this.collision.lineOfSight(eye, this.eye(p))) continue;
+      best = p; bd = d;
+    }
+    if (!best) return null;
+    return this.catchPlayer(best.id, m.id) ? best.id : null;
+  }
+
+  private makeHuntCtx(hunter: PlayerId): HuntCtx {
+    const base: Omit<HuntCtx, 'time'> = {
+      world: this.aiWorld,
+      rng: this.rngHunt,
+      hunter,
+      lights: () => this.lights,
+      setLight: (l, mode, after, revert) => this.setLight(l, mode, after, revert),
+      slamDoor: (d, by, lockS) => {
+        if (d.open && !this.setDoor(d, false, by)) return false;
+        d.locked = true;
+        d.by = by;
+        this.nav.setDoorState(d.def.id, d.open, true);
+        this.emit({ e: 'door', door: this.doorMsg(d) });
+        this.noise('door_slam', d.def.pos, by);
+        this.schedule(this.time + lockS, () => {
+          if (!d.locked || d.by !== by || this.phase === 'closing' || this.ended) return;
+          d.locked = false;
+          this.nav.setDoorState(d.def.id, d.open, false);
+          this.emit({ e: 'door', door: this.doorMsg(d) });
+        });
+        return true;
+      },
+      ringBell: (seconds) => {
+        const bell = findShotTargets('bell', this)[0];
+        const prop = bell ? null : this.layout.props.find((q) => q.kind === 'bell');
+        const pos = bell?.pos ?? prop?.pos ?? null;
+        const id = bell?.id ?? prop?.id ?? undefined;
+        if (!pos) return null;
+        this.emit({ e: 'scare', kind: 'bell_ring', id, pos: copy(pos), params: { seconds } });
+        // The bell rang by itself, as far as anyone filming can tell: the bell shot is filmable now.
+        const o = this.objective;
+        if (o.target.kind === 'bell' && !o.state.shot.done) o.activeUntil = Math.max(o.activeUntil, this.time + DIRECTOR.shotTriggers.recordableS);
+        return pos;
+      },
+      flickerFlashlights: (seconds) => { for (const p of this.survivorList()) if (p.life === 'alive' || p.life === 'downed') p.flickerUntil = this.time + seconds; },
+      startLunge: (seconds) => { this.lungeUntil = this.time + seconds; this.hunterBudget += this.hunterRate() * this.dt; },
+      swapTo: (to) => {
+        const from = this.hunterBody();
+        if (from) from.controlledBy = null;
+        to.controlledBy = hunter;
+        this.hunterBudget = 0;
+        this.hunterHeld = false;
+        this.correctHunter(to);
+      },
+      relocate: (m, pos) => { m.pos = withY(pos, 0); this.monsterPrev.set(m.id, copy(m.pos)); },
+      schedule: (at, fn) => this.schedule(at, fn),
+      grab: (m) => this.hunterGrab(m),
+      pingSource: (m) => {
+        const src = (m as Partial<MimicBrain>).pingSource?.(this.survivorViews());
+        if (src) return src;
+        const ok = this.survivorList().filter((p) => p.life === 'alive' || p.life === 'downed').map((p) => p.id).sort();
+        return ok.length ? this.rngHunt.pick(ok) : null;
+      },
+    };
+    return this.live(base as HuntCtx, { time: () => this.time });
   }
 
   // ───────────────────────────── AI world effects ─────────────────────────────
@@ -828,6 +1140,7 @@ export class SimCore {
   catchPlayer(pid: PlayerId, by: EntityId): boolean {
     const p = this.players.get(pid);
     if (!p || p.life !== 'alive' || p.graceT > 0) return false;
+    if (this.flags.noCatch && this.monsterIds.has(by) && !this.forcing) return false;
     if (p.hiddenIn) this.leaveHide(p, true);
     this.emit({ e: 'caught', id: p.id, by });
     this.recentCatches.push({ t: this.time, victim: p.id, by });
@@ -840,7 +1153,7 @@ export class SimCore {
     p.camcorder = false;
     this.stopMotion(p);
     const hits = TUNING.revive.hitsPerDown;
-    p.reviveNeeded = hits[Math.min(p.downs - 1, hits.length - 1)];
+    p.reviveNeeded = Math.max(1, Math.round(hits[Math.min(p.downs - 1, hits.length - 1)] * gearMult(p, 'revive.hitsPerDown')));
     p.reviveProgress = 0;
     p.bleedout = 1;
     p.sinceHit = Infinity;
@@ -859,7 +1172,7 @@ export class SimCore {
   }
 
   private makeAIWorld(): AIWorld {
-    const base: Omit<AIWorld, 'time' | 'phase' | 'closing' | 'solo'> = {
+    const base: Omit<AIWorld, 'time' | 'phase' | 'closing' | 'relentless' | 'solo' | 'huntMode' | 'playTime'> = {
       layout: this.layout,
       collision: this.collision,
       nav: this.nav,
@@ -896,9 +1209,21 @@ export class SimCore {
         this.emit({ e: 'scare', kind: 'hide_check', id: hideId, pos: copy(h.def.eye), params: { by } });
         return h.occupant;
       },
+      roster: () => this.roster,
+      monsters: () => this.monsters,
+      fakePing: (from, kind, pos) => {
+        if (!this.players.has(from) || !pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.z)) return;
+        this.emit({ e: 'ping', from, kind, pos: withY(pos, 0) });
+      },
+      footprint: (by, pos, yaw, side) => {
+        this.emit({ e: 'scare', kind: 'wet_print', id: by, pos: withY(pos, 0), params: { yaw: round3(yaw), side } });
+      },
     };
     return this.live(base as AIWorld, {
       time: () => this.time, phase: () => this.phase, closing: () => this.phase === 'closing', solo: () => this.solo,
+      relentless: () => this.phase === 'closing' || this.finaleRelentless,
+      huntMode: () => !!this.monsterPlayer,
+      playTime: () => Math.max(0, this.time - this.playStartT),
     });
   }
 
@@ -929,6 +1254,7 @@ export class SimCore {
     if (revertAfterS !== null && revertMode) {
       this.schedule(this.time + revertAfterS, () => {
         if (l.mode !== mode) return;
+        if (!l.working && revertMode !== 'off') return; // it died meanwhile (closing, light_die): it stays dead
         l.mode = revertMode;
         this.emit({ e: 'light', light: this.lightMsg(l) });
       });
@@ -988,6 +1314,7 @@ export class SimCore {
         id: p.id, pos: copy(p.pos), eye, chest: this.chest(p), head: withY(eye, eye.y + RULES.headOffsetM),
         yaw: p.yaw, pitch: p.pitch, life: p.life, hiddenIn: p.hiddenIn, stance: p.stance, gait: this.effectiveGait(p),
         moving: p.moving, flashlight: p.flashlight, camcorder: p.camcorder, lit: p.lit, graceT: p.graceT, draggedBy: p.draggedBy,
+        flashRangeM: TUNING.equipment.flashlight.distance * gearMult(p, 'equipment.flashlight.distance'),
         flashBattery: p.flashBattery,
       };
       list.push(v);
@@ -1065,6 +1392,8 @@ export class SimCore {
     switch (t.kind) {
       case 'monster':
         return this.monsters.some((m) => { const hit = camViewAny(pose, this.monsterPoints(m), this.collision); return hit.inView && hit.dist <= (o.distM ?? CAMCORDER.rangeM); });
+      case 'monster_moving':
+        return this.monsters.some((m) => this.monsterSpeedOf(m.id) >= OBJECTIVES.shotEval.movingMinSpeed && camViewAny(pose, this.monsterPoints(m), this.collision).inView);
       case 'room':
         return this.monsters.some((m) => this.nav.zoneAt(m.pos)?.room === t.room && camViewAny(pose, this.monsterPoints(m), this.collision).inView);
       case 'elevator':
@@ -1134,12 +1463,15 @@ export class SimCore {
     for (const t of due) t.fn();
   }
 
-  emit(ev: GameEvent, to: EventTarget = 'all'): void { this.events.push({ to, ev }); }
+  emit(ev: GameEvent, to: EventTarget = 'all'): void {
+    this.events.push({ to, ev });
+    if (to === 'all') this.reel?.event(this.time, ev);
+  }
 
   private playerSnap(p: PlayerState): PlayerSnap {
     return {
       id: p.id, pos: copy(p.pos), yaw: p.yaw, pitch: p.pitch, stance: p.stance, gait: this.effectiveGait(p), life: p.life, role: p.role,
-      flashlight: p.flashlight, flashFlicker: p.flashlight && p.flashBattery < TUNING.equipment.flashFlickerBelow, camcorder: p.camcorder,
+      flashlight: p.flashlight, flashFlicker: p.flashlight && (p.flashBattery < TUNING.equipment.flashFlickerBelow || this.time < p.flickerUntil), camcorder: p.camcorder,
       hiddenIn: p.hiddenIn, carrying: p.carrying.map((id) => this.itemById.get(id)!.kind),
       flashBattery: round3(p.flashBattery), camBattery: round3(p.camBattery), stamina: round3(p.stamina),
       reviveProgress: round3(p.reviveProgress), reviveNeeded: p.reviveNeeded, bleedout: round3(p.bleedout), downs: p.downs,
@@ -1161,8 +1493,12 @@ function newPlayer(id: PlayerId, name: string, slot: number, pos: Vec3, yaw: num
     tickMoved: 0, moveHist: new Array<number>(speedWindowTicks).fill(0), moveHistI: 0,
     moveBudget: P.speedRun * TUNING.net.speedTolerance * RULES.moveBudgetStartS, speed: 0, moving: false, lastIntentT: 0, intentSeq: -Infinity,
     reviveProgress: 0, reviveNeeded: 0, bleedout: 1, downs: 0, sinceHit: Infinity, graceT: 0, lastHitAt: {}, pingAt: -Infinity,
-    draggedBy: null, lit: false, connected: true, stats: emptyStats(), aliveT: 0,
+    draggedBy: null, lit: false, connected: true, stats: emptyStats(), aliveT: 0, gear: {}, flickerUntil: -Infinity,
   };
+}
+
+function hunterId(start: RoundStart): PlayerId | null {
+  return start.roster.find((r) => r.role === 'monster')?.id ?? null;
 }
 
 function sanitizeMemory(m: AIMemory | null | undefined): AIMemory {

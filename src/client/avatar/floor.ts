@@ -6,11 +6,14 @@ import * as THREE from 'three';
 import type { HumanoidState } from './humanoid';
 import type { HumanoidView } from './humanoid';
 import type { MonsterView } from './clerk';
-import type { MonsterPose, MonsterSnap } from '../../sim/types';
+import type { MonsterKind, MonsterPose, MonsterSnap } from '../../sim/types';
 import { TUNING, MONSTERS } from '../../core/config';
 import { Rng } from '../../core/rng';
 import { DEG, originalName, type Side } from './procedural';
 import type { LegDiag } from './body';
+import { presenterOf } from './monster';
+import ANIM from './anim.json';
+import OUTFITS from './outfits.json';
 
 export const FLOOR_MIN = -0.005;
 export const FLOOR_MAX = 0.03;
@@ -18,7 +21,8 @@ const CONTACT_Y = 0.004;
 export const SLIDE_SETTLE_S = 0.6;
 
 export interface SweepRow {
-  kind: 'survivor' | 'clerk';
+  /** 'survivor' or the monster kind */
+  kind: string;
   name: string;
   samples: number;
   min: number;
@@ -189,12 +193,32 @@ export function sweepSurvivor(view: HumanoidView, opts: SweepOpts = {}): SweepRo
   return rows;
 }
 
-export interface ClerkCase { name: string; pose: MonsterPose; fwd?: number; headYaw?: (t: number) => number; measureSlide?: boolean }
+export interface ClerkCase {
+  name: string; pose: MonsterPose; fwd?: number; headYaw?: (t: number) => number; measureSlide?: boolean;
+  /** MonsterSnap.variant (mannequin pose) and disguise outfit (Guest in 214) */
+  variant?: number; disguise?: string;
+}
 
-export function clerkCases(): ClerkCase[] {
-  const sp = MONSTERS.clerk.speed;
+interface SpeedDef { patrol: number; investigate: number; stalk: number; chase: number; search: number; lunge: number; turnRateDeg: number }
+const speedsOf = (kind: MonsterKind): SpeedDef => (MONSTERS as unknown as Record<string, { speed: SpeedDef }>)[kind].speed;
+
+/** Every state of a monster kind, at its own monsters.json speeds; the presenter decides which states exist. */
+export function monsterCases(kind: MonsterKind): ClerkCase[] {
+  const sp = speedsOf(kind);
   const steps = (t: number): number => (t < 0.5 ? 0 : t < 1.2 ? 1.1 : -0.6);
-  return [
+  const p = presenterOf(kind);
+  if (p === 'mannequin') {
+    const poses = ANIM.mannequin.poses;
+    const out: ClerkCase[] = [];
+    poses.forEach((ps, i) => out.push({ name: `frozen variant ${i} (${ps.name})`, pose: 'frozen', variant: i }));
+    out.push({ name: 'twitch variant 2', pose: 'twitch', variant: 2 });
+    for (const [v, speed, pose] of [[0, sp.search, 'search'], [3, sp.stalk, 'walk'], [4, sp.chase, 'run'], [7, sp.investigate, 'walk']] as const) {
+      out.push({ name: `glide variant ${v} ${pose} ${speed}`, pose, fwd: speed, variant: v });
+    }
+    out.push({ name: 'still after glide (variant 1)', pose: 'still', variant: 1 });
+    return out;
+  }
+  const base: ClerkCase[] = [
     { name: 'still (head turns)', pose: 'still', headYaw: steps },
     { name: `walk ${sp.patrol}`, pose: 'walk', fwd: sp.patrol, measureSlide: true },
     { name: `walk ${sp.investigate}`, pose: 'walk', fwd: sp.investigate, measureSlide: true },
@@ -209,9 +233,26 @@ export function clerkCases(): ClerkCase[] {
     { name: 'frozen', pose: 'frozen' },
     { name: 'still after', pose: 'still' },
   ];
+  if (p === 'guest') {
+    const ids = OUTFITS.outfits.map((o) => o.id);
+    return base.map((c, i) => ({ ...c, disguise: ids[i % ids.length] }));
+  }
+  return base;
 }
 
-export function sweepClerk(view: MonsterView, opts: SweepOpts = {}): SweepRow[] {
+/** the clerk's states (kept name) */
+export function clerkCases(): ClerkCase[] { return monsterCases('clerk'); }
+
+function monsterSnap(kind: MonsterKind, pos: { x: number; y: number; z: number }, yaw: number, headYaw: number, pose: MonsterPose,
+  ai: MonsterSnap['ai'], variant?: number, disguise?: string): MonsterSnap {
+  return {
+    id: 'm1', kind, pos: { ...pos }, yaw, headYaw, headPitch: 0, pose, ai, targetId: null, controlledBy: null, dragging: null,
+    variant, disguise: disguise ? { outfit: disguise, name: 'p2' } : null,
+  };
+}
+
+/** Every case of the view's kind, each `seconds` at `fps`, one continuous run (transitions included). */
+export function sweepMonster(view: MonsterView, opts: SweepOpts = {}): SweepRow[] {
   const fps = opts.fps ?? 30, seconds = opts.seconds ?? 2, dt = 1 / fps, n = Math.round(fps * seconds);
   const drop = opts.plantRootDrop ?? 0;
   const rows: SweepRow[] = [];
@@ -219,7 +260,7 @@ export function sweepClerk(view: MonsterView, opts: SweepOpts = {}): SweepRow[] 
   const yaw = -0.4;
   const pos = { x: 0, y: -drop, z: 0 };
   const viewer = new THREE.Vector3(3, 1.6, 3);
-  for (const c of clerkCases()) {
+  for (const c of monsterCases(view.kind)) {
     const fwd = c.fwd ?? 0;
     const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
     let min = Infinity, max = -Infinity, samples = 0;
@@ -228,11 +269,7 @@ export function sweepClerk(view: MonsterView, opts: SweepOpts = {}): SweepRow[] 
     for (let f = 0; f < n; f++) {
       pos.x += fx * fwd * dt;
       pos.z += fz * fwd * dt;
-      const snap: MonsterSnap = {
-        id: 'm1', kind: 'clerk', pos: { ...pos }, yaw, headYaw: c.headYaw ? c.headYaw(f * dt) : 0, headPitch: 0,
-        pose: c.pose, ai: 'patrol', targetId: null, controlledBy: null, dragging: null,
-      };
-      view.setState(snap, dt);
+      view.setState(monsterSnap(view.kind, pos, yaw, c.headYaw ? c.headYaw(f * dt) : 0, c.pose, 'patrol', c.variant, c.disguise), dt);
       view.update(dt, viewer);
       opts.onFrame?.(c.name, f);
       const y = view.lowestPointY();
@@ -242,16 +279,19 @@ export function sweepClerk(view: MonsterView, opts: SweepOpts = {}): SweepRow[] 
     }
     const sl = stats(meter.samples);
     rows.push({
-      kind: 'clerk', ...acc, name: c.name, samples, min, max, pass: samples > 0 && min >= FLOOR_MIN && max <= FLOOR_MAX,
+      kind: view.kind, ...acc, name: c.name, samples, min, max, pass: samples > 0 && min >= FLOOR_MIN && max <= FLOOR_MAX,
       slideSamples: meter.samples.length, slideMean: sl.mean, slideP95: sl.p95, slideMax: sl.max, slideMaxAll: stats(meter.all).max,
     });
   }
   return rows;
 }
 
+/** the clerk sweep (kept name): sweepMonster on a clerk view */
+export function sweepClerk(view: MonsterView, opts: SweepOpts = {}): SweepRow[] { return sweepMonster(view, opts); }
+
 export function formatRows(rows: SweepRow[]): string {
   const f = (x: number, d = 4): string => (Number.isFinite(x) ? x.toFixed(d) : '   -  ');
-  return rows.map((r) => `${r.pass ? 'PASS' : 'FAIL'} ${r.kind.padEnd(8)} ${r.name.padEnd(30)} n=${String(r.samples).padStart(3)} ` +
+  return rows.map((r) => `${r.pass ? 'PASS' : 'FAIL'} ${r.kind.padEnd(10)} ${r.name.padEnd(30)} n=${String(r.samples).padStart(3)} ` +
     `minY=${f(r.min)} maxY=${f(r.max)}  slide n=${String(r.slideSamples).padStart(3)} mean=${f(r.slideMean, 3)} p95=${f(r.slideP95, 3)} max=${f(r.slideMax, 3)} maxAll=${f(r.slideMaxAll, 3)}` +
     (r.eyeY !== undefined ? ` eyeY=${r.eyeY.toFixed(3)}` : '') +
     ` | need=${r.need.toFixed(3)} drop=${r.drop.toFixed(3)} pull=${r.pull.toFixed(3)} splay=${(r.splay / DEG).toFixed(0)} raise=${r.raise.toFixed(3)} aslide=${r.anchorSlide.toFixed(3)}`).join('\n');
@@ -266,7 +306,7 @@ export function formatRows(rows: SweepRow[]): string {
 /** one segment of a scripted sequence; v = [forward, left] m/s along the LOOK yaw; jump = world [dx, dz] spread over n frames */
 export interface Seg {
   s: number; st?: Partial<HumanoidState>; v?: [number, number]; yawRate?: number; jump?: [number, number, number];
-  pose?: MonsterPose; headYaw?: number;
+  pose?: MonsterPose; headYaw?: number; variant?: number; disguise?: string;
 }
 export interface StressCase { name: string; fps: number; segs: Seg[]; measureSlide?: boolean }
 
@@ -289,7 +329,7 @@ function* frames(c: StressCase, yaw0: number): Generator<Frame> {
   }
 }
 
-function finishRow(kind: 'survivor' | 'clerk', name: string, min: number, max: number, samples: number, meter: SlideMeter, acc: DiagAcc): SweepRow {
+function finishRow(kind: string, name: string, min: number, max: number, samples: number, meter: SlideMeter, acc: DiagAcc): SweepRow {
   const sl = stats(meter.samples);
   return {
     kind, name, samples, min, max, pass: samples > 0 && min >= FLOOR_MIN && max <= FLOOR_MAX,
@@ -326,18 +366,17 @@ export function runClerkCase(view: MonsterView, c: StressCase, drop = 0): SweepR
   let min = Infinity, max = -Infinity, samples = 0;
   for (const fr of frames(c, -0.4)) {
     pos.x += fr.dx; pos.z += fr.dz;
-    const snap: MonsterSnap = {
-      id: 'm1', kind: 'clerk', pos: { ...pos }, yaw: fr.yaw, headYaw: fr.seg.headYaw ?? 0, headPitch: 0,
-      pose: fr.seg.pose ?? 'still', ai: 'chase', targetId: null, controlledBy: null, dragging: null,
-    };
-    view.setState(snap, fr.dt);
+    view.setState(monsterSnap(view.kind, pos, fr.yaw, fr.seg.headYaw ?? 0, fr.seg.pose ?? 'still', 'chase', fr.seg.variant, fr.seg.disguise), fr.dt);
     view.update(fr.dt, new THREE.Vector3(3, 1.6, 3));
     const y = view.lowestPointY();
     if (Number.isFinite(y)) { min = Math.min(min, y); max = Math.max(max, y); samples++; accDiag(acc, view.body.diag); }
     if (c.measureSlide) meter.frame(fr.dt, 0, fr.steady);
   }
-  return finishRow('clerk', c.name, min, max, samples, meter, acc);
+  return finishRow(view.kind, c.name, min, max, samples, meter, acc);
 }
+
+/** any monster kind (same driver as the clerk's) */
+export const runMonsterCase = runClerkCase;
 
 /** Reviewer-reported and derived cases: jumps, pose/speed mismatch, speed/direction steps. Speeds from the configs. */
 export function survivorStressCases(): StressCase[] {
@@ -381,11 +420,16 @@ export function survivorTurnCases(): StressCase[] {
   ];
 }
 
-export function clerkStressCases(): StressCase[] {
-  const sp = MONSTERS.clerk.speed;
-  const k = MONSTERS.clerk.behaviour.closingSpeedMult;
-  const turn = (MONSTERS.clerk.speed.turnRateDeg * Math.PI) / 180;
+export function clerkStressCases(): StressCase[] { return monsterStressCases('clerk'); }
+
+/** Snapshot jumps, pose/speed mismatch and turns at a kind's own speeds (closing and hunt multipliers included). */
+export function monsterStressCases(kind: MonsterKind): StressCase[] {
+  const sp = speedsOf(kind);
+  const def = (MONSTERS as unknown as Record<string, { behaviour: { closingSpeedMult?: number } }>)[kind];
+  const k = def.behaviour.closingSpeedMult ?? 1;
+  const turn = (sp.turnRateDeg * Math.PI) / 180;
   const P = (pose: MonsterPose, s: number, v = 0, extra: Partial<Seg> = {}): Seg => ({ s, pose, v: [v, 0], ...extra });
+  const lunge = sp.lunge > 0 ? sp.lunge : sp.chase;
   return [
     ...[2.0, 3.3, 4.0, sp.chase].map((v) => ({ name: `run -> twitch at ${v} m/s`, fps: 30, segs: [P('run', 1.5, v), P('twitch', 0.6, v)] })),
     { name: `still 1 s -> twitch burst ${(sp.investigate * 1.25 * 1.9).toFixed(2)} m/s`, fps: 30, segs: [P('still', 1), P('twitch', 0.4, sp.investigate * 1.25 * 1.9), P('run', 0.5, sp.investigate * 1.25 * 1.9)] },
@@ -395,8 +439,9 @@ export function clerkStressCases(): StressCase[] {
     { name: 'still + 1.4 m jump / 66 ms @60', fps: 60, segs: [P('still', 1), P('still', 1, 0, { jump: [1.4, 0, 4] })] },
     { name: 'teleport 2 m in one frame @10', fps: 10, segs: [P('still', 1), P('still', 1, 0, { jump: [2, 0, 1] })] },
     { name: `run at chase x closing ${(sp.chase * k).toFixed(2)}`, fps: 30, segs: [P('walk', 1, sp.investigate), P('run', 2, sp.chase * k)] },
-    { name: `lunge at lunge x closing ${(sp.lunge * k).toFixed(2)}`, fps: 30, segs: [P('run', 1, sp.chase * k), P('lunge', 1, sp.lunge * k)] },
-    { name: `turn in place ${MONSTERS.clerk.speed.turnRateDeg} deg/s (walk pose)`, fps: 30, segs: [P('walk', 3, 0, { yawRate: turn })], measureSlide: true },
+    { name: `lunge at lunge x closing ${(lunge * k).toFixed(2)}`, fps: 30, segs: [P('run', 1, sp.chase * k), P('lunge', 1, lunge * k)] },
+    { name: `walk ${sp.investigate} -> stop (stride hold)`, fps: 30, segs: [P('walk', 1.5, sp.investigate), P('still', 2.5)] },
+    { name: `turn in place ${Math.min(sp.turnRateDeg, 720)} deg/s (walk pose)`, fps: 30, segs: [P('walk', 3, 0, { yawRate: Math.min(turn, 4 * Math.PI) })], measureSlide: true },
     { name: `walk ${sp.investigate} turning 1.5 rad/s`, fps: 30, segs: [P('walk', 3, sp.investigate, { yawRate: 1.5 })], measureSlide: true },
     { name: `run ${sp.chase} turning 1 rad/s`, fps: 30, segs: [P('run', 3, sp.chase, { yawRate: 1 })], measureSlide: true },
   ];
@@ -425,20 +470,27 @@ export function fuzzSurvivorCase(seed: number, seconds: number): StressCase {
   return { name: `fuzz survivor seed ${seed} @${fps}`, fps, segs };
 }
 
-export function fuzzClerkCase(seed: number, seconds: number): StressCase {
+export function fuzzClerkCase(seed: number, seconds: number): StressCase { return fuzzMonsterCase(seed, seconds, 'clerk'); }
+
+/** Seeded random monster sequences: every pose, variant (0..9, beyond the pose count too), disguise switches. */
+export function fuzzMonsterCase(seed: number, seconds: number, kind: MonsterKind): StressCase {
   const r = new Rng(seed);
   const fps = r.pick([10, 20, 30, 60, 144]);
   const poses: MonsterPose[] = ['still', 'frozen', 'walk', 'search', 'twitch', 'grab', 'run', 'lunge', 'drag'];
+  const outfits = OUTFITS.outfits.map((o) => o.id);
   const segs: Seg[] = [];
   let t = 0;
   while (t < seconds) {
     const s = r.float(0.15, 1.4);
     const speed = r.chance(0.2) ? 0 : r.float(0, 10);
     const dir = r.float(-Math.PI, Math.PI);
-    const seg: Seg = { s, pose: r.pick(poses), v: [speed * Math.cos(dir), speed * Math.sin(dir)], yawRate: r.chance(0.5) ? r.float(-4.2, 4.2) : 0, headYaw: r.float(-1.5, 1.5) };
+    const seg: Seg = {
+      s, pose: r.pick(poses), v: [speed * Math.cos(dir), speed * Math.sin(dir)], yawRate: r.chance(0.5) ? r.float(-4.2, 4.2) : 0,
+      headYaw: r.float(-1.5, 1.5), variant: r.int(0, 9), disguise: r.chance(0.8) ? r.pick(outfits) : undefined,
+    };
     if (r.chance(0.15)) seg.jump = [r.float(-2, 2), r.float(-2, 2), r.int(1, 6)];
     segs.push(seg);
     t += s;
   }
-  return { name: `fuzz clerk seed ${seed} @${fps}`, fps, segs };
+  return { name: `fuzz ${kind} seed ${seed} @${fps}`, fps, segs };
 }

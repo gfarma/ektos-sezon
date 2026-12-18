@@ -3,6 +3,8 @@ import { TUNING, MONSTERS, KIT, PROPS } from '../core/config';
 import objectivesJson from '../config/objectives.json';
 import directorJson from '../config/director.json';
 import clientJson from '../config/client.json';
+import huntJson from '../config/hunt.json';
+import unlocksJson from '../config/unlocks.json';
 import type { MonsterKind } from './types';
 
 export { TUNING, KIT, PROPS };
@@ -15,6 +17,65 @@ export const RULES = objectivesJson.rules;
 export const CAMCORDER = { ...objectivesJson.camcorder, fovDeg: clientJson.camera.fovCamcorder };
 /** Eye height of a downed survivor: the client's downed camera (client.json downed.eyeY), for filming while down. */
 export const DOWNED_EYE_Y = clientJson.downed.eyeY;
+/** Hunt mode: abilities, cooldowns, radii (src/config/hunt.json). */
+export const HUNT = huntJson;
+export const STATUE = directorJson.statue;
+export const MIMIC = directorJson.mimic;
+export const REEL = objectivesJson.reel;
+export const SCORING = objectivesJson.scoring;
+
+export interface AbilityConfig {
+  cooldownS: number; announce: 'all' | 'hunter'; aimMaxM?: number; radiusM?: number; durationS?: number; rangeM?: number;
+  frontDeg?: number; lockS?: number; flickerS?: number; searchRadiusM?: number; minSurvivorDistM?: number; tries?: number;
+  prints?: number; spacingM?: number; stepS?: number; kinds?: string[];
+}
+export function abilityConfig(id: string): AbilityConfig | null {
+  return (HUNT.abilities as Record<string, AbilityConfig>)[id] ?? null;
+}
+/** Ability ids a monster kind may use in hunt mode (monsters.json hunt.abilities + hunt.json alwaysAllowed/extraAbilities). */
+export function huntAbilities(kind: MonsterKind): string[] {
+  const extra = (HUNT.extraAbilities as Record<string, string[]>)[kind] ?? [];
+  return [...new Set([...HUNT.alwaysAllowed, ...monsterConfig(kind).hunt.abilities, ...extra])].sort();
+}
+
+// ───────────────────────────── gear (unlocks.json) ─────────────────────────────
+
+/**
+ * Tuning numbers the Sim multiplies per player when gear maps an effect to them (unlocks.json effectTargets). Any
+ * other target (flashlight intensity, ...) is presentation and the client's. A path listed here is read through
+ * gearMult(p, path) where the Sim uses that number.
+ */
+export const SIM_GEAR_PATHS = [
+  'equipment.flashBatterySeconds', 'equipment.camBatterySeconds', 'equipment.flashlight.distance',
+  'noise.step_sneak', 'noise.step_walk', 'noise.step_run', 'player.staminaRunDrain',
+  'revive.bleedoutSeconds', 'revive.hitsPerDown',
+] as const;
+export type GearPath = typeof SIM_GEAR_PATHS[number];
+interface GearDef { id: string; effects: Record<string, number> }
+const GEAR = (unlocksJson as unknown as { gear: GearDef[]; effectTargets: Record<string, string[]>; gearSlots: number });
+
+/** Per-path multipliers for a roster's gear ids: product over the first gearSlots known, distinct gear items. */
+export function gearMultipliers(gearIds: readonly string[] | undefined): { mult: Record<string, number>; used: string[]; ignored: string[] } {
+  const mult: Record<string, number> = {};
+  const used: string[] = [], ignored: string[] = [];
+  const seen = new Set<string>();
+  for (const id of gearIds ?? []) {
+    const g = GEAR.gear.find((q) => q.id === id);
+    if (!g || seen.has(id) || used.length >= GEAR.gearSlots) { ignored.push(String(id)); continue; }
+    seen.add(id);
+    used.push(id);
+    for (const eff of Object.keys(g.effects).sort()) {
+      const v = g.effects[eff];
+      if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) continue;
+      for (const path of GEAR.effectTargets[eff] ?? []) mult[path] = (mult[path] ?? 1) * v;
+    }
+  }
+  return { mult, used, ignored };
+}
+/** Effects (unlocks.json gear effect names) whose every target the Sim applies. */
+export function simGearEffects(): string[] {
+  return Object.keys(GEAR.effectTargets).sort().filter((e) => GEAR.effectTargets[e].every((p) => (SIM_GEAR_PATHS as readonly string[]).includes(p)));
+}
 
 export type Range = [number, number];
 
@@ -30,9 +91,13 @@ export interface HunterBehaviour {
   searchS: number; searchSpots: number; doorOpenS: number; soloAggression: number; closingSpeedMult: number; memoryWeight: number;
 }
 export interface MonsterConfig {
-  brain: string; count: number; height: number; radius: number; visibleTo: string;
+  brain: string; count: number; height: number; radius: number; visibleTo: string; camcorderLayer?: string;
   speed: MonsterSpeed; senses: MonsterSenses;
-  behaviour: Partial<HunterBehaviour> & { soloAggression: number; closingSpeedMult: number };
+  behaviour: Partial<HunterBehaviour> & {
+    soloAggression: number; closingSpeedMult: number; wetFootprints?: boolean;
+    observedFreeze?: boolean; observerRangeM?: number; repositionWhenUnseenS?: Range; catchOnlyUnseen?: boolean;
+    fakePings?: boolean; fakePingEveryS?: Range; joinGroupChance?: number; mimicSteps?: boolean;
+  };
   hunt: { speedMult: number; sightRange: number; abilities: string[] };
 }
 

@@ -71,6 +71,8 @@ export interface PromptContext {
   exitItemKind: ItemKind | null;
   exitOpen: boolean;
   hidden: boolean;
+  /** layout.panel.kind: what the exit's target is (fuse panel, card reader, generator) */
+  panelKind?: string;
 }
 
 /** String key (client.prompt.*) + params for the aimed thing. */
@@ -91,7 +93,10 @@ export function promptKey(aim: Aim | null, ctx: PromptContext): { key: string; p
     case 'note': return { key: 'client.prompt.note' };
     case 'hide': return { key: 'client.prompt.hide' };
     case 'panel':
-      return ctx.exitItemKind && ctx.carrying.includes(ctx.exitItemKind) ? { key: 'client.prompt.panel_insert' } : { key: 'client.prompt.panel' };
+      // the insert prompt names the carried item; the waiting text names what the target is (a fuse panel needs
+      // fuses, a card reader cards, the generator a key and fuel): client.prompt.panel.<panelKind>
+      if (ctx.exitItemKind && ctx.carrying.includes(ctx.exitItemKind)) return { key: 'client.prompt.panel_insert', params: { item: ctx.exitItemKind } };
+      return { key: ctx.panelKind ? `client.prompt.panel.${ctx.panelKind}` : 'client.prompt.panel' };
     case 'exit': return { key: ctx.exitOpen ? 'client.prompt.exit_open' : 'client.prompt.exit_locked' };
     case 'elevator': return { key: 'client.prompt.elevator' };
     case 'bell': return { key: 'client.prompt.bell' };

@@ -8,7 +8,7 @@ import bankJson from '../config/audio.json';
 import type { Vec3 } from '../sim/types';
 import { Rng, hashString } from '../core/rng';
 import {
-  parseBank, resolveVariants, overrideIds, pickVariant, pickRate, distanceGain, edgeFade, occlusionTarget,
+  parseBank, resolveVariants, settleOverride, buildRecipe, overrideIds, pickVariant, pickRate, distanceGain, edgeFade, occlusionTarget,
   type BankJson, type BusId, type OverrideManifest, type SoundEntry, type VariantSpec,
 } from './bank';
 import { processVariant, compose, dbToGain, peakOf, softClipCurve, type ProcessParams, type ProcessReport } from './dsp';
@@ -100,6 +100,9 @@ export class AudioEngine {
   private readonly busGain = new Map<BusId, GainNode>();
   private readonly busBypass = new Map<BusId, GainNode>();
   private readonly hushGain = new Map<BusId, GainNode>();
+  /** reverb feed per bus, positional voices only (a heartbeat or a sting inside your head stays dry): fader -> hush -> sends */
+  private readonly wetFader = new Map<BusId, GainNode>();
+  private readonly wetHush = new Map<BusId, GainNode>();
   private busLevel: Record<BusName, number>;
   private threeListener: THREE.AudioListener | null = null;
   private readonly voices = new Set<Voice>();
@@ -116,9 +119,16 @@ export class AudioEngine {
   private reportsList: VariantReport[] = [];
   private st: EngineStats;
   private gestureHooked = false;
+  /** room reverb (set per floor by Ambience): reverb feeds (wetFader -> wetHush) of sfx/amb/music -> sends -> convolver -> duck (the catch cuts it) */
+  private reverb: { conv: ConvolverNode; ret: GainNode; sends: Map<BusId, GainNode>; durS: number; levels: Partial<Record<BusId, number>> } | null = null;
 
-  constructor(opts: { context?: BaseAudioContext; random?: () => number; baseUrl?: string } = {}) {
+  private readonly panningModel: PanningModelType;
+
+  /** panningModel overrides audio.json engine.panningModel: offline probes pass 'equalpower' (an HRTF PannerNode stalls
+   *  OfflineAudioContext rendering in headless Chromium here: 8 of 8 renders stopped at the first positional voice). */
+  constructor(opts: { context?: BaseAudioContext; random?: () => number; baseUrl?: string; panningModel?: PanningModelType } = {}) {
     this.ctx = opts.context ?? null;
+    this.panningModel = opts.panningModel ?? (BANK.engine.panningModel as PanningModelType);
     this.offline = typeof OfflineAudioContext !== 'undefined' && this.ctx instanceof OfflineAudioContext;
     this.cfg = BANK.engine;
     this.random = opts.random ?? Math.random;
@@ -173,6 +183,11 @@ export class AudioEngine {
       by.gain.value = this.cfg.buses[b];
       by.connect(this.master);
       this.busBypass.set(b, by);
+      const wf = ctx.createGain(), wh = ctx.createGain();
+      wf.gain.value = this.cfg.buses[b];
+      wf.connect(wh);
+      this.wetFader.set(b, wf);
+      this.wetHush.set(b, wh);
     }
   }
 
@@ -239,25 +254,39 @@ export class AudioEngine {
     if (ov.unknown.length) console.warn(`[audio] override manifest names unknown ids: ${ov.unknown.join(', ')}`);
 
     const entries = [...this.bank.values()].filter((e) => !only || only.includes(e.id));
-    const plan = entries.map((e) => ({ e, r: resolveVariants(e, manifest, this.baseUrl + this.cfg.baseDir, this.baseUrl + this.cfg.overrideDir) }));
+    const baseDir = this.baseUrl + this.cfg.baseDir, ovDir = this.baseUrl + this.cfg.overrideDir;
+    const plan = entries.map((e) => ({ e, r: resolveVariants(e, manifest, baseDir, ovDir) }));
     const urls = [...new Set(plan.flatMap((p) => p.r.urls))];
     this.st.expectedFiles += urls.length;
-    const total = urls.length + entries.length;
+    let total = urls.length + entries.length;
     let done = 0;
     const tick = () => { done++; onProgress?.(Math.min(1, done / Math.max(1, total))); };
 
     const decoded = new Map<string, AudioBuffer | null>();
-    let next = 0;
-    const worker = async () => {
-      while (next < urls.length) {
-        const url = urls[next++];
-        decoded.set(url, await this.fetchDecode(ctx, url));
-        tick();
-      }
+    const decodeAll = async (list: string[]) => {
+      let next = 0;
+      const worker = async () => {
+        while (next < list.length) {
+          const url = list[next++];
+          decoded.set(url, await this.fetchDecode(ctx, url));
+          tick();
+        }
+      };
+      await Promise.all(Array.from({ length: Math.max(1, this.cfg.loadConcurrency) }, worker));
     };
-    await Promise.all(Array.from({ length: Math.max(1, this.cfg.loadConcurrency) }, worker));
+    await decodeAll(urls);
+    // an override whose every file failed falls back to the built-in sound (a manifest typo must not silence an id)
+    for (const p of plan) {
+      const r = settleOverride(p.e, p.r, (u) => !!decoded.get(u), baseDir, ovDir);
+      if (r === p.r) continue;
+      this.warnOnce(`ovfail:${p.e.id}`, `[audio] '${p.e.id}': every override file failed, using the built-in sound`);
+      p.r = r;
+    }
+    const extra = [...new Set(plan.flatMap((p) => p.r.urls))].filter((u) => !decoded.has(u));
+    if (extra.length) { this.st.expectedFiles += extra.length; total += extra.length; await decodeAll(extra); }
 
     for (const { e, r } of plan) {
+      if (!buildRecipe(e, r.overridden).fromFiles) continue; // a mix: built below, from the layers loaded here
       const buffers: AudioBuffer[] = [];
       r.variants.forEach((v: VariantSpec, i: number) => {
         const ab = decoded.get(r.urls[i]);
@@ -273,9 +302,16 @@ export class AudioEngine {
         this.renderSynthInto(e, buffers);
       }
       let out = buffers;
-      if (e.compose && buffers.length > 0) out = this.composeVariants(e, buffers);
+      if (buildRecipe(e, r.overridden).compose && buffers.length > 0) out = this.composeVariants(e, buffers);
       if (out.length === 0 && !e.bed) this.st.silentSounds.push(e.id);
       this.sounds.set(e.id, { entry: e, buffers: out, last: -1, overridden: r.overridden });
+      tick();
+    }
+    for (const { e, r } of plan) {
+      if (!buildRecipe(e, r.overridden).mix) continue;
+      const out = this.mixVariants(e);
+      if (out.length === 0) this.st.silentSounds.push(e.id);
+      this.sounds.set(e.id, { entry: e, buffers: out, last: -1, overridden: false });
       tick();
     }
     this.st.sounds = this.sounds.size;
@@ -349,6 +385,32 @@ export class AudioEngine {
       for (let i = 0; i < s.length; i++) s[i] *= g;
       out.push(this.toBuffer(s, sr));
       this.reportsList.push({ id: e.id, variant: k, file: `compose:${count} hits`, source: 'compose', channelsIn: 1, leadMs: 0, peakDbBefore: 0, peakDbAfter: this.cfg.process.targetPeakDb, durS: s.length / sr, trimmedMs: 0 });
+    }
+    return out;
+  }
+
+  /** Layer other ids' processed buffers into new variants (mix entries): each variant takes a random variant of every
+   *  layer at its offset and gain, then is peak-normalised like a file. A missing layer warns and is left out. */
+  private mixVariants(e: SoundEntry): AudioBuffer[] {
+    const m = e.mix!;
+    const rng = new Rng(hashString(`mix:${e.id}`));
+    const layers = m.layers.map((l) => ({ l, s: this.sounds.get(l.id) })).filter(({ l, s }) => {
+      if (s && s.buffers.length > 0) return true;
+      this.warnOnce(`mix:${e.id}:${l.id}`, `[audio] '${e.id}': mix layer '${l.id}' has no data, left out`);
+      return false;
+    });
+    if (layers.length === 0) return [];
+    const sr = layers[0].s!.buffers[0].sampleRate;
+    const out: AudioBuffer[] = [];
+    for (let k = 0; k < m.variants; k++) {
+      const parts = layers.map(({ l, s }) => ({ x: s!.buffers[rng.int(0, s!.buffers.length - 1)].getChannelData(0), o: Math.round((l.atS ?? 0) * sr), g: dbToGain(l.gainDb ?? 0) }));
+      const len = Math.max(...parts.map((q) => q.o + q.x.length));
+      const y = new Float32Array(len);
+      for (const q of parts) for (let i = 0; i < q.x.length; i++) y[q.o + i] += q.x[i] * q.g;
+      const g = dbToGain(this.cfg.process.targetPeakDb) / Math.max(1e-9, peakOf(y));
+      for (let i = 0; i < len; i++) y[i] *= g;
+      out.push(this.toBuffer(y, sr));
+      this.reportsList.push({ id: e.id, variant: k, file: `mix:${m.layers.map((l) => l.id).join('+')}`, source: 'compose', channelsIn: 1, leadMs: 0, peakDbBefore: 0, peakDbAfter: this.cfg.process.targetPeakDb, durS: len / sr, trimmedMs: 0 });
     }
     return out;
   }
@@ -440,13 +502,15 @@ export class AudioEngine {
       v.lp.Q.value = this.cfg.occlusion.q;
       v.occ = ctx.createGain();
       v.panner = ctx.createPanner();
-      v.panner.panningModel = this.cfg.panningModel as PanningModelType;
+      v.panner.panningModel = this.panningModel;
       v.panner.distanceModel = e.model;
       v.panner.refDistance = e.ref;
       v.panner.maxDistance = e.max;
       v.panner.rolloffFactor = e.model === 'linear' ? Math.min(1, e.rolloff) : e.rolloff;
       v.panner.positionX.value = h.pos.x; v.panner.positionY.value = h.pos.y; v.panner.positionZ.value = h.pos.z;
       v.gain.connect(v.lp); v.lp.connect(v.occ); v.occ.connect(v.panner); v.panner.connect(out);
+      const wet = e.noDuck ? undefined : this.wetFader.get(h.bus);
+      if (wet) v.panner.connect(wet); // positional voices feed the room reverb (post-panner: the echo comes from where it is)
       // first occlusion evaluation happens now and is applied without a glide (a sound behind walls starts muffled)
       v.occN = this.occlusionFn ? this.occlusionFn(h.pos, this.listener) : 0;
       v.nextOccAt = now + this.random() / this.cfg.occlusion.evalHz;
@@ -539,6 +603,8 @@ export class AudioEngine {
     const now = this.ctx!.currentTime;
     if (bus === 'master') { glide(this.master.gain, this.cfg.buses.master * g, now, this.cfg.busSmoothS); return; }
     glide(this.busGain.get(bus)!.gain, this.cfg.buses[bus] * g, now, this.cfg.busSmoothS);
+    const wf = this.wetFader.get(bus);
+    if (wf) glide(wf.gain, this.cfg.buses[bus] * g, now, this.cfg.busSmoothS);
     const by = this.busBypass.get(bus);
     if (by) glide(by.gain, this.cfg.buses[bus] * g, now, this.cfg.busSmoothS);
   }
@@ -557,10 +623,61 @@ export class AudioEngine {
   hush(level01: number, attackS: number, holdS: number, releaseS: number): void {
     const now = this.ensure().currentTime;
     for (const b of ['amb', 'music'] as BusId[]) {
-      const g = this.hushGain.get(b)!.gain;
-      glide(g, level01, now, attackS / 3);
-      g.setTargetAtTime(1, now + attackS + holdS, releaseS / 3);
+      for (const g of [this.hushGain.get(b)!.gain, this.wetHush.get(b)!.gain]) {
+        glide(g, level01, now, attackS / 3);
+        g.setTargetAtTime(1, now + attackS + holdS, releaseS / 3);
+      }
     }
+  }
+
+  /** Room reverb for the current floor (Ambience sets it from audio.json). `ir` must be at the context sample rate (a
+   *  ConvolverNode refuses others); it is used as is (normalize off: a unit-energy IR keeps the send level meaningful).
+   *  sends[bus] = linear send level of the bus's reverb feed: positional voices (and what Ambience routes through
+   *  reverbInput) after the bus fader and hush; non-positional voices stay dry. A new reverb fades in over fadeS while the old one
+   *  fades out and is released after its tail; null = fade the reverb out. */
+  setReverb(ir: AudioBuffer | null, sends: Partial<Record<BusId, number>> = {}, fadeS = 0.5): void {
+    const ctx = this.ensure(), now = ctx.currentTime, tc = Math.max(1e-3, fadeS / 3);
+    const old = this.reverb;
+    this.reverb = null;
+    if (old) {
+      for (const g of old.sends.values()) glide(g.gain, 0, now, tc);
+      const release = () => {
+        for (const [b, g] of old.sends) { try { this.wetHush.get(b)?.disconnect(g); } catch { /* gone */ } try { g.disconnect(); } catch { /* gone */ } }
+        try { old.conv.disconnect(); old.ret.disconnect(); } catch { /* gone */ }
+      };
+      // offline renders keep it connected (its sends are at zero): a timer would cut the tail of a render in progress
+      if (!this.offline && typeof setTimeout !== 'undefined') setTimeout(release, (fadeS + old.durS + this.cfg.cleanupPadS) * 1000);
+    }
+    if (!ir) return;
+    const conv = ctx.createConvolver();
+    conv.normalize = false;
+    conv.buffer = ir;
+    const ret = ctx.createGain();
+    conv.connect(ret);
+    ret.connect(this.duckGain);
+    const map = new Map<BusId, GainNode>();
+    const levels: Partial<Record<BusId, number>> = {};
+    for (const b of ['sfx', 'amb', 'music'] as BusId[]) {
+      const v = sends[b] ?? 0;
+      if (!(v > 0)) continue;
+      const g = ctx.createGain();
+      g.gain.value = fadeS > 0 ? 0 : v;
+      this.wetHush.get(b)!.connect(g);
+      g.connect(conv);
+      if (fadeS > 0) glide(g.gain, v, now, tc);
+      map.set(b, g);
+      levels[b] = v;
+    }
+    this.reverb = { conv, ret, sends: map, durS: ir.duration, levels };
+  }
+
+  /** Reverb feed of a bus (fader and hush applied after it): Ambience routes non-positional loops that belong in the
+   *  room (the finale music box) here as well as to busInput(). Nothing reaches the reverb otherwise but positional voices. */
+  reverbInput(bus: BusId): AudioNode { this.ensure(); return this.wetFader.get(bus) ?? this.busGain.get(bus)!; }
+
+  /** The current room reverb: IR length and send levels (debug / tests). */
+  reverbInfo(): { active: boolean; durS: number; sends: Partial<Record<BusId, number>> } {
+    return this.reverb ? { active: true, durS: this.reverb.durS, sends: { ...this.reverb.levels } } : { active: false, durS: 0, sends: {} };
   }
 
   /** Input node of a bus (Ambience connects its live layers here). */
@@ -661,6 +778,7 @@ export class AudioEngine {
     for (const v of [...this.voices]) { try { v.src.stop(); } catch { /* ignore */ } this.release(v); }
     this.virtuals.clear();
     this.tickers.clear();
+    if (this.reverb) { try { this.reverb.conv.disconnect(); this.reverb.ret.disconnect(); for (const g of this.reverb.sends.values()) g.disconnect(); } catch { /* ignore */ } this.reverb = null; }
     this.threeListener?.removeFromParent();
   }
 }

@@ -30,6 +30,8 @@ export interface Link {
   describe?(): Record<string, unknown>;
   /** diagnostics: ICE candidate-pair RTT in seconds (PeerTransport only) */
   iceRtt?(): Promise<number | null>;
+  /** 'rel' messages that are part-way in (chunked transports only; others deliver every message whole) */
+  pendingRel?(): number;
 }
 
 export interface Transport {
@@ -40,6 +42,11 @@ export interface Transport {
   connect(roomId: string): Promise<Link>;
   /** Stop listening and close every link this transport made. */
   close(): void;
+  /** Host, right before close() when it leaves on purpose: tell every connected player over a second path, so a player
+   *  whose connection-close signal is lost still learns at once (PeerTransport: a message relayed by the broker).
+   *  Absent where a close always arrives (LocalTransport: a BroadcastChannel post is delivered whole). Returns how many
+   *  players were told. Never called for a crash (there is nobody left to call it). */
+  farewell?(): number;
 }
 
 /** listen() on an id someone else already holds; the host session retries with a new code. */

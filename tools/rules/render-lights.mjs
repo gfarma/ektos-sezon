@@ -32,11 +32,9 @@ const FOR_OF = new RegExp(String.raw`\bfor\s*\(\s*(?:const|let|var)\s+([A-Za-z_$
 const PARAM_TYPED = /\(\s*([A-Za-z_$][\w$]*)\s*:\s*(?:THREE\.)?\w*Light\b/g;
 
 // Allowed: the pool itself, the quality micro-benchmark (its own throwaway scene), test sandboxes, unit tests.
+// The ambient fill is the pool's own HemisphereLight (LightPool.setAmbient, wave 2): the level view no longer builds
+// one, so the wave-1 exception for src/level/view.ts is gone and an ambient light there fails like any other.
 const ALLOW = ['src/render/lights.ts', 'src/render/flashlight.ts', 'src/render/renderer.ts', 'src/sandbox/'];
-// Narrow exception: the level's constant ambient fill (one Hemisphere/Ambient light built WITH the level, before the
-// round starts and never removed during it: SPEC FORBID is about adding/removing lights after round start).
-// Any other light type, or any visibility/remove/add/clone of a light, still fails in these files.
-const AMBIENT_OK = { 'src/level/view.ts': /new\s+(?:THREE\.)?(?:Hemisphere|Ambient)Light\s*\(/ };
 const ASSET_DIR = 'public';
 
 function walk(d, ext, out = []) {
@@ -72,7 +70,7 @@ export function checkSource(norm, text) {
     if (!line.trim()) return;
     const at = `${norm}:${i + 1}`;
     const show = raw.trim().slice(0, 90);
-    if (NEW_LIGHT.test(line) && !(AMBIENT_OK[norm] && AMBIENT_OK[norm].test(line))) out.push(`${at}: creates a light outside the pool: ${show}`);
+    if (NEW_LIGHT.test(line)) out.push(`${at}: creates a light outside the pool: ${show}`);
     for (const m of line.matchAll(VISIBLE_W)) {
       if (lightChain(m[1], lightVars) || /\bisLight\b/.test(line)) out.push(`${at}: toggles light visibility (use intensity): ${show}`);
     }
@@ -136,9 +134,9 @@ export function selftest() {
   const caughtLines = new Set(bad.map((v) => Number(v.split(':')[1])));
   const missed = PLANTED.filter((_, i) => !caughtLines.has(i + 1));
   const falsePos = check(['src/client/lookalike.ts'], () => LOOKALIKES.join('\n')).violations;
-  const ambientOk = check(['src/level/view.ts'], () => 'const amb = new THREE.HemisphereLight(1, 2, 0.1);').violations;
-  const otherInLevel = check(['src/level/view.ts'], () => 'const p = new THREE.PointLight(1, 2);').violations;
-  if (ambientOk.length || otherInLevel.length !== 1) falsePos.push(`ambient exception: ${ambientOk.length} flagged, point light in level ${otherInLevel.length}`);
+  // the level view's old ambient exception is gone: an ambient light there must fail too
+  const ambientInLevel = check(['src/level/view.ts'], () => 'const amb = new THREE.HemisphereLight(1, 2, 0.1);').violations;
+  if (ambientInLevel.length !== 1) missed.push(`level ambient light not flagged (${ambientInLevel.length})`);
   const json = JSON.stringify({ asset: { version: '2.0' }, extensionsUsed: ['KHR_lights_punctual'] });
   const pad = (4 - (json.length % 4)) % 4;
   const body = Buffer.from(json + ' '.repeat(pad));
@@ -150,5 +148,5 @@ export function selftest() {
     console.log(`  render-lights selftest: missed ${JSON.stringify(missed)} falsePositives ${JSON.stringify(falsePos)} glb ${model.length}`);
     return { checked: PLANTED.length, violations: [] };
   }
-  return { checked: PLANTED.length + LOOKALIKES.length + 1, violations: [...bad, ...model] };
+  return { checked: PLANTED.length + LOOKALIKES.length + 2, violations: [...bad, ...model, ...ambientInLevel] };
 }

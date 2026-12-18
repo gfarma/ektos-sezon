@@ -1,0 +1,17 @@
+asset: ambientcg:Marble020
+page: https://ambientcg.com/a/Marble020
+download: https://ambientcg.com/get?file=Marble020_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: marble_lux
+maps: color, normal, orm
+process: {}
+orm_sources: ao=white roughness=map metalness=white(scalar decides)
+hash: c69042e7688ab6b8
+file: color.ktx2 197786
+file: normal.ktx2 449387
+file: orm.ktx2 35094
+file: color_512.ktx2 66592
+file: normal_512.ktx2 98771
+file: orm_512.ktx2 12901

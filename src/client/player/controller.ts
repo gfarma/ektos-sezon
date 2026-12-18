@@ -93,6 +93,8 @@ export class LocalPlayerController {
   private bobAmp = 0;
   /** pending correction blend (from a host 'correct' event) */
   private corr: { dx: number; dy: number; dz: number; left: number; total: number } | null = null;
+  /** forced burst along the facing (hunt-mode lunge), set by lunge() */
+  private burst: { speed: number; left: number } | null = null;
   headBobScale = 1;
 
   constructor(spawn: Vec3, yaw: number, private tp: PlayerTuning = TUNING.player) {
@@ -126,7 +128,13 @@ export class LocalPlayerController {
     this.pos = { ...p };
     this.vx = 0; this.vz = 0; this.vy = 0;
     this.corr = null;
+    this.burst = null;
   }
+
+  /** A short burst at `speed` along the facing for `seconds`, whatever the keys say (the host's lunge, predicted). */
+  lunge(speed: number, seconds: number): void { this.burst = seconds > 0 && speed > 0 ? { speed, left: seconds } : null; }
+
+  get lunging(): boolean { return !!this.burst; }
 
   update(dt: number, inp: MoveInput, world: ICollisionWorld, auth: ControllerAuth): ControllerFrame {
     const tp = this.tp;
@@ -163,6 +171,15 @@ export class LocalPlayerController {
     const speeding = Math.hypot(tvx, tvz) > this.speed;
     const rate = (speeding ? tp.accel : tp.decel) * dt;
     if (dv <= rate || dv < 1e-6) { this.vx = tvx; this.vz = tvz; } else { this.vx += (dvx / dv) * rate; this.vz += (dvz / dv) * rate; }
+    if (this.burst) {
+      if (auth.frozen) this.burst = null;
+      else {
+        this.vx = -Math.sin(this.yaw) * this.burst.speed;
+        this.vz = -Math.cos(this.yaw) * this.burst.speed;
+        this.burst.left -= dt;
+        if (this.burst.left <= 0) this.burst = null;
+      }
+    }
 
     // gravity
     this.vy -= tp.gravity * dt;
@@ -196,7 +213,7 @@ export class LocalPlayerController {
 
     // gait reported to the host: from actual horizontal speed so walking into a wall is not "running"
     const actual = this.speed;
-    this.gait = actual < CLIENT.controller.idleSpeed ? 'idle' : target === 'idle' ? 'walk' : target;
+    this.gait = actual < CLIENT.controller.idleSpeed ? 'idle' : this.burst ? 'run' : target === 'idle' ? 'walk' : target;
 
     // eye height
     const eyeTarget = this.stance === 'crouch' ? tp.eyeCrouch : tp.eyeStand;

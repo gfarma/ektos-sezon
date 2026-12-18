@@ -187,10 +187,15 @@ export class Director {
     const scare = scareKinds().find(([, k]) => k.target === shot.targetKind && k.effect === 'shot_window');
     if (!scare) return;
     if (w.playTime < S.firstAfterS) return; // no free shot in the first seconds of play
-    const cd = this.shotTriggers < S.minTriggers ? S.cooldownS : S.repeatCooldownS;
+    if (this.shotTriggers >= S.maxTriggers) return; // the elevator is not a metronome
+    const repeat = this.shotTriggers >= S.minTriggers;
+    const cd = repeat ? S.repeatCooldownS : S.cooldownS;
     if (w.time - this.lastShotTrigger < cd) return;
     const tp = shot.target.pos;
-    const near = alive.find((s) => !s.hiddenIn && dist2(s.pos, tp) <= S.filmNearM && losSlack(w.collision, s.eye, tp, S.losSlackM));
+    // After the guaranteed triggers, a repeat needs someone near it with the camcorder up (trying to film it), not a
+    // survivor who happens to loiter there.
+    const near = alive.find((s) => !s.hiddenIn && (!repeat || !S.repeatNeedsCamcorder || s.camcorder)
+      && dist2(s.pos, tp) <= S.filmNearM && losSlack(w.collision, s.eye, tp, S.losSlackM));
     if (!near) return;
     const [name] = scare;
     this.lastShotTrigger = w.time;

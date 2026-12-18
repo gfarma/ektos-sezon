@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { Rng } from '../core/rng';
 import type { MonsterSnap, PlayerSnap, Snapshot } from '../sim/types';
 import { SnapshotInterpolator, angleDelta, createInterpSample, lerpAngle, wrapAngle } from './interp';
+import { NET } from './protocol';
 
 const P = (x: number, over: Partial<PlayerSnap> = {}): PlayerSnap => ({
   id: 'p2', pos: { x, y: 0, z: 0 }, yaw: 0, pitch: 0, stance: 'stand', gait: 'walk', life: 'alive', role: 'survivor', flashlight: false,
@@ -171,5 +173,103 @@ describe('SnapshotInterpolator: caller-owned output (no per-frame allocation)', 
     it.push(S(3, 0.2, [P(2, { id: 'p1' })]), 200);
     const s2 = it.sample(150, out);
     expect([...s2.players.keys()]).toEqual(['p1']);
+  });
+});
+
+describe('SnapshotInterpolator: arrival clock (sim time falls behind / the receiving tab stalls / the network jitters)', () => {
+  const HZ = 15, IV = 1000 / HZ, LAT = 30, FRAME = 1000 / 60;
+  const CONFIRM = NET.interpClockConfirmS * 1000;
+  interface Arrival { simT: number; recv: number }
+  interface Run { resets: number; holdMsAfter: number; firstInterpAfter: number; maxRewindMs: number; maxLagMs: number; maxErr: number; modes: Record<string, number> }
+  /** Feeds arrivals (handled in recv order) and samples at `samples` local times (arrivals first on a tie).
+   *  The remote player stands at x = sim time (1 m/s), so an interpolated position must equal the rendered time.
+   *  `after`: local ms from which hold time, the first interpolated frame and the lag are measured. Lag: how far the
+   *  rendered time is behind where it belongs (snapshots sent at sim time, received LAT ms later: now - LAT - delay). */
+  function drive(arrivals: Arrival[], samples: number[], after: number): Run {
+    const it = new SnapshotInterpolator({ delayMs: 120, extrapolateMs: 100 });
+    const ev = [...arrivals.map((a) => ({ at: a.recv, a })), ...samples.map((t) => ({ at: t, a: null as Arrival | null }))]
+      .sort((x, y) => x.at - y.at || (x.a ? 0 : 1) - (y.a ? 0 : 1));
+    const modes: Record<string, number> = {};
+    let hold = 0, first = -1, prevT: number | null = null, maxRewind = 0, maxLag = 0, maxErr = 0, tick = 0;
+    for (const e of ev) {
+      if (e.a) { it.push(S(++tick, e.a.simT, [P(e.a.simT)], [M(e.a.simT, { variant: 2, disguise: { outfit: 'coat', name: 'Maria' } })]), e.a.recv); continue; }
+      const smp = it.sample(e.at);
+      modes[smp.mode] = (modes[smp.mode] ?? 0) + 1;
+      if (smp.mode !== 'empty') { // 'empty' reports renderTime 0
+        if (prevT !== null && prevT - smp.renderTime > maxRewind) maxRewind = prevT - smp.renderTime;
+        prevT = smp.renderTime;
+      }
+      if (smp.mode === 'interp') maxErr = Math.max(maxErr, Math.abs(smp.players.get('p2')!.pos.x - smp.renderTime));
+      if (e.at >= after) {
+        if (smp.mode !== 'empty') maxLag = Math.max(maxLag, (e.at - LAT - 120) / 1000 - smp.renderTime);
+        if (smp.mode === 'hold') hold += FRAME;
+        if (smp.mode === 'interp' && first < 0) first = e.at - after;
+      }
+      const m = smp.monsters.get('m1');
+      if (m) { expect(m.variant).toBe(2); expect(m.disguise).toEqual({ outfit: 'coat', name: 'Maria' }); } // wave-2 fields survive blending
+    }
+    return { resets: it.stats.clockResets, holdMsAfter: Math.round(hold), firstInterpAfter: Math.round(first), maxRewindMs: Math.round(maxRewind * 1e4) / 10, maxLagMs: Math.round(maxLag * 1e4) / 10, maxErr, modes };
+  }
+  const frames = (from: number, to: number) => { const out: number[] = []; for (let t = from; t <= to; t += FRAME) out.push(t); return out; };
+
+  /** 3 s of 15 Hz snapshots, then sim time stands still for gapS of local time (a paused solo round; a host stall
+   *  beyond maxCatchUpSteps), then 3 s more. Measured from the first snapshot after the gap. */
+  function simGap(gapS: number): Run {
+    const arr: Arrival[] = [];
+    for (let i = 0; i <= 45; i++) arr.push({ simT: i / HZ, recv: i * IV + LAT });
+    const resume = 45 * IV + gapS * 1000;
+    for (let i = 1; i <= 45; i++) arr.push({ simT: (45 + i) / HZ, recv: resume + i * IV + LAT });
+    return drive(arr, frames(LAT, resume + 46 * IV + LAT), resume + IV + LAT);
+  }
+
+  it('a sim-time gap of 0.15 s .. 5 s: remote entities move again within interpClockConfirmS + 1 snapshot, not ~2 s later (planted: threshold 0.5 s)', () => {
+    for (const g of [0.15, 0.2, 0.3, 0.5, 1, 5]) {
+      const r = simGap(g);
+      console.log(`[interp] sim-time gap ${g} s: hold ${r.holdMsAfter} ms and first interpolated frame at +${r.firstInterpAfter} ms after the first snapshot past the gap, clock rebuilds ${r.resets}, max error ${r.maxErr.toFixed(4)} m, modes ${JSON.stringify(r.modes)}`);
+      expect(r.resets, `gap ${g}`).toBe(1);
+      expect(r.holdMsAfter, `gap ${g}`).toBeLessThanOrEqual(CONFIRM + IV + FRAME);
+      expect(r.firstInterpAfter, `gap ${g}`).toBeGreaterThanOrEqual(0);
+      expect(r.firstInterpAfter, `gap ${g}`).toBeLessThanOrEqual(CONFIRM + IV + FRAME);
+      expect(r.maxErr).toBeLessThan(1e-9);
+    }
+    const tiny = simGap(0.05); // below interpClockLateS: no rebuild, nothing held
+    console.log(`[interp] sim-time gap 0.05 s: hold ${tiny.holdMsAfter} ms, clock rebuilds ${tiny.resets}`);
+    expect(tiny.resets).toBe(0);
+    expect(tiny.holdMsAfter).toBe(0);
+  });
+
+  it('a stall of the RECEIVING tab (queued snapshots handled in one burst) never rebuilds the clock or drops the view behind (planted: no confirmation)', () => {
+    for (const stallS of [0.3, 0.6, 1.5]) {
+      const arr: Arrival[] = [];
+      const s0 = 3000, s1 = s0 + stallS * 1000;
+      let burst = 0;
+      for (let i = 0; i <= 120; i++) {
+        let recv = i * IV + LAT;
+        if (recv >= s0 && recv < s1) recv = s1 + 0.3 * burst++; // handled back to back once the tab runs again
+        arr.push({ simT: i / HZ, recv });
+      }
+      // no frame runs during the stall; one frame squeezes in right after the first queued snapshot (worst case)
+      const smp = [...frames(LAT, s0), s1 + 0.1, ...frames(s1 + 0.3 * burst + 1, 120 * IV + LAT)];
+      const r = drive(arr, smp, s1);
+      console.log(`[interp] receiving tab stalled ${stallS} s (${burst} snapshots in one burst): clock rebuilds ${r.resets}, rendered time at most ${r.maxLagMs} ms behind where it belongs after the stall, largest rewind ${r.maxRewindMs} ms, max error ${r.maxErr.toFixed(4)} m, modes ${JSON.stringify(r.modes)}`);
+      expect(r.resets, `stall ${stallS}`).toBe(0);
+      expect(r.maxRewindMs, `stall ${stallS}`).toBeLessThanOrEqual(1);
+      expect(r.maxLagMs, `stall ${stallS}`).toBeLessThanOrEqual(1); // the old single-arrival reset: about the stall length
+    }
+  });
+
+  it('network jitter (0..40 ms; a lone +150 ms spike every 2 s; two in a row once) never rebuilds the clock (planted: an on-time arrival does not end a run)', () => {
+    const rng = new Rng(77);
+    const arr: Arrival[] = [];
+    for (let i = 0; i <= 900; i++) {
+      let recv = i * IV + LAT + rng.float(0, 40);
+      if (i % 30 === 15 || i === 466) recv += 150;
+      arr.push({ simT: i / HZ, recv });
+    }
+    const r = drive(arr, frames(LAT, 900 * IV + LAT), 0);
+    const total = Object.values(r.modes).reduce((a, b) => a + b, 0);
+    console.log(`[interp] 60 s of jitter with spikes: clock rebuilds ${r.resets}, interpolated ${((100 * (r.modes.interp ?? 0)) / total).toFixed(1)} % of frames, largest rewind ${r.maxRewindMs} ms, modes ${JSON.stringify(r.modes)}`);
+    expect(r.resets).toBe(0);
+    expect((r.modes.interp ?? 0) / total).toBeGreaterThan(0.95);
   });
 });

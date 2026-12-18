@@ -1,20 +1,50 @@
-// Generator: determinism and the SPEC fairness acceptance over many seeds (LEVEL_SEEDS, default 500).
-// Every criterion prints min / mean / max with its sample count; a failing seed is listed with its numbers.
+// Generator: determinism and the SPEC fairness acceptance over many seeds (LEVEL_SEEDS, default 500) on every floor
+// (LEVEL_FLOORS, default all: lobby rooms basement pool penthouse finale). Every criterion prints min / mean / max
+// with its sample count; a failing seed is listed with its numbers.
 import { describe, expect, it } from 'vitest';
 import { TUNING } from '../core/config';
-import type { Vec3 } from '../sim/types';
+import type { FloorId, ItemKind, Vec3 } from '../sim/types';
 import { CollisionWorld } from './collision';
 import { generateLevel, lastGenStats } from './generator';
 import type { LevelLayout, Side } from './layout';
 import { NavGrid } from './navgrid';
-import { CELL, FLOORS, SIDES, SOLID_EDGES, edgeKey, localBoxToWorld, propLocalBounds, resolveFloor, type SolidBox } from './catalog';
+import { CELL, FLOORS, SIDES, SOLID_EDGES, architectureBoxes, cameraYaw, doorSlab, edgeKey, isBasinZone, localBoxToWorld, localToWorld, propBoxes, propLocalBounds, resolveFloor, type SolidBox } from './catalog';
 
 const ENV = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
 const SEEDS = Number(ENV.LEVEL_SEEDS ?? 500);
+const ALL_FLOORS: FloorId[] = ['lobby', 'rooms', 'basement', 'pool', 'penthouse', 'finale'];
+const FLOOR_LIST = (ENV.LEVEL_FLOORS ? ENV.LEVEL_FLOORS.split(',') : ALL_FLOORS) as FloorId[];
 const FLOOR = resolveFloor('lobby');
 const P = FLOOR.def.params;
-const ZONES = FLOOR.def.zones;
 const DIRS: ReadonlyArray<readonly [number, number]> = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+
+/** Objective item kinds and counts of a floor (params.fuses.kinds, default fuses). */
+export function objectiveKindsOf(floor: FloorId): Array<{ item: ItemKind; count: number }> {
+  const p = resolveFloor(floor).def.params;
+  return p.fuses.kinds ?? [{ item: 'fuse', count: p.fuses.count }];
+}
+
+/** The start hall's door to the corridor (the room the spawn is in; the lobby's door:reception). */
+export function startDoorOf(L: LevelLayout): LevelLayout['doors'][number] {
+  const sp = L.spawn.players[0];
+  const room = L.cells[Math.floor(sp.z / CELL) * L.w + Math.floor(sp.x / CELL)].room;
+  return doorBetween(L, room, 'corridor')!;
+}
+/** The door between two rooms (first by id), or null. */
+function doorBetween(L: LevelLayout, a: string, b: string): LevelLayout['doors'][number] | null {
+  for (const d of [...L.doors].sort((p, q) => (p.id < q.id ? -1 : 1))) {
+    const [dx, dz] = DIRS[d.side];
+    const r1 = L.cells[d.cz * L.w + d.cx]?.room, r2 = L.cells[(d.cz + dz) * L.w + d.cx + dx]?.room;
+    if ((r1 === a && r2 === b) || (r1 === b && r2 === a)) return d;
+  }
+  return null;
+}
+/** The door from the panel's room to the corridor (null when the panel hangs in the corridor). */
+function panelDoorOf(L: LevelLayout): LevelLayout['doors'][number] | null {
+  const st = { x: L.panel.pos.x + Math.sin(L.panel.yaw) * 0.6, z: L.panel.pos.z + Math.cos(L.panel.yaw) * 0.6 };
+  const room = L.cells[Math.floor(st.z / CELL) * L.w + Math.floor(st.x / CELL)].room;
+  return room === 'corridor' ? null : doorBetween(L, room, 'corridor');
+}
 
 function summary(name: string, xs: number[], unit = ''): string {
   const fin = xs.filter((x) => Number.isFinite(x));
@@ -55,10 +85,20 @@ export interface Fairness {
   requiredSkipped: string[];
   fuseRelaxed: number;
   attempts: number;
+  /** guest room 214: present, its door not locked, a point in it reachable from the spawn (null = the floor has no 2xx) */
+  room214: boolean | null;
+  /** nav paths (spawn → every patrol node, objective item, hide exit) with a point or a straight piece over a pool basin cell */
+  basinCrossings: number;
+  basinPathsChecked: number;
+  /** smallest distance (m) of any sampled path point from a basin cell (Infinity without a basin) */
+  basinClearM: number;
+  /** the exit's target (panel) reachable from the spawn with the start door states */
+  panelReachable: boolean;
 }
 
 /** Cell-level circulation graph: circulation-zone cells joined through non-solid edges (no locked doors). */
 function circulationGraph(L: LevelLayout): Map<number, number[]> {
+  const ZONES = resolveFloor(L.floor).def.zones;
   const doorByEdge = new Map(L.doors.map((d) => [edgeKey(d.cx, d.cz, d.side), d]));
   const circ = (i: number): boolean => !!ZONES[L.cells[i].zone]?.circulation;
   const g = new Map<number, number[]>();
@@ -158,6 +198,28 @@ export interface Dressing {
   exitDoorSign: boolean;
   maxSignGap: number;
   doorSignsSkipped: number;
+  /** hide spots whose view (median of 9 rays, ±20° around the hide yaw, eye height) ends within HIDE_VIEW_MIN_M on a
+   *  wall, door or another prop (the hidden player stares at a wall: the bar counter's old hide yaw) */
+  hideViewShort: string[];
+  /** median free view distance of every hide spot (m) */
+  hideViewM: number[];
+}
+
+const HIDE_VIEW_MIN_M = 1.0;
+/** Ray vs oriented box (rotation about Y): entry distance along a unit direction (0 when inside), or Infinity. */
+function rayBoxT(o: Vec3, d: Vec3, b: SolidBox): number {
+  const c = Math.cos(b.yaw), s = Math.sin(b.yaw);
+  const px = o.x - b.cx, pz = o.z - b.cz;
+  const lo = [px * c - pz * s, o.y - b.cy, px * s + pz * c], ld = [d.x * c - d.z * s, d.y, d.x * s + d.z * c], h = [b.hx, b.hy, b.hz];
+  let t0 = -Infinity, t1 = Infinity;
+  for (let a = 0; a < 3; a++) {
+    if (Math.abs(ld[a]) < 1e-12) { if (lo[a] < -h[a] || lo[a] > h[a]) return Infinity; continue; }
+    let ta = (-h[a] - lo[a]) / ld[a], tb = (h[a] - lo[a]) / ld[a];
+    if (ta > tb) [ta, tb] = [tb, ta];
+    t0 = Math.max(t0, ta); t1 = Math.min(t1, tb);
+    if (t0 > t1) return Infinity;
+  }
+  return t1 < 0 ? Infinity : Math.max(0, t0);
 }
 
 /** Signs and light boxes vs props, hide exits vs solids, exit-sign wayfinding gaps. */
@@ -222,8 +284,7 @@ export function measureDressing(L: LevelLayout, C?: CollisionWorld): Dressing {
     if (sg.textKey === 'sign.exit') { if (ci === exitCell) exitDoorSign = true; } else direction++;
   }
   let maxGap = 0;
-  for (const id of ['door:reception', 'door:electrical']) {
-    const d = L.doors.find((x) => x.id === id);
+  for (const d of [startDoorOf(L), panelDoorOf(L)]) {
     if (!d) continue;
     const o = L.cells[d.cz * L.w + d.cx];
     const [dx, dz] = DIRS[d.side];
@@ -233,13 +294,34 @@ export function measureDressing(L: LevelLayout, C?: CollisionWorld): Dressing {
     let last = 0;
     pth.forEach((ci, k) => { if (signCells.has(ci) || k === pth.length - 1) { maxGap = Math.max(maxGap, k - last); last = k; } });
   }
+  // what a hidden player sees: free distance from the eye before a wall, a closed door or ANOTHER prop
+  const walls = architectureBoxes(L);
+  const doorBoxes = L.doors.map((d) => doorSlab(d, L.cells[d.cz * L.w + d.cx].edges[d.side])).filter((b): b is SolidBox => !!b);
+  const hideViewShort: string[] = [], hideViewM: number[] = [];
+  for (const hs of L.hideSpots) {
+    const others = L.props.filter((p) => p.id !== hs.propId && Math.abs(p.pos.x - hs.eye.x) < 6 && Math.abs(p.pos.z - hs.eye.z) < 6).flatMap((p) => propBoxes(p));
+    const near = [...walls.filter((b) => Math.abs(b.cx - hs.eye.x) < 8 && Math.abs(b.cz - hs.eye.z) < 8), ...doorBoxes, ...others];
+    const ds: number[] = [];
+    for (let k = 0; k < 9; k++) {
+      const yw = hs.yaw + (k - 4) * (20 / 4) * Math.PI / 180;
+      const dir = { x: -Math.sin(yw), y: 0, z: -Math.cos(yw) };
+      let t = 6;
+      for (const b of near) t = Math.min(t, rayBoxT(hs.eye, dir, b));
+      ds.push(t);
+    }
+    ds.sort((a, b) => a - b);
+    hideViewM.push(ds[4]);
+    if (ds[4] < HIDE_VIEW_MIN_M) hideViewShort.push(`${hs.id}(${L.props.find((p) => p.id === hs.propId)?.kind}) ${ds[4].toFixed(2)}m`);
+  }
   return {
     seed: L.seed, signsInProps, emergencyOnSigns, hideExitOverlaps, hideSpots: L.hideSpots.length, directionSigns: direction, exitDoorSign,
-    maxSignGap: maxGap, doorSignsSkipped: lastGenStats.skipped.filter((x) => x.includes(':sign:')).length,
+    maxSignGap: maxGap, doorSignsSkipped: lastGenStats.skipped.filter((x) => x.includes(':sign:')).length, hideViewShort, hideViewM,
   };
 }
 
 export function measureFairness(L: LevelLayout): Fairness {
+  const RF = resolveFloor(L.floor);
+  const P = RF.def.params, ZONES = RF.def.zones;
   const C = CollisionWorld.fromLayout(L);
   const N = NavGrid.fromLayout(L, C);
   const R = N.raster;
@@ -254,9 +336,9 @@ export function measureFairness(L: LevelLayout): Fairness {
   }
   // 2. corridor graph: longest of the shortest cycles through the corridor cell outside the reception doors
   const g = circulationGraph(L);
-  const rd = L.doors.find((d) => d.id === 'door:reception')!;
+  const rd = startDoorOf(L);
   const [dx, dz] = DIRS[rd.side];
-  const c0 = (rd.cz + dz) * L.w + (rd.cx + dx);
+  const c0 = L.cells[rd.cz * L.w + rd.cx].room === 'corridor' ? rd.cz * L.w + rd.cx : (rd.cz + dz) * L.w + (rd.cx + dx);
   const nbs = g.get(c0) ?? [];
   let loop = 0;
   for (let a = 0; a < nbs.length; a++) for (let b = a + 1; b < nbs.length; b++) {
@@ -340,7 +422,8 @@ export function measureFairness(L: LevelLayout): Fairness {
     }
     return best;
   };
-  const fuses = L.items.filter((i) => i.kind === 'fuse');
+  const objKinds = new Set(objectiveKindsOf(L.floor).map((k) => k.item));
+  const fuses = L.items.filter((i) => objKinds.has(i.kind));
   const stands = fuses.map((f) => standOf(f.pos));
   let fuseMin = Infinity;
   for (let a = 0; a < fuses.length; a++) for (let b = a + 1; b < fuses.length; b++) {
@@ -354,6 +437,40 @@ export function measureFairness(L: LevelLayout): Fairness {
   const pPE = N.findPath(panelStand, exitInside);
   const pEO = N.findPath(exitInside, L.exit.outside, { allowLocked: true });
   const straight = (a: Vec3, b: Vec3): number => Math.hypot(a.x - b.x, a.z - b.z);
+  // room 214 (floors numbered 2xx)
+  let room214: boolean | null = null;
+  if (L.rooms.some((r) => r.number && r.number.startsWith('2'))) {
+    const r = L.rooms.find((x) => x.number === '214');
+    const d = L.doors.find((x) => x.id === 'door:214');
+    room214 = !!r && !!d && !d.lockedAtStart && r.cells.some(([cx, cz]) => {
+      const q = N.nearestWalkable({ x: (cx + 0.5) * CELL, y: 0, z: (cz + 0.5) * CELL });
+      return N.zoneAt(q)?.room === r.id && Number.isFinite(N.pathDistance(spawn, q));
+    });
+  }
+  // pool basins: no nav path goes over a basin cell (sampled every 0.1 m along every straight piece)
+  let basinCrossings = 0, basinPathsChecked = 0, basinClearM = Infinity;
+  if (L.cells.some((c) => isBasinZone(c.zone))) {
+    const basinCells = L.cells.filter((c) => isBasinZone(c.zone));
+    const basinAt = (x: number, z: number): boolean => {
+      const c = L.cells[Math.floor(z / CELL) * L.w + Math.floor(x / CELL)];
+      let d = Infinity;
+      for (const b of basinCells) d = Math.min(d, Math.hypot(Math.max(b.cx * CELL - x, 0, x - (b.cx + 1) * CELL), Math.max(b.cz * CELL - z, 0, z - (b.cz + 1) * CELL)));
+      basinClearM = Math.min(basinClearM, d);
+      return !!c && isBasinZone(c.zone);
+    };
+    const goals = [...L.patrol, ...L.items.map((i) => N.nearestWalkable(i.pos)), ...L.hideSpots.map((h) => h.exit)];
+    for (const g of goals) {
+      const p = N.findPath(spawn, g, { allowLocked: true });
+      if (!p) continue;
+      basinPathsChecked++;
+      let bad = false;
+      for (let i = 1; i < p.length && !bad; i++) {
+        const n = Math.max(1, Math.ceil(straight(p[i - 1], p[i]) / 0.1));
+        for (let k = 0; k <= n; k++) if (basinAt(p[i - 1].x + (p[i].x - p[i - 1].x) * k / n, p[i - 1].z + (p[i].z - p[i - 1].z) * k / n)) { bad = true; break; }
+      }
+      if (bad) basinCrossings++;
+    }
+  }
   return {
     seed: L.seed,
     unreachableCells: unreach,
@@ -379,144 +496,213 @@ export function measureFairness(L: LevelLayout): Fairness {
     requiredSkipped: lastGenStats.skipped.filter((s) => s.includes('REQUIRED')),
     fuseRelaxed: lastGenStats.relaxed.filter((s) => s.startsWith('fuse spacing')).length,
     attempts: 1 + lastGenStats.attemptFailures.length,
+    room214,
+    basinCrossings,
+    basinPathsChecked,
+    basinClearM,
+    panelReachable: !!pSP,
   };
 }
 
 describe('level generator: determinism', () => {
-  it('same seed → byte-identical layout JSON; different seeds differ', () => {
+  it('same seed → byte-identical layout JSON on every floor; different seeds differ; the floor id is kept', () => {
     const seeds = [1, 2, 7, 42, 1234, 99991, 0xdeadbeef, 2 ** 31 + 5];
-    const sizes: number[] = [];
-    for (const s of seeds) {
-      const a = JSON.stringify(generateLevel('lobby', s));
-      const b = JSON.stringify(generateLevel('lobby', s));
-      expect(a).toBe(b);
-      sizes.push(a.length);
+    for (const floor of ALL_FLOORS) {
+      const sizes: number[] = [];
+      for (const s of seeds) {
+        const L = generateLevel(floor, s);
+        const a = JSON.stringify(L);
+        const b = JSON.stringify(generateLevel(floor, s));
+        expect(a).toBe(b);
+        expect(L.floor).toBe(floor);
+        sizes.push(a.length);
+      }
+      const distinct = new Set(seeds.map((s) => JSON.stringify(generateLevel(floor, s)))).size;
+      console.log(`[determinism] ${floor}: ${seeds.length} seeds × 2 runs identical; ${distinct} distinct layouts; ${summary('JSON bytes', sizes)}`);
+      expect(distinct).toBe(seeds.length);
     }
-    const distinct = new Set(seeds.map((s) => JSON.stringify(generateLevel('lobby', s)))).size;
-    console.log(`[determinism] ${seeds.length} seeds × 2 runs identical; ${distinct} distinct layouts; ${summary('JSON bytes', sizes)}`);
-    expect(distinct).toBe(seeds.length);
-  });
+  }, 600_000);
 
-  it('stub floors fall back to a built generator; the floor id is kept', () => {
-    const L = generateLevel('rooms', 5);
-    expect(L.floor).toBe('rooms');
-    expect(L.rooms.length).toBeGreaterThan(10);
-  });
+  it('opts.monster leaves out the dressing that would double the monster (boutique mannequins) and nothing else', () => {
+    let checked = 0, dropped = 0;
+    for (let s = 1; s <= 20; s++) {
+      const L = generateLevel('lobby', s);
+      const M = generateLevel('lobby', s, { monster: 'mannequins' });
+      const C = generateLevel('lobby', s, { monster: 'clerk' });
+      const marks = L.shotTargets.filter((t) => t.kind === 'dressing:mannequins').map((t) => t.id);
+      for (const id of marks) expect(L.props.find((p) => p.id === id)?.kind).toBe('mannequin');
+      expect(M.props.length).toBe(L.props.length - marks.length);
+      expect(M.props.some((p) => marks.includes(p.id))).toBe(false);
+      expect(JSON.stringify(C.props)).toBe(JSON.stringify(L.props));
+      expect(JSON.stringify(M.hideSpots)).toBe(JSON.stringify(L.hideSpots));
+      dropped += marks.length;
+      checked++;
+    }
+    console.log(`[dressing:monster] ${checked} seeds: ${dropped} boutique / storage mannequins left out for the Mannequins, none for the Clerk`);
+    expect(dropped).toBeGreaterThan(0);
+  }, 600_000);
 });
 
-describe(`level generator: fairness over ${SEEDS} seeds`, () => {
-  it('SPEC acceptance: reachability, loop through start, dead ends, hide spots, item spacing, exit distance, paths', () => {
-    const rows: Fairness[] = [];
-    const genMs: number[] = [];
-    for (let seed = 1; seed <= SEEDS; seed++) {
-      const t0 = performance.now();
-      const L = generateLevel('lobby', seed);
-      genMs.push(performance.now() - t0);
-      rows.push(measureFairness(L));
-    }
-    const col = <K extends keyof Fairness>(k: K): number[] => rows.map((r) => r[k] as unknown as number);
-    const fails: string[] = [];
-    for (const r of rows) {
-      const bad: string[] = [];
-      if (r.unreachableCells > 0) bad.push(`unreachable ${r.unreachableCells}/${r.walkableCells}`);
-      if (r.loopCells < P.minLoopCells) bad.push(`loop ${r.loopCells} < ${P.minLoopCells}`);
-      if (r.maxDeadEnd > P.maxDeadEnd) bad.push(`deadEnd ${r.maxDeadEnd} > ${P.maxDeadEnd}`);
-      if (r.hideShort.length) bad.push(`hide ${r.hideShort.join(',')}`);
-      if (r.hideRoomShort.length) bad.push(`hideRoom ${r.hideRoomShort.join(',')}`);
-      if (r.maxHideDistM > P.maxHideDistanceM) bad.push(`hideDist ${r.maxHideDistM.toFixed(1)} > ${P.maxHideDistanceM}`);
-      if (r.maxHide2DistM > P.maxHideDistanceM) bad.push(`hide2Dist ${r.maxHide2DistM.toFixed(1)} > ${P.maxHideDistanceM}`);
-      if (r.guestRooms < P.guestRooms[0] || r.guestRooms > P.guestRooms[1]) bad.push(`guestRooms ${r.guestRooms}`);
-      if (r.fuseCount !== P.fuses.count) bad.push(`fuses ${r.fuseCount}`);
-      if (!(r.fuseMinSpacingM >= P.minItemSpacing)) bad.push(`fuseSpacing ${r.fuseMinSpacingM.toFixed(1)} < ${P.minItemSpacing}`);
-      if (!(r.exitDistM >= P.minExitDistance)) bad.push(`exitDist ${r.exitDistM.toFixed(1)} < ${P.minExitDistance}`);
-      if (!Number.isFinite(r.spawnPanelM) || !Number.isFinite(r.panelExitM) || !Number.isFinite(r.exitOutM)) bad.push(`path spawn→panel ${r.spawnPanelM} panel→exit ${r.panelExitM} exit→out ${r.exitOutM}`);
-      if (!r.fusesReachable) bad.push('fuse unreachable');
-      if (r.requiredSkipped.length) bad.push(`required skipped ${r.requiredSkipped.join(',')}`);
-      if (bad.length) fails.push(`seed ${r.seed}: ${bad.join('; ')}`);
-    }
-    const lines = [
-      `[fairness] seeds 1..${SEEDS}`,
-      summary('generate ms', genMs),
-      summary('walkable raster cells', col('walkableCells')),
-      summary('unreachable cells', col('unreachableCells')),
-      summary(`loop through start (cells, need ≥ ${P.minLoopCells})`, col('loopCells')),
-      summary(`max dead-end depth (cells, need ≤ ${P.maxDeadEnd})`, col('maxDeadEnd')),
-      summary(`hide spots per zone, smallest non-exempt zone (need ≥ ${P.minHideSpotsPerZone})`, col('minHidePerZone')),
-      summary(`hide spots per room, smallest non-exempt room (need ≥ ${P.minHideSpotsPerZone})`, col('minHidePerRoom')),
-      summary(`worst corridor→nearest hide spot walk (m, need ≤ ${P.maxHideDistanceM})`, col('maxHideDistM'), ''),
-      summary(`worst any reachable cell→2nd-nearest hide spot walk (m, need ≤ ${P.maxHideDistanceM})`, col('maxHide2DistM'), ''),
-      summary(`guest rooms (need ${P.guestRooms.join('..')})`, col('guestRooms')),
-      summary(`fuse pairwise min path (m, need ≥ ${P.minItemSpacing})`, col('fuseMinSpacingM')),
-      summary(`spawn→exit path (m, need ≥ ${P.minExitDistance})`, col('exitDistM')),
-      summary('spawn→panel path (m)', col('spawnPanelM')),
-      summary('panel→exit path (m)', col('panelExitM')),
-      summary('path/straight spawn→panel', col('ratioSpawnPanel')),
-      summary('path/straight panel→exit', col('ratioPanelExit')),
-      `seeds with fuse spacing relaxed by the generator: ${rows.filter((r) => r.fuseRelaxed > 0).length}`,
-      summary('generator attempts per seed', col('attempts')),
-      `FAILING SEEDS: ${fails.length}${fails.length ? '\n  ' + fails.slice(0, 30).join('\n  ') : ''}`,
-    ];
-    console.log(lines.join('\n'));
-    expect(fails).toEqual([]);
-  }, 900_000);
-});
+for (const floor of FLOOR_LIST) {
+  const FP = resolveFloor(floor).def.params;
+  const want = objectiveKindsOf(floor).reduce((a, k) => a + k.count, 0);
+  const guestFloor = floor === 'lobby' || floor === 'rooms' || floor === 'finale';
+  describe(`level generator: ${floor}: fairness over ${SEEDS} seeds`, () => {
+    it('SPEC acceptance: reachability, loop through start, dead ends, hide spots, item spacing, exit distance, paths', () => {
+      const rows: Fairness[] = [];
+      const genMs: number[] = [];
+      for (let seed = 1; seed <= SEEDS; seed++) {
+        const t0 = performance.now();
+        const L = generateLevel(floor, seed);
+        genMs.push(performance.now() - t0);
+        rows.push(measureFairness(L));
+      }
+      const col = <K extends keyof Fairness>(k: K): number[] => rows.map((r) => r[k] as unknown as number);
+      const fails: string[] = [];
+      for (const r of rows) {
+        const bad: string[] = [];
+        if (r.unreachableCells > 0) bad.push(`unreachable ${r.unreachableCells}/${r.walkableCells}`);
+        if (r.loopCells < FP.minLoopCells) bad.push(`loop ${r.loopCells} < ${FP.minLoopCells}`);
+        if (r.maxDeadEnd > FP.maxDeadEnd) bad.push(`deadEnd ${r.maxDeadEnd} > ${FP.maxDeadEnd}`);
+        if (r.hideShort.length) bad.push(`hide ${r.hideShort.join(',')}`);
+        if (r.hideRoomShort.length) bad.push(`hideRoom ${r.hideRoomShort.join(',')}`);
+        if (r.maxHideDistM > FP.maxHideDistanceM) bad.push(`hideDist ${r.maxHideDistM.toFixed(1)} > ${FP.maxHideDistanceM}`);
+        if (r.maxHide2DistM > FP.maxHideDistanceM) bad.push(`hide2Dist ${r.maxHide2DistM.toFixed(1)} > ${FP.maxHideDistanceM}`);
+        if (guestFloor && (r.guestRooms < FP.guestRooms[0] || r.guestRooms > FP.guestRooms[1])) bad.push(`guestRooms ${r.guestRooms}`);
+        if (r.fuseCount !== want) bad.push(`objective items ${r.fuseCount}/${want}`);
+        if (want > 1 && !(r.fuseMinSpacingM >= FP.minItemSpacing)) bad.push(`itemSpacing ${r.fuseMinSpacingM.toFixed(1)} < ${FP.minItemSpacing}`);
+        if (!(r.exitDistM >= FP.minExitDistance)) bad.push(`exitDist ${r.exitDistM.toFixed(1)} < ${FP.minExitDistance}`);
+        if (!Number.isFinite(r.spawnPanelM) || !Number.isFinite(r.panelExitM) || !Number.isFinite(r.exitOutM)) bad.push(`path spawn→panel ${r.spawnPanelM} panel→exit ${r.panelExitM} exit→out ${r.exitOutM}`);
+        if (!r.fusesReachable) bad.push('objective item unreachable');
+        if (!r.panelReachable) bad.push('panel unreachable');
+        if (r.room214 === false) bad.push('room 214 missing, locked or unreachable');
+        if (r.basinCrossings > 0) bad.push(`nav paths over the pool basin ${r.basinCrossings}/${r.basinPathsChecked}`);
+        if (r.basinClearM < TUNING.player.radius) bad.push(`nav path ${r.basinClearM.toFixed(2)} m from the basin edge`);
+        if (r.requiredSkipped.length) bad.push(`required skipped ${r.requiredSkipped.join(',')}`);
+        if (bad.length) fails.push(`seed ${r.seed}: ${bad.join('; ')}`);
+      }
+      const n214 = rows.filter((r) => r.room214 !== null);
+      const lines = [
+        `[fairness:${floor}] seeds 1..${SEEDS}`,
+        summary('generate ms', genMs),
+        summary('walkable raster cells', col('walkableCells')),
+        summary('unreachable cells', col('unreachableCells')),
+        summary(`loop through start (cells, need ≥ ${FP.minLoopCells})`, col('loopCells')),
+        summary(`max dead-end depth (cells, need ≤ ${FP.maxDeadEnd})`, col('maxDeadEnd')),
+        summary(`hide spots per zone, smallest non-exempt zone (need ≥ ${FP.minHideSpotsPerZone})`, col('minHidePerZone')),
+        summary(`hide spots per room, smallest non-exempt room (need ≥ ${FP.minHideSpotsPerZone})`, col('minHidePerRoom')),
+        summary(`worst corridor→nearest hide spot walk (m, need ≤ ${FP.maxHideDistanceM})`, col('maxHideDistM'), ''),
+        summary(`worst any reachable cell→2nd-nearest hide spot walk (m, need ≤ ${FP.maxHideDistanceM})`, col('maxHide2DistM'), ''),
+        guestFloor ? summary(`guest rooms (need ${FP.guestRooms.join('..')})`, col('guestRooms')) : `guest rooms: ${summary('', col('guestRooms'))} (not a guest floor: no requirement)`,
+        `objective items ${objectiveKindsOf(floor).map((k) => `${k.item}×${k.count}`).join(' + ')}: ${summary('count', col('fuseCount'))}`,
+        want > 1 ? summary(`objective items pairwise min path (m, need ≥ ${FP.minItemSpacing})`, col('fuseMinSpacingM')) : 'objective items pairwise spacing: NOT EXERCISED (one item)',
+        summary(`spawn→exit path (m, need ≥ ${FP.minExitDistance})`, col('exitDistM')),
+        summary('spawn→panel path (m)', col('spawnPanelM')),
+        summary('panel→exit path (m)', col('panelExitM')),
+        summary('path/straight spawn→panel', col('ratioSpawnPanel')),
+        summary('path/straight panel→exit', col('ratioPanelExit')),
+        n214.length ? `room 214 present, unlocked and reachable: ${n214.filter((r) => r.room214).length}/${n214.length}` : 'room 214: NOT EXERCISED (no 2xx rooms on this floor)',
+        rows.some((r) => r.basinPathsChecked) ? `nav paths checked against the pool basin: ${rows.reduce((a, r) => a + r.basinPathsChecked, 0)}, crossing it: ${rows.reduce((a, r) => a + r.basinCrossings, 0)}; ${summary(`closest path point to the basin edge (m, need ≥ player radius ${TUNING.player.radius})`, col('basinClearM'))}` : 'pool basin paths: NOT EXERCISED (no basin on this floor)',
+        `seeds with item spacing relaxed by the generator: ${rows.filter((r) => r.fuseRelaxed > 0).length}`,
+        summary('generator attempts per seed', col('attempts')),
+        `FAILING SEEDS: ${fails.length}${fails.length ? '\n  ' + fails.slice(0, 30).join('\n  ') : ''}`,
+      ];
+      console.log(lines.join('\n'));
+      expect(fails).toEqual([]);
+    }, 1_800_000);
+  });
 
-describe(`level generator: dressing over ${SEEDS} seeds (signs, light boxes, hide exits, exit wayfinding)`, () => {
-  it('no sign inside a prop, no emergency box on a sign, every hide exit fits the player, exit signs ≤ exitSignEvery cells apart', () => {
-    const rows: Dressing[] = [];
-    const escape: number[] = [];
-    let stuck = 0, escChecked = 0;
-    const r = TUNING.player.radius, h = TUNING.player.height;
-    for (let seed = 1; seed <= SEEDS; seed++) {
-      const L = generateLevel('lobby', seed);
-      const C = CollisionWorld.fromLayout(L);
-      rows.push(measureDressing(L, C));
-      if (seed <= 100) {
-        // leaving a hide spot: from the exit point, the best of 8 walking directions over 0.5 s at walk speed
-        for (const hs of L.hideSpots) {
-          let best = 0;
-          for (let k = 0; k < 8; k++) {
-            let p = hs.exit;
-            for (let f = 0; f < 15; f++) p = C.moveCapsule(p, { x: Math.cos(k * Math.PI / 4) * TUNING.player.speedWalk / 30, y: 0, z: Math.sin(k * Math.PI / 4) * TUNING.player.speedWalk / 30 }, r, h).pos;
-            best = Math.max(best, Math.hypot(p.x - hs.exit.x, p.z - hs.exit.z));
+  describe(`level generator: ${floor}: dressing over ${SEEDS} seeds (signs, light boxes, hide exits, exit wayfinding)`, () => {
+    it('no sign inside a prop, no emergency box on a sign, every hide exit fits the player, exit signs ≤ exitSignEvery cells apart', () => {
+      const rows: Dressing[] = [];
+      const escape: number[] = [];
+      let stuck = 0, escChecked = 0;
+      const r = TUNING.player.radius, h = TUNING.player.height;
+      for (let seed = 1; seed <= SEEDS; seed++) {
+        const L = generateLevel(floor, seed);
+        const C = CollisionWorld.fromLayout(L);
+        rows.push(measureDressing(L, C));
+        if (seed <= 100) {
+          // leaving a hide spot: from the exit point, the best of 8 walking directions over 0.5 s at walk speed
+          for (const hs of L.hideSpots) {
+            let best = 0;
+            for (let k = 0; k < 8; k++) {
+              let p = hs.exit;
+              for (let f = 0; f < 15; f++) p = C.moveCapsule(p, { x: Math.cos(k * Math.PI / 4) * TUNING.player.speedWalk / 30, y: 0, z: Math.sin(k * Math.PI / 4) * TUNING.player.speedWalk / 30 }, r, h).pos;
+              best = Math.max(best, Math.hypot(p.x - hs.exit.x, p.z - hs.exit.z));
+            }
+            escape.push(best);
+            escChecked++;
+            if (best < 0.5) stuck++;
           }
-          escape.push(best);
-          escChecked++;
-          if (best < 0.5) stuck++;
         }
       }
-    }
-    const fails: string[] = [];
-    for (const d of rows) {
-      const bad: string[] = [];
-      if (d.signsInProps.length) bad.push(`signs in props ${d.signsInProps.join(',')}`);
-      if (d.emergencyOnSigns.length) bad.push(`emergency on signs ${d.emergencyOnSigns.join(',')}`);
-      if (d.hideExitOverlaps) bad.push(`hide exits overlapping ${d.hideExitOverlaps}`);
-      if (!d.exitDoorSign) bad.push('no sign over the exit');
-      if (d.directionSigns < 1) bad.push('no direction sign');
-      if (!(d.maxSignGap <= P.exitSignEvery)) bad.push(`exit sign gap ${d.maxSignGap}`);
-      if (bad.length) fails.push(`seed ${d.seed}: ${bad.join('; ')}`);
-    }
-    const col = (k: keyof Dressing): number[] => rows.map((x) => (Array.isArray(x[k]) ? (x[k] as unknown[]).length : Number(x[k])));
-    console.log([
-      `[dressing] seeds 1..${SEEDS}`,
-      summary('sign faces inside a prop body', col('signsInProps')),
-      summary('emergency light boxes on a sign', col('emergencyOnSigns')),
-      summary(`hide exits overlapping a solid (capsule r ${r}, h ${h})`, col('hideExitOverlaps')),
-      summary('hide spots', col('hideSpots')),
-      `hide exits checked for escape (seeds 1..100): ${escChecked}; stuck (best of 8 directions < 0.5 m in 0.5 s): ${stuck}; ${summary('best escape (m)', escape)}`,
-      summary('direction exit signs', col('directionSigns')),
-      `seeds with the sign over the exit door: ${rows.filter((x) => x.exitDoorSign).length}/${rows.length}`,
-      summary(`max corridor cells between exit signs on reception→exit and electrical→exit (need ≤ ${P.exitSignEvery})`, col('maxSignGap')),
-      summary('door / wall signs skipped (slot taken)', col('doorSignsSkipped')),
-      `FAILING SEEDS: ${fails.length}${fails.length ? '\n  ' + fails.slice(0, 30).join('\n  ') : ''}`,
-    ].join('\n'));
-    expect(stuck).toBe(0);
-    expect(fails).toEqual([]);
-  }, 900_000);
-});
+      const fails: string[] = [];
+      for (const d of rows) {
+        const bad: string[] = [];
+        if (d.signsInProps.length) bad.push(`signs in props ${d.signsInProps.join(',')}`);
+        if (d.emergencyOnSigns.length) bad.push(`emergency on signs ${d.emergencyOnSigns.join(',')}`);
+        if (d.hideExitOverlaps) bad.push(`hide exits overlapping ${d.hideExitOverlaps}`);
+        if (!d.exitDoorSign) bad.push('no sign over the exit');
+        if (d.directionSigns < 1) bad.push('no direction sign');
+        if (!(d.maxSignGap <= FP.exitSignEvery)) bad.push(`exit sign gap ${d.maxSignGap}`);
+        if (d.hideViewShort.length) bad.push(`hide views blocked ${d.hideViewShort.join(',')}`);
+        if (bad.length) fails.push(`seed ${d.seed}: ${bad.join('; ')}`);
+      }
+      const col = (k: keyof Dressing): number[] => rows.map((x) => (Array.isArray(x[k]) ? (x[k] as unknown[]).length : Number(x[k])));
+      console.log([
+        `[dressing:${floor}] seeds 1..${SEEDS}`,
+        summary('sign faces inside a prop body', col('signsInProps')),
+        summary('emergency light boxes on a sign', col('emergencyOnSigns')),
+        summary(`hide exits overlapping a solid (capsule r ${r}, h ${h})`, col('hideExitOverlaps')),
+        summary('hide spots', col('hideSpots')),
+        `hide exits checked for escape (seeds 1..100): ${escChecked}; stuck (best of 8 directions < 0.5 m in 0.5 s): ${stuck}; ${summary('best escape (m)', escape)}`,
+        summary('direction exit signs', col('directionSigns')),
+        `seeds with the sign over the exit door: ${rows.filter((x) => x.exitDoorSign).length}/${rows.length}`,
+        summary(`max corridor cells between exit signs on start→exit and panel room→exit (need ≤ ${FP.exitSignEvery})`, col('maxSignGap')),
+        summary('door / wall signs skipped (slot taken)', col('doorSignsSkipped')),
+        summary(`hide spot view depth, median of 9 rays to a wall / door / other prop (m, need ≥ ${HIDE_VIEW_MIN_M})`, rows.flatMap((x) => x.hideViewM)),
+        `FAILING SEEDS: ${fails.length}${fails.length ? '\n  ' + fails.slice(0, 30).join('\n  ') : ''}`,
+      ].join('\n'));
+      expect(stuck).toBe(0);
+      expect(fails).toEqual([]);
+    }, 1_800_000);
+  });
+}
 
 describe('fairness measurements catch planted violations', () => {
+  it('a hide spot that stares at a wall (the bar counter\'s old hide block: eye behind the bar, yaw pi) is reported', () => {
+    const L = JSON.parse(JSON.stringify(generateLevel('penthouse', 1))) as LevelLayout;
+    const before = measureDressing(L);
+    const hs = L.hideSpots.find((h) => L.props.find((p) => p.id === h.propId)?.kind === 'bar_counter')!;
+    const bar = L.props.find((p) => p.id === hs.propId)!;
+    hs.eye = localToWorld(bar, [0.6, 0.75, -0.5]);
+    hs.yaw = cameraYaw(bar.yaw + Math.PI);
+    const after = measureDressing(L);
+    console.log(`[planted] bar counter hide view: before ${before.hideViewShort.length} short, planted old block: ${after.hideViewShort.join(',')}`);
+    expect(before.hideViewShort).toEqual([]);
+    expect(after.hideViewShort.some((x) => x.startsWith(hs.id))).toBe(true);
+  });
+
+  it('a pool basin without its barrier lets paths through; with it none (planted on the nav raster)', () => {
+    const L = generateLevel('pool', 2);
+    const f = measureFairness(L);
+    // plant: the basin cells become ordinary deck (no void, no barrier): paths now cut across the water
+    const P2 = JSON.parse(JSON.stringify(L)) as LevelLayout;
+    const basin = new Set(P2.cells.filter((c) => isBasinZone(c.zone)).map((c) => `${c.cx},${c.cz}`));
+    for (const c of P2.cells) if (isBasinZone(c.zone)) c.zone = 'pool';
+    const N = NavGrid.fromLayout(P2, CollisionWorld.fromLayout(P2));
+    let crossing = 0;
+    for (const a of P2.patrol) for (const b of P2.patrol) {
+      const p = N.findPath(a, b);
+      if (p && p.some((q) => basin.has(`${Math.floor(q.x / CELL)},${Math.floor(q.z / CELL)}`))) crossing++;
+    }
+    console.log(`[planted] pool seed 2: real basin ${f.basinCrossings}/${f.basinPathsChecked} paths over it; basin turned to deck: ${crossing} patrol-to-patrol paths over it`);
+    expect(f.basinCrossings).toBe(0);
+    expect(f.basinPathsChecked).toBeGreaterThan(20);
+    expect(crossing).toBeGreaterThan(0);
+  });
+
   const fresh = (): LevelLayout => JSON.parse(JSON.stringify(generateLevel('lobby', 3))) as LevelLayout;
   const wallUp = (L: LevelLayout, cx: number, cz: number, s: Side): void => {
     const [dx, dz] = DIRS[s];

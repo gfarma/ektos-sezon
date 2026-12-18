@@ -34,10 +34,15 @@
   "interpBufferSize": 32,
   "interpClockWindow": 30,
   "interpNewRoundBackS": 1.0,
+  "_interpClockLateS": "SnapshotInterpolator arrival clock (estimate = the window maximum of snapshot sim time minus local receive time). A snapshot that arrives interpClockLateS or more behind that estimate is late. A run of late snapshots lasting interpClockConfirmS of local time, with no on-time one in between, rebuilds the window from the run: sim time fell behind for good (a paused solo round, a host stall longer than maxCatchUpSteps, a lasting latency rise), so the old estimate would render ahead of every snapshot and hold remote entities still until the window had cycled (about 2 s). Snapshots queued behind a stall of the receiving tab are handled within a few ms of each other and the next one is on time, so they never confirm a run.",
+  "interpClockLateS": 0.1,
+  "interpClockConfirmS": 0.1,
   "maxClientMsgChars": 8192,
   "profile": { "maxNameChars": 20, "maxOutfitChars": 32, "maxGear": 8, "maxGearChars": 32 },
-  "_wireRev": "Bump by hand when codec.ts changes the wire layout. PROTOCOL_VERSION = package.json version + '+' + a hash of wireRev, quant, the channel map and every enum table, so two builds that would misread each other refuse with version_mismatch instead of decoding garbage.",
-  "wireRev": 1,
+  "_wireRev": "Bump by hand when codec.ts changes the wire layout. PROTOCOL_VERSION = package.json version + '+' + a hash of wireRev, quant, reelQuant, the reel layout (protocol.ts REEL_REV / REEL_OPT), the channel map and every enum table, so two builds that would misread each other refuse with version_mismatch instead of decoding garbage.",
+  "wireRev": 2,
   "_quant": "Wire quantisation: value * q rounded to an integer (pos 1 cm, angles 1 mrad, 0..1 fractions 0.001, times 1 ms).",
-  "quant": { "pos": 100, "angle": 1000, "frac": 1000, "time": 1000 }
+  "quant": { "pos": 100, "angle": 1000, "frac": 1000, "time": 1000 },
+  "_reelQuant": "Quantisation of RoundResult.reel (the highlight-reel frames): mm positions, mrad angles, ms times, i.e. exact for frames rounded to at most 3 decimals: the host's src/sim/reel.ts ReelRecorder (objectives.json reel.posDecimals / angleDecimals) and src/replay/frames.ts. The packed layout itself (REEL_REV, REEL_OPT) is in protocol.ts and inside the version hash.",
+  "reelQuant": { "pos": 1000, "angle": 1000, "time": 1000 }
 }

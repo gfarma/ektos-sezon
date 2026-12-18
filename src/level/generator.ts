@@ -9,19 +9,22 @@
 //                       corridor) | east arm | east band rooms
 //   row   nb+cd+1       south corridor, full width
 //   rows  south band    guest rooms | office | reception hall (protrudes south, chained entrance + porch) | lounge
+// The 'bands' floors (rooms, basement, pool, penthouse) use the same ring of corridors, with every band and the core
+// filled from floors.json params.plan block lists: the start hall (the players arrive through its locked entrance:
+// elevator, service stairs or chained doors) in the south band, the exit at the far end of the north corridor.
 import notesJson from '../config/notes.el.json';
 import { Rng } from '../core/rng';
 import { propConfig } from '../core/config';
-import type { FloorId, ItemKind, Vec3 } from '../sim/types';
+import type { FloorId, ItemKind, MonsterKind, Vec3 } from '../sim/types';
 import type {
   AnomalyDef, Cell, DoorDef, EdgeKind, HideSpotDef, ItemSpawnDef, LevelLayout, LightDef, PropDef, RoomDef, Side, SignDef,
 } from './layout';
 import {
   CELL, DOOR_H, ELEVATOR_W, FLOORS, NAV, OPENING_EDGES, Raster, pointBoxDistXZ, SIDE_DIR, SIDES, SOLID_EDGES, WALL_H, WALL_T, WINDOW_H, WINDOW_SILL,
-  WINDOW_W, architectureBoxes, boxesOverlapXZ, doorSlab, edgeFrame, edgeKey, floodRaster, hideSpotWorld, interactWorld,
-  lightAnchorWorld, localBoxToWorld, localToWorld, opposite, openingWidth, parseColor, portraitFaceWorld, propBoxes, propLocalBounds,
+  WINDOW_W, architectureBoxes, basinBarrierBoxes, boxesOverlapXZ, doorSlab, edgeFrame, edgeKey, edgeMid, floodRaster, hideSpotWorld, interactWorld,
+  isBasinZone, lightAnchorWorld, localBoxToWorld, localToWorld, opposite, openingWidth, parseColor, portraitFaceWorld, propBoxes, propLocalBounds,
   resolveFloor, rotXZ, round3, rv, sideFromDir, sideYaw, cameraYaw, stampGates, wrap,
-  type FixtureDef, type FloorParams, type LightRule, type PropRule, type ResolvedFloor, type SignRule, type SolidBox,
+  type BandSpec, type FixtureDef, type FloorParams, type LightRule, type PanelSpec, type PropRule, type ResolvedFloor, type SignRule, type SolidBox,
   type TemplateDef, type ZoneDef,
 } from './catalog';
 
@@ -78,7 +81,7 @@ interface SpotCand { pos: Vec3; stand: Vec3; room: Room; zone: string; surface: 
  * (exit distance, hide coverage, fuse count, required props) and, if a check misses, re-rolls with the next
  * deterministic attempt fork (params.generatorAttempts); the layout keeps the requested seed.
  */
-export function generateLevel(floor: FloorId, seed: number): LevelLayout {
+export function generateLevel(floor: FloorId, seed: number, opts: GenOptions = {}): LevelLayout {
   const rf = resolveFloor(floor);
   const tries = Math.max(1, rf.def.params.generatorAttempts ?? 1);
   let last: LevelLayout | null = null;
@@ -90,7 +93,20 @@ export function generateLevel(floor: FloorId, seed: number): LevelLayout {
     fails.push(`#${attempt}: ${g.selfCheck.join(', ')}`);
   }
   lastGenStats.attemptFailures = fails;
-  return last!;
+  return opts.monster ? withoutDressing(last!, opts.monster) : last!;
+}
+
+/** generateLevel options. monster: the round's monster; dressing that would double it (the boutique mannequins when
+ *  the monster is the Mannequins) is left out. Everything else is identical for every monster, so host and clients
+ *  only need to agree on the monster (it travels in RoundStart). */
+export interface GenOptions { monster?: MonsterKind }
+
+/** The layout without the props of rules marked unlessMonster = monster (their ids are listed in
+ *  layout.shotTargets kind 'dressing:<monster>'). Pure; the input is not changed. */
+export function withoutDressing(L: LevelLayout, monster: MonsterKind): LevelLayout {
+  const drop = new Set(L.shotTargets.filter((s) => s.kind === `dressing:${monster}`).map((s) => s.id));
+  if (!drop.size) return L;
+  return { ...L, props: L.props.filter((p) => !drop.has(p.id)), shotTargets: L.shotTargets.filter((s) => !s.kind.startsWith('dressing:')) };
 }
 
 /** Debug side-channel of the last generation (placement failures), for tests and the debug PNG tool. */
@@ -117,6 +133,8 @@ class HotelGen {
   private hide: HideSpotDef[] = [];
   /** exit points of placed hide spots: later props keep params.hideExitClearM away from them */
   private hideExits: Array<{ x: number; z: number }> = [];
+  /** eyes of placed hide spots: no later prop body may hold one (the hidden player would look from inside it) */
+  private hideEyes: Array<{ x: number; y: number; z: number; propId: string }> = [];
   private items: ItemSpawnDef[] = [];
   private lights: LightDef[] = [];
   private anomalies: AnomalyDef[] = [];
@@ -126,8 +144,13 @@ class HotelGen {
   private archByCell = new Map<number, SolidBox[]>();
   private propSeq = 0;
   private corridor!: Room;
-  private reception!: Room;
+  /** the hall the players start in (the lobby's reception) */
+  private start!: Room;
   private exitInfo!: { porch: Room; cell: number; side: Side; door: DoorDef };
+  /** a panel put beside the exit door (PanelSpec.at 'exit') */
+  private exitPanel: Placed | null = null;
+  /** props of rules with unlessMonster (dressing:<monster> shot targets) */
+  private dressing: Array<{ monster: string; id: string; pos: Vec3; room: string }> = [];
   private entranceDoor!: DoorDef;
   private spawnPts: Vec3[] = [];
   private spawnYaw = 0;
@@ -165,6 +188,7 @@ class HotelGen {
     this.furnish(rProps);
     this.ensureHideCoverage(rProps.fork('cover'));
     this.placeExitDoorSign();
+    this.placeExitPanel(rProps.fork('exit-panel'));
     this.placeLights(rLights);
     this.placeExitSigns();
     this.placeSigns(rSigns, 'wall');
@@ -190,8 +214,10 @@ class HotelGen {
     const inside = { x: L.exit.pos.x + Math.sin(L.exit.yaw) * 0.8, y: 0, z: L.exit.pos.z + Math.cos(L.exit.yaw) * 0.8 };
     const de = dSpawn[this.raster.at(inside.x, inside.z)];
     if (!(de >= P.minExitDistance * SC.exitFactor + SC.exitSlackM)) out.push(`exit ${de.toFixed(1)}m`);
-    const fuses = L.items.filter((i) => i.kind === 'fuse').length;
-    if (fuses !== P.fuses.count) out.push(`fuses ${fuses}`);
+    const kinds = objectiveKinds(P);
+    const nObj = L.items.filter((i) => kinds.some((k) => k.item === i.kind)).length;
+    const want = kinds.reduce((a, k) => a + k.count, 0);
+    if (nObj !== want) out.push(`objective items ${nObj}/${want}`);
     const req = this.stats.skipped.filter((x) => x.includes('REQUIRED'));
     if (req.length) out.push(`required ${req.join('/')}`);
     // every free raster cell reachable from the spawn (doors as passages, locked or not)
@@ -212,35 +238,49 @@ class HotelGen {
     this.selfCheck = out;
   }
 
-  /** Raster distance to the 2nd-nearest distinct hide spot exit (hide spots of unlocked rooms) for every cell. */
+  /** Raster distance to the 2nd-nearest distinct hide spot exit (hide spots of unlocked rooms) for every cell.
+   *  Dijkstra with two labels per cell (the two nearest distinct sources so far): a source is only pushed into a cell
+   *  when it improves one of them, so each source floods only its own 2nd-order region. */
   private hideField2(): Float64Array {
     const r = this.raster;
     const src = this.hide.filter((h) => !this.rooms.find((x) => x.id === h.room)?.locked).map((h) => h.exit);
     const n = r.nx * r.nz, ns = Math.max(1, src.length);
-    const d2 = new Float64Array(n).fill(Infinity);
-    const cnt = new Uint8Array(n);
-    const s1 = new Int32Array(n).fill(-1);
-    const pass = (i: number): boolean => r.voids[i] === 0 && r.block[i] === 0 && (r.gate[i] < 0 || !this.doors[r.gate[i]].lockedAtStart);
+    const t1d = new Float64Array(n).fill(Infinity), t2d = new Float64Array(n).fill(Infinity);
+    const t1s = new Int32Array(n).fill(-1), t2s = new Int32Array(n).fill(-1);
+    const passA = new Uint8Array(n);
+    for (let i = 0; i < n; i++) passA[i] = r.voids[i] === 0 && r.block[i] === 0 && (r.gate[i] < 0 || !this.doors[r.gate[i]].lockedAtStart) ? 1 : 0;
     const heap = new MinHeap();
-    src.forEach((p, k) => { const i = r.at(p.x, p.z); if (i >= 0) heap.push(i * ns + k, 0); });
+    /** offer distance d from source k to cell j; true if it became one of the cell's two labels */
+    const relax = (j: number, k: number, d: number): boolean => {
+      if (k === t1s[j]) { if (d >= t1d[j]) return false; t1d[j] = d; return true; }
+      if (k === t2s[j]) {
+        if (d >= t2d[j]) return false;
+        if (d < t1d[j]) { t2s[j] = t1s[j]; t2d[j] = t1d[j]; t1s[j] = k; t1d[j] = d; } else t2d[j] = d;
+        return true;
+      }
+      if (d < t1d[j]) { t2s[j] = t1s[j]; t2d[j] = t1d[j]; t1s[j] = k; t1d[j] = d; return true; }
+      if (d < t2d[j]) { t2s[j] = k; t2d[j] = d; return true; }
+      return false;
+    };
+    src.forEach((p, k) => { const i = r.at(p.x, p.z); if (i >= 0 && relax(i, k, 0)) heap.push(i * ns + k, 0); });
     const D = r.res * Math.SQRT2, O = r.res;
     while (heap.size) {
-      const [code, d] = heap.pop();
+      const code = heap.pop(), d = heap.key;
       const i = Math.floor(code / ns), k = code - i * ns;
-      if (cnt[i] >= 2 || (cnt[i] === 1 && s1[i] === k)) continue;
-      if (cnt[i] === 0) { s1[i] = k; cnt[i] = 1; } else { d2[i] = d; cnt[i] = 2; }
+      if (!((t1s[i] === k && t1d[i] === d) || (t2s[i] === k && t2d[i] === d))) continue; // stale
       const ix = i % r.nx, iz = Math.floor(i / r.nx);
       for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
         if (!dx && !dz) continue;
         const jx = ix + dx, jz = iz + dz;
         if (jx < 0 || jz < 0 || jx >= r.nx || jz >= r.nz) continue;
         const j = jz * r.nx + jx;
-        if (cnt[j] >= 2 || (cnt[j] === 1 && s1[j] === k) || !pass(j)) continue;
-        if (dx && dz && (!pass(iz * r.nx + jx) || !pass(jz * r.nx + ix))) continue;
-        heap.push(j * ns + k, d + (dx && dz ? D : O));
+        if (!passA[j]) continue;
+        if (dx && dz && (!passA[iz * r.nx + jx] || !passA[jz * r.nx + ix])) continue;
+        const nd = d + (dx && dz ? D : O);
+        if (relax(j, k, nd)) heap.push(j * ns + k, nd);
       }
     }
-    return d2;
+    return t2d;
   }
 
   /** Worst 2nd-nearest hide distance over free raster cells reachable from the spawn (dSpawn finite). */
@@ -287,6 +327,25 @@ class HotelGen {
   }
 
   private plan(rng: Rng): void {
+    if (this.rf.def.generator === 'bands') this.planBands(rng);
+    else this.planRing(rng);
+    // cells array
+    this.cells = [];
+    for (let cz = 0; cz < this.h; cz++) {
+      for (let cx = 0; cx < this.w; cx++) {
+        const ri = this.cellRoom[this.idx(cx, cz)];
+        const room = ri >= 0 ? this.rooms[ri] : null;
+        const zone = room ? this.zoneOfCell(room, this.idx(cx, cz)) : 'void';
+        const zd = this.Z[zone];
+        this.cells.push({
+          cx, cz, zone, room: room ? room.id : '', edges: ['open', 'open', 'open', 'open'],
+          floorMat: zd ? zd.floor : '', ceilMat: zd ? zd.ceiling : '', wallMat: zd ? zd.wall : '',
+        });
+      }
+    }
+  }
+
+  private planRing(rng: Rng): void {
     const P = this.P;
     const nb = P.bandDepth, cd = P.coreDepth, m = P.margin;
     // (width, south blocks) pairs whose guest-room count is inside params.guestRooms:
@@ -363,7 +422,7 @@ class HotelGen {
     this.fillFrame(office, nb, ow);
     // reception hall: front = corridor (north), back = entrance (south)
     const rec = this.newRoom('reception', 'reception', { ox: X(xRec), oz: Zc(zS0), du: [1, 0], dv: [0, 1] });
-    this.reception = rec;
+    this.start = rec;
     this.fillFrame(rec, rw, nb + prot);
     rec.alias = officeWest ? { desk: 'left', nondesk: 'right' } : { desk: 'right', nondesk: 'left' };
     const lounge = this.newRoom('lounge', 'lounge', { ox: X(xLounge), oz: Zc(zS0), du: [1, 0], dv: [0, 1] });
@@ -424,6 +483,8 @@ class HotelGen {
     setTpl(elev, 'elevator_lobby');
     const elecPick = take(northRooms, (r) => Math.abs(centreX(r) - recDoorX) + jitter());
     setTpl(elecPick, 'electrical');
+    // the boutique (floors with that template): a shop front on the south corridor, near the reception
+    if (this.T.boutique) setTpl(take(southRooms, (r) => -Math.abs(centreX(r) - recDoorX) + jitter()) ?? take(northRooms, () => rng.next()), 'boutique');
     const elevBlockNorth = elev ? northRooms[southRooms.indexOf(elev)] : null;
     setTpl(elevBlockNorth && elevBlockNorth.id === '?' ? elevBlockNorth : take([...northRooms, ...southRooms], () => rng.next()), 'stair');
     setTpl(take([...northRooms, ...southRooms], () => rng.next()), 'linen');
@@ -453,21 +514,161 @@ class HotelGen {
     // guest room numbers: clockwise around the building from the reception door
     this.numberGuests(guest, recDoorX, Zc(zSC));
     this.exitInfo = { porch, cell: exitCell, side: exitSide, door: null as unknown as DoorDef };
+  }
 
-    // cells array
-    this.cells = [];
-    for (let cz = 0; cz < this.h; cz++) {
-      for (let cx = 0; cx < this.w; cx++) {
-        const ri = this.cellRoom[this.idx(cx, cz)];
-        const room = ri >= 0 ? this.rooms[ri] : null;
-        const zone = room ? this.zoneOfCell(room, this.idx(cx, cz)) : 'void';
-        const zd = this.Z[zone];
-        this.cells.push({
-          cx, cz, zone, room: room ? room.id : '', edges: ['open', 'open', 'open', 'open'],
-          floorMat: zd ? zd.floor : '', ceilMat: zd ? zd.ceiling : '', wallMat: zd ? zd.wall : '',
-        });
+  /** 'bands' floors: the ring of corridors of the lobby plan; every band and the core filled from params.plan. */
+  private planBands(rng: Rng): void {
+    const PL = this.P.plan;
+    if (!PL) throw new Error(`floors.json: floor ${this.rf.source} has generator 'bands' but no params.plan`);
+    const nb = PL.bandDepth, cd = PL.coreDepth, m = PL.margin;
+    const hallSpec = PL.south.hall;
+    const southSpec: BandSpec = { blocks: [{ tpl: hallSpec.tpl, w: hallSpec.w }, ...(PL.south.blocks ?? [])], fill: PL.south.fill };
+    // (width, core) combinations every band can be filled with; the core needs enough split rooms for core.blocks
+    const plans: Array<{ W: number; through: number[] }> = [];
+    for (let W = PL.width[0]; W <= PL.width[1]; W++) {
+      if (W % 2) continue;
+      if (!bandSequence(PL.north, W, null, this.T) || !bandSequence(southSpec, W, null, this.T)) continue;
+      if (!bandSequence(PL.west, cd, null, this.T) || !bandSequence(PL.east, cd, null, this.T)) continue;
+      const cw = W - 2 * nb - 2;
+      for (const tw of widthCombos(PL.core.through.map((t) => t.w))) {
+        const rest = cw - tw.reduce((a, b) => a + b, 0);
+        if (rest < PL.core.minSplitWidth || 2 * Math.ceil(rest / 3) < PL.core.blocks.length) continue;
+        plans.push({ W, through: tw });
       }
     }
+    if (!plans.length) throw new Error(`floors.json: floor ${this.rf.source}: no width in ${PL.width.join('..')} fits every band and the core`);
+    const { W, through } = rng.pick(plans);
+    const prot = rng.int(hallSpec.protrude[0], hallSpec.protrude[1]);
+    const zNC = nb, zC0 = nb + 1, zSC = nb + cd + 1, zS0 = nb + cd + 2, zP0 = zS0 + nb, zVest = zP0 + prot;
+    const xWC = nb, xC0 = nb + 1, xEC = W - nb - 1;
+    const hallTpl = this.T[hallSpec.tpl];
+    const vestRow = (hallTpl?.entrance?.kind ?? 'double') !== 'elevator' ? 1 : 0; // a porch cell behind the entrance door
+    this.w = W + 2 * m;
+    this.h = zVest + vestRow + 2 * m;
+    const X = (bx: number): number => bx + m, Zc = (bz: number): number => bz + m;
+    this.cellRoom = new Int32Array(this.w * this.h).fill(-1);
+
+    const corr = this.newRoom('corridor', 'corridor', { ox: X(0), oz: Zc(zNC), du: [1, 0], dv: [0, 1] });
+    this.corridor = corr;
+    for (let bx = 0; bx < W; bx++) { this.assign(corr, X(bx), Zc(zNC)); this.assign(corr, X(bx), Zc(zSC)); }
+    for (let bz = zC0; bz < zC0 + cd; bz++) { this.assign(corr, X(xWC), Zc(bz)); this.assign(corr, X(xEC), Zc(bz)); }
+
+    const guest: Room[] = [];
+    let hall: Room | null = null;
+    let hallX = 0, hallW = 0;
+    /** One band block: rooms face their corridor (front); guest rooms are 2 wide and mirrored pairwise (k). */
+    const block = (band: 'north' | 'south' | 'west' | 'east', a0: number, w: number, tplId: string, k: number): void => {
+      const tpl = this.T[tplId];
+      if (tpl.shape === 'guest') {
+        const even = k % 2 === 0;
+        const fr: Frame = band === 'north' ? { ox: X(even ? a0 : a0 + 1), oz: Zc(nb - 1), du: [even ? 1 : -1, 0], dv: [0, -1] }
+          : band === 'south' ? { ox: X(even ? a0 : a0 + 1), oz: Zc(zS0), du: [even ? 1 : -1, 0], dv: [0, 1] }
+            : band === 'west' ? { ox: X(nb - 1), oz: Zc(even ? a0 : a0 + 1), du: [0, even ? 1 : -1], dv: [-1, 0] }
+              : { ox: X(W - nb), oz: Zc(even ? a0 : a0 + 1), du: [0, even ? 1 : -1], dv: [1, 0] };
+        const r = this.newRoom(`room:?${guest.length}`, tplId, fr);
+        this.fillFrame(r, 2, nb, (u, v) => (v === 0 ? (u === 0 ? 'entry' : 'bath') : 'bed'));
+        guest.push(r);
+        return;
+      }
+      const fr: Frame = band === 'north' ? { ox: X(a0), oz: Zc(nb - 1), du: [1, 0], dv: [0, -1] }
+        : band === 'south' ? { ox: X(a0), oz: Zc(zS0), du: [1, 0], dv: [0, 1] }
+          : band === 'west' ? { ox: X(nb - 1), oz: Zc(a0), du: [0, 1], dv: [-1, 0] }
+            : { ox: X(W - nb), oz: Zc(a0), du: [0, 1], dv: [1, 0] };
+      const r = this.newRoom(tplId, tplId, fr);
+      const isHall = band === 'south' && tplId === hallSpec.tpl && !hall;
+      this.fillFrame(r, w, isHall ? nb + prot : nb);
+      if (isHall) { hall = r; hallX = a0; hallW = w; }
+    };
+    const fillBand = (band: 'north' | 'south' | 'west' | 'east', spec: BandSpec, a0: number, len: number): void => {
+      const seq = bandSequence(spec, len, rng, this.T)!;
+      if (band === 'south') {
+        // the start hall's door must open onto the corridor ring between the two arms (not onto a dead-end spur),
+        // so the players always start on a loop
+        const doorX = (): number => { let a = 0; for (const b of seq) { if (b.tpl === hallSpec.tpl) return a + Math.floor(b.w / 2); a += b.w; } return -1; };
+        for (let t = 0; t < 40 && !(doorX() > nb && doorX() < W - nb - 1); t++) rng.shuffle(seq);
+      }
+      let a = a0, k = 0, lastGuest = false;
+      for (const b of seq) {
+        const g = this.T[b.tpl].shape === 'guest';
+        if (g && !lastGuest) k = 0;
+        block(band, a, b.w, b.tpl, k);
+        if (g) k++;
+        lastGuest = g;
+        a += b.w;
+      }
+    };
+    fillBand('north', PL.north, 0, W);
+    fillBand('west', PL.west, zC0, cd);
+    fillBand('east', PL.east, zC0, cd);
+    fillBand('south', southSpec, 0, W);
+    if (!hall) throw new Error(`generator: no start hall ${hallSpec.tpl}`);
+    const start: Room = hall;
+    this.start = start;
+
+    // core: through rooms (full depth, doors to both corridors), split rooms (north + south halves), a cross corridor
+    const cw = xEC - xC0;
+    const rest = cw - through.reduce((a, b) => a + b, 0);
+    const cross = rest - 1 >= PL.core.minSplitWidth && rng.chance(PL.core.crossChance);
+    type Block = { kind: 'split' | 'through' | 'cross'; w: number; tpl?: string };
+    const blocks: Block[] = splitWidths(rest - (cross ? 1 : 0), rng).map((sw) => ({ kind: 'split', w: sw }));
+    PL.core.through.forEach((t, i) => blocks.splice(rng.int(0, blocks.length), 0, { kind: 'through', w: through[i], tpl: t.tpl }));
+    if (cross && blocks.length >= 2) blocks.splice(rng.int(1, blocks.length - 1), 0, { kind: 'cross', w: 1 });
+    const splitRooms: Room[] = [];
+    const half = cd / 2;
+    let bx = xC0;
+    for (const b of blocks) {
+      if (b.kind === 'cross') {
+        for (let bz = zC0; bz < zC0 + cd; bz++) this.assign(corr, X(bx), Zc(bz));
+      } else if (b.kind === 'through') {
+        const r = this.newRoom(b.tpl!, b.tpl!, { ox: X(bx), oz: Zc(zC0), du: [1, 0], dv: [0, 1] });
+        const ins = r.tpl.basin?.inset;
+        this.fillFrame(r, b.w, cd, ins ? (u, v) => (u >= ins[0] && u < b.w - ins[0] && v >= ins[1] && v < cd - ins[1] ? 'basin' : 'deck') : undefined);
+      } else {
+        splitRooms.push(this.newRoom('?', PL.core.fill[0], { ox: X(bx), oz: Zc(zC0), du: [1, 0], dv: [0, 1] }));
+        this.fillFrame(splitRooms[splitRooms.length - 1], b.w, half);
+        splitRooms.push(this.newRoom('?', PL.core.fill[0], { ox: X(bx + b.w - 1), oz: Zc(zC0 + cd - 1), du: [-1, 0], dv: [0, -1] }));
+        this.fillFrame(splitRooms[splitRooms.length - 1], b.w, half);
+      }
+      bx += b.w;
+    }
+    const setTpl = (r: Room, tplId: string): void => { r.id = tplId; r.tplId = tplId; r.tpl = this.T[tplId]; r.zone = r.tpl.zone; };
+    // an alcove (open to the corridor) never faces the start door: the loop through the start would short-cut through it
+    const doorBx = hallX + Math.floor(hallW / 2);
+    const facesStart = (r: Room): boolean => r.cells.some((i) => {
+      const [cx, cz] = this.cellXZ(i);
+      return cz === Zc(zSC - 1) && Math.abs(cx - X(doorBx)) <= 1;
+    });
+    for (const tplId of PL.core.blocks) {
+      const free = splitRooms.filter((r) => r.id === '?');
+      if (!free.length) { this.stats.skipped.push(`core:${tplId} (REQUIRED)`); continue; }
+      const ok = this.T[tplId]?.shape === 'alcove' ? free.filter((r) => !facesStart(r)) : free;
+      setTpl(rng.pick(ok.length ? ok : free), tplId);
+    }
+    let fi = rng.int(0, PL.core.fill.length - 1);
+    for (const r of splitRooms) if (r.id === '?') setTpl(r, PL.core.fill[fi++ % PL.core.fill.length]);
+    // unique ids for repeated templates
+    const seen = new Map<string, number>();
+    for (const r of this.rooms) {
+      if (r.tpl.shape === 'guest' || r.tplId === 'corridor') continue;
+      const n = (seen.get(r.id) ?? 0) + 1;
+      seen.set(r.id, n);
+      if (n > 1) r.id = `${r.id}:${n}`;
+    }
+
+    // exit porch at the far end of the north corridor; a porch behind the arrival door (not behind elevators)
+    const exitWest = this.pickExitSide(start, X(0), X(W - 1), Zc(zNC), rng);
+    const pcx = exitWest ? X(-1) : X(W);
+    const porch = this.newRoom('exit_porch', PL.exitPorch, { ox: pcx, oz: Zc(zNC), du: [0, 1], dv: [exitWest ? -1 : 1, 0] });
+    this.assign(porch, pcx, Zc(zNC));
+    const exitCell = this.idx(exitWest ? X(0) : X(W - 1), Zc(zNC));
+    const exitSide: Side = exitWest ? 3 : 1;
+    const doorX = X(hallX + Math.floor(hallW / 2));
+    if (vestRow) {
+      const vest = this.newRoom('entrance_porch', hallSpec.porch ?? PL.exitPorch, { ox: doorX, oz: Zc(zVest), du: [1, 0], dv: [0, 1] });
+      this.assign(vest, doorX, Zc(zVest));
+    }
+    this.numberGuests(guest, doorX, Zc(zSC));
+    this.exitInfo = { porch, cell: exitCell, side: exitSide, door: null as unknown as DoorDef };
   }
 
   private zoneOfCell(room: Room, i: number): string {
@@ -569,11 +770,11 @@ class HotelGen {
         }
         case 'box':
         case 'through': {
-          if (room.tplId === 'office') {
-            // door in the wall shared with the reception, middle row preferred
+          if (room.tpl.doorToStart) {
+            // the office: door in the wall shared with the start hall (its frame front faces the hall), middle row
             const nu = this.extentU(room);
             const c = this.frameCell(room, Math.floor(nu / 2), 0);
-            room.mainDoor = this.addDoor(c, this.relToWorld(room, 'front'), 'service', room, { rng, id: 'door:office' });
+            room.mainDoor = this.addDoor(c, this.relToWorld(room, 'front'), room.tpl.door?.kind ?? 'service', room, { rng, id: room.tpl.ids?.main ?? `door:${room.id}` });
             break;
           }
           const nu = this.extentU(room);
@@ -586,14 +787,14 @@ class HotelGen {
             const u2 = rng.int(0, nu - 1);
             this.addDoor(this.frameCell(room, u2, nv - 1), this.relToWorld(room, 'back'), kind, room, { rng, id: `door:${room.id}:2` });
           }
-          if (room.tplId === 'lounge') {
-            // arch to the reception through the shared side wall, middle row
-            const sideToRec = this.sideToward(room, this.reception);
+          if (room.tpl.archToStart) {
+            // the lounge: arch to the start hall through the shared side wall, middle row
+            const sideToRec = this.sideToward(room, this.start);
             if (sideToRec !== null) {
               const cellsOnSide = room.cells.filter((i) => {
                 const [cx, cz] = this.cellXZ(i);
                 const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][sideToRec];
-                return this.roomAt(cx + dx, cz + dz) === this.reception;
+                return this.roomAt(cx + dx, cz + dz) === this.start;
               }).sort((a, b) => a - b);
               const ci = cellsOnSide[Math.floor(cellsOnSide.length / 2)];
               const [cx, cz] = this.cellXZ(ci);
@@ -603,30 +804,25 @@ class HotelGen {
           break;
         }
         case 'hall': {
+          // the start hall: main door(s) to the corridor at the front, the entrance the players came through at the back
           const nu = this.extentU(room), nv = this.extentV(room);
           const uMid = Math.floor(nu / 2);
-          room.mainDoor = this.addDoor(this.frameCell(room, uMid, 0), this.relToWorld(room, 'front'), 'double', room, { rng, id: 'door:reception' });
-          this.entranceDoor = this.addDoor(this.frameCell(room, uMid, nv - 1), this.relToWorld(room, 'back'), 'double', room, { rng, id: 'door:entrance' });
+          const ids = room.tpl.ids ?? {};
+          room.mainDoor = this.addDoor(this.frameCell(room, uMid, 0), this.relToWorld(room, 'front'), room.tpl.door?.kind ?? 'double', room, { rng, id: ids.main ?? `door:${room.id}` });
+          const ek = room.tpl.entrance?.kind ?? 'double';
+          if (ek === 'elevator') this.entranceDoor = this.elevatorDoors(room, rng)[0];
+          else this.entranceDoor = this.addDoor(this.frameCell(room, uMid, nv - 1), this.relToWorld(room, 'back'), ek, room, { rng, id: ids.entrance ?? `door:${room.id}:entrance` });
           this.entranceDoor.lockedAtStart = true;
           break;
         }
         case 'alcove': {
           const nu = this.extentU(room);
-          const front = this.relToWorld(room, 'front'), back = this.relToWorld(room, 'back');
+          const front = this.relToWorld(room, 'front');
           for (let u = 0; u < nu; u++) {
             const [cx, cz] = this.frameCell(room, u, 0);
             this.openings.set(edgeKey(cx, cz, front), 'open');
           }
-          const nv = this.extentV(room);
-          const count = Math.min(2, nu);
-          const u0 = Math.floor((nu - count) / 2);
-          for (let k = 0; k < count; k++) {
-            const c = this.frameCell(room, u0 + k, nv - 1);
-            const id = `door:elevator${k + 1}`;
-            room.elevators.push({ cx: c[0], cz: c[1], side: back, id });
-            const d = this.addDoor(c, back, 'elevator', room, { rng, edge: 'elevator', id });
-            d.lockedAtStart = true;
-          }
+          if (room.tpl.door?.kind === 'elevator') this.elevatorDoors(room, rng);
           break;
         }
         default:
@@ -639,23 +835,27 @@ class HotelGen {
     const door = this.addDoor([ecx, ecz], ex.side, 'exit', this.corridor, { rng, id: 'door:exit', hinge: 'left' });
     door.lockedAtStart = true;
     ex.door = door;
+    // the porch's 'door_out' signs hang beside the exit door on the corridor side (the stairwell's sign)
+    ex.porch.mainDoor = door;
     this.exitEdgeKey = edgeKey(ecx, ecz, ex.side);
 
-    // locks / ajar doors
-    const guests = this.rooms.filter((r) => r.tplId === 'guest_room').sort((a, b) => Number(a.number) - Number(b.number));
+    // locks / ajar doors (params.neverLocked guest rooms always open to the players)
+    const never = new Set(P.neverLocked ?? []);
+    const guests = this.rooms.filter((r) => r.tpl.shape === 'guest').sort((a, b) => Number(a.number) - Number(b.number));
     const nLocked = Math.round(guests.length * P.lockedGuestRoomFraction);
     const order = rng.shuffle(guests.slice());
-    order.forEach((r, k) => {
+    let nl = 0;
+    for (const r of order) {
       const d = r.mainDoor!;
-      if (k < nLocked) { d.lockedAtStart = true; r.locked = true; }
+      if (nl < nLocked && !never.has(r.number!)) { d.lockedAtStart = true; r.locked = true; nl++; }
       else d.openAtStart = rng.chance(P.ajarDoorFraction);
-    });
+    }
     for (const r of this.rooms) {
-      if (r.tplId === 'guest_room' || !r.mainDoor) continue;
+      if (r.tpl.shape === 'guest' || !r.mainDoor) continue;
       const td = r.tpl.door;
       const isService = r.mainDoor.kind === 'service';
       let locked = td?.locked !== undefined ? rng.chance(td.locked) : false;
-      if (!locked && isService && (r.tplId === 'linen' || r.tplId === 'storage' || r.tplId === 'staff')) locked = rng.chance(P.lockedServiceChance);
+      if (!locked && isService && td?.lockable) locked = rng.chance(P.lockedServiceChance);
       const openP = td?.open ?? (isService ? P.serviceDoorOpenChance : P.publicDoorOpenChance);
       for (const d of r.doors) {
         if (d.kind === 'elevator' || d === this.entranceDoor) continue;
@@ -665,6 +865,24 @@ class HotelGen {
     }
   }
   private exitEdgeKey = '';
+
+  /** Locked elevator doors on the back wall of a room (two when it is at least two cells wide). */
+  private elevatorDoors(room: Room, rng: Rng): DoorDef[] {
+    const nu = this.extentU(room), nv = this.extentV(room);
+    const back = this.relToWorld(room, 'back');
+    const count = Math.min(2, nu);
+    const u0 = Math.floor((nu - count) / 2);
+    const out: DoorDef[] = [];
+    for (let k = 0; k < count; k++) {
+      const c = this.frameCell(room, u0 + k, nv - 1);
+      const id = `door:elevator${this.doors.filter((d) => d.kind === 'elevator').length + 1}`;
+      room.elevators.push({ cx: c[0], cz: c[1], side: back, id });
+      const d = this.addDoor(c, back, 'elevator', room, { rng, edge: 'elevator', id });
+      d.lockedAtStart = true;
+      out.push(d);
+    }
+    return out;
+  }
 
   private extentU(room: Room): number {
     let n = 0;
@@ -725,10 +943,11 @@ class HotelGen {
       }
       const shape = r.tpl.shape;
       const allow = (c: Cell): boolean => {
+        if (r.tpl.windows === false || (P.exteriorWindows === false && shape !== 'porch')) return false;
         if (shape === 'guest') return r.tagOf.get(this.idx(c.cx, c.cz)) === 'bed';
         if (shape === 'corridor') return true;
         if (shape === 'porch') return r.id === 'entrance_porch' || ext.length > 0;
-        return ['hall', 'through'].includes(shape) || ['lounge', 'office', 'staff'].includes(r.tplId);
+        return r.tpl.windows ?? ['hall', 'through'].includes(shape);
       };
       let any = false;
       for (const [c, s] of ext) {
@@ -750,6 +969,19 @@ class HotelGen {
     for (const i of this.corridor.cells) {
       const c = this.cells[i];
       for (const s of SIDES) if (c.edges[s] === 'wall' && rng.chance(P.damagedWallChance)) c.edges[s] = 'damaged';
+    }
+    // shop windows: glass on both faces of the walls a shop shares with the corridor
+    for (const r of this.rooms) {
+      if (!r.tpl.shopWindows) continue;
+      for (const i of r.cells) {
+        const c = this.cells[i];
+        for (const s of SIDES) {
+          const [dx, dz] = SIDE_DIR[s];
+          if (this.roomAt(c.cx + dx, c.cz + dz) !== this.corridor || SOLID_EDGES.has(c.edges[s]) === false) continue;
+          c.edges[s] = 'window';
+          this.cells[this.idx(c.cx + dx, c.cz + dz)].edges[opposite(s)] = 'window';
+        }
+      }
     }
     this.checkEdges();
   }
@@ -786,7 +1018,10 @@ class HotelGen {
     this.raster = new Raster(this.w, this.h);
     this.raster.markVoid(lay);
     this.archBoxes = architectureBoxes(lay);
-    for (const b of this.archBoxes) {
+    // pool basins: void in the raster and stamped (inflated) like walls, so walks keep clear of the edge; walls
+    // first, barriers after
+    const barriers = basinBarrierBoxes(lay);
+    for (const b of [...this.archBoxes, ...barriers]) {
       this.raster.stamp(b);
       const ci = this.idx(Math.floor(b.cx / CELL), Math.floor(b.cz / CELL));
       for (const dz of [-1, 0, 1]) for (const dx of [-1, 0, 1]) {
@@ -854,9 +1089,10 @@ class HotelGen {
     const P = this.P;
     const target = P.maxHideDistanceM - P.selfCheck.coverSlackM;
     const r = this.raster;
-    // reachability from the reception door (the spawn is placed later)
-    const rd = this.reception.mainDoor!;
+    // reachability from the start hall's door (the spawn is placed later)
+    const rd = this.start.mainDoor!;
     const dReach = this.distField({ x: rd.pos.x, y: 0, z: rd.pos.z });
+    const cover = P.coverKinds ?? { corridor: ['linen_cart', 'locker'], room: ['wardrobe', 'locker'] };
     for (let iter = 0; iter < 6; iter++) {
       const { d: wd, i: worst } = this.worstHide2(dReach);
       if (worst < 0 || wd <= target) return;
@@ -868,7 +1104,7 @@ class HotelGen {
         const j = this.idx(cx + dx, cz + dz);
         if (cx + dx >= 0 && cx + dx < this.w && this.cellRoom[j] === room.idx) near.add(j);
       }
-      const kinds = room === this.corridor ? ['linen_cart', 'locker'] : ['wardrobe', 'locker'];
+      const kinds = room === this.corridor ? cover.corridor : cover.room;
       let ok = false;
       for (const kind of kinds) {
         const rule: PropRule = { kind, at: 'wall', side: 'any', along: [0, 1], gap: kind === 'linen_cart' ? 0.08 : undefined, clear: 1.0 };
@@ -888,6 +1124,7 @@ class HotelGen {
       if (p) {
         placedHere.push(p);
         if (rule.name && k === 0) room.named.set(rule.name, p);
+        if (rule.unlessMonster) this.dressing.push({ monster: rule.unlessMonster, id: p.def.id, pos: p.def.pos, room: room.id });
       } else {
         if (k < need) {
           // relaxed retry: any wall, any position, half the clearance
@@ -932,8 +1169,10 @@ class HotelGen {
       }
       return null;
     }
-    // wall
-    const runs = this.runsFor(room, rule.tag, rule.side, rng, rule.ordered, only);
+    // wall (or the pool basin's edge: the run line is the edge, the prop stands on the deck side)
+    const basin = rule.at === 'basin';
+    const runs = basin ? this.basinRuns(room, rng) : this.runsFor(room, rule.tag, rule.side, rng, rule.ordered, only);
+    const wallT = basin ? 0 : WALL_T;
     const isWallProp = cfg.placement === 'wall';
     const gap = rule.gap ?? FLOORS.kitExtra.propGap;
     const lb = propLocalBounds(rule.kind);
@@ -945,7 +1184,7 @@ class HotelGen {
     const mounted = (cfg.mount ?? 0) > 0;
     for (const run of runs) {
       const len = run.a1 - run.a0;
-      const lo = run.a0 + WALL_T + extT / 2 + 0.02, hi = run.a1 - WALL_T - extT / 2 - 0.02;
+      const lo = run.a0 + wallT + extT / 2 + 0.02, hi = run.a1 - wallT - extT / 2 - 0.02;
       if (hi < lo) continue;
       const fracs: number[] = [];
       if (rule.along === 'door') {
@@ -967,7 +1206,7 @@ class HotelGen {
         const f = edgeFrame(...this.cellXZ(run.cells[0]), run.side);
         const along = run.side === 0 || run.side === 2;
         const px = along ? a : run.line, pz = along ? run.line : a;
-        const depth = WALL_T + gap + (isWallProp ? 0 : extN / 2);
+        const depth = wallT + gap + (isWallProp ? 0 : extN / 2);
         const x = px + f.nx * depth, z = pz + f.nz * depth;
         const y = isWallProp ? (cfg.mount ?? 0) : 0;
         const yaw = sideYaw(run.side) + turn;
@@ -1000,6 +1239,36 @@ class HotelGen {
     return room.cells.filter((i) => !tags || tags.includes(room.tagOf.get(i)!));
   }
 
+  private isBasinCell(cx: number, cz: number): boolean {
+    if (cx < 0 || cz < 0 || cx >= this.w || cz >= this.h) return false;
+    return isBasinZone(this.cells[this.idx(cx, cz)].zone);
+  }
+
+  /** Runs along a pool basin's edge, seen from the deck: the line is the edge, the normal points onto the deck. */
+  private basinRuns(room: Room, rng: Rng): Run[] {
+    const out: Run[] = [];
+    for (const side of SIDES) {
+      const segs: Array<{ cell: number; a0: number; line: number }> = [];
+      for (const i of room.cells) {
+        const [cx, cz] = this.cellXZ(i);
+        const [dx, dz] = SIDE_DIR[side];
+        if (this.isBasinCell(cx, cz) || !this.isBasinCell(cx + dx, cz + dz)) continue;
+        const f = edgeFrame(cx, cz, side);
+        const along = side === 0 || side === 2;
+        segs.push({ cell: i, a0: along ? f.ax : f.az, line: along ? f.az : f.ax });
+      }
+      segs.sort((p, q) => p.line - q.line || p.a0 - q.a0);
+      const runs: Run[] = [];
+      for (const sg of segs) {
+        const last = runs[runs.length - 1];
+        if (last && Math.abs(last.line - sg.line) < 1e-6 && Math.abs(last.a1 - sg.a0) < 1e-6) { last.a1 += CELL; last.cells.push(sg.cell); last.segs.push({ a0: sg.a0, a1: sg.a0 + CELL, kind: 'solid' }); }
+        else runs.push({ side, a0: sg.a0, a1: sg.a0 + CELL, line: sg.line, segs: [{ a0: sg.a0, a1: sg.a0 + CELL, kind: 'solid' }], flip: false, cells: [sg.cell] });
+      }
+      out.push(...runs);
+    }
+    return rng.shuffle(out);
+  }
+
   /** Wall runs of a cell group on the requested sides, in a random order of sides. */
   private runsFor(room: Room, tag: string | string[] | undefined, sideSpec: string | string[] | undefined, rng: Rng, ordered = false, only?: Set<number>): Run[] {
     const group = new Set(this.groupCells(room, tag).filter((i) => !only || only.has(i)));
@@ -1027,6 +1296,7 @@ class HotelGen {
         const [cx, cz] = this.cellXZ(i);
         const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][side];
         if (group.has(this.idx(cx + dx, cz + dz)) && cx + dx >= 0 && cx + dx < this.w) continue;
+        if (this.isBasinCell(cx + dx, cz + dz)) continue; // the pool edge is not a wall (rules 'at: basin' use it)
         const f = edgeFrame(cx, cz, side);
         const along = side === 0 || side === 2;
         segs.push({ cell: i, a0: along ? f.ax : f.az, line: along ? f.az : f.ax });
@@ -1076,8 +1346,9 @@ class HotelGen {
     const body = localBoxToWorld(def, lb, 'prop', 'new');
     const flat = cfg.size[1] < 0.05;
     const inBand = body.cy - body.hy < 1.9 && body.cy + body.hy > 0;
-    // against walls (architecture)
+    // against walls (architecture) and pool basins (except props that belong on the basin's edge)
     for (const b of this.nearArch(def.pos.x, def.pos.z)) {
+      if (b.tag === 'barrier' && rule.at === 'basin') continue;
       if (b.cy - b.hy >= body.cy + body.hy || b.cy + b.hy <= body.cy - body.hy) continue;
       if (boxesOverlapXZ(body, b, 0.006)) return why(`${rule.kind}:wall`);
     }
@@ -1090,6 +1361,8 @@ class HotelGen {
         if (boxesOverlapXZ(body, b, 0.004)) return why(`${rule.kind}:prop`);
       }
     }
+    // earlier hide spots keep their eye out of every other body
+    for (const e of this.hideEyes) if (pointInBox(e, body, HIDE_EYE_PAD)) return why(`${rule.kind}:hideeye-keep`);
     // earlier hide spots keep their exit point clear (a player leaving a hide spot must fit)
     if (!flat) {
       const r0 = this.P.hideExitClearM;
@@ -1134,6 +1407,7 @@ class HotelGen {
     const stamped = boxes.map((b) => this.raster.stamp(b));
     const undo = (): null => { boxes.forEach((b) => this.raster.stamp(b, -1)); void stamped; this.propSeq--; return null; };
     const hw = hideSpotWorld(def);
+    if (hw && !this.eyeClear(hw.eye)) { why(`${rule.kind}:hideeye`); return undo(); }
     if (hw) {
       const ei = this.cellIndexAt(hw.exit.x, hw.exit.z);
       if (ei < 0 || this.cellRoom[ei] < 0 || !this.pointClear(hw.exit.x, hw.exit.z, this.P.hideExitClearM, boxes)) { why(`${rule.kind}:hideexit`); return undo(); }
@@ -1151,6 +1425,7 @@ class HotelGen {
     if (clearZone) this.keepouts.push({ box: clearZone, owner: def.id });
     if (hw) {
       this.hideExits.push({ x: hw.exit.x, z: hw.exit.z });
+      this.hideEyes.push({ ...hw.eye, propId: def.id });
       const zc = this.cellIndexAt(def.pos.x, def.pos.z);
       this.hide.push({
         id: `hide:${this.hide.length + 1}`, kind: hw.kind as HideSpotDef['kind'], propId: def.id, eye: rv(hw.eye), yaw: round4(hw.yaw),
@@ -1158,6 +1433,16 @@ class HotelGen {
       });
     }
     return placed;
+  }
+
+  /** A hide spot's eye is in the open: not within HIDE_EYE_PAD of a wall, pillar, basin or any other prop's body. */
+  private eyeClear(e: Vec3): boolean {
+    for (const b of this.nearArch(e.x, e.z)) if (pointInBox(e, b, HIDE_EYE_PAD)) return false;
+    for (const p of this.placed) {
+      if (Math.abs(p.def.pos.x - e.x) > 4 || Math.abs(p.def.pos.z - e.z) > 4) continue;
+      for (const b of p.bodies) if (pointInBox(e, b, HIDE_EYE_PAD)) return false;
+    }
+    return true;
   }
 
   /** A disc of radius r at (x, z) touches no wall, pillar or prop collision box in the walking band. */
@@ -1178,7 +1463,7 @@ class HotelGen {
       const p = localToWorld(def, [lx, ym, -0.03]);
       let ok = false;
       for (const b of this.nearArch(p.x, p.z)) {
-        if (Math.abs(p.y - b.cy) > b.hy) continue;
+        if (b.tag === 'barrier' || Math.abs(p.y - b.cy) > b.hy) continue;
         if (Math.abs(p.x - b.cx) <= b.hx + 1e-6 && Math.abs(p.z - b.cz) <= b.hz + 1e-6) { ok = true; break; }
       }
       if (!ok) return false;
@@ -1241,7 +1526,7 @@ class HotelGen {
     };
     for (const room of this.rooms) {
       const ds = new Set<number>(), rs = new Set<number>();
-      if (room === this.corridor) ds.add(this.doors.indexOf(this.reception.mainDoor!));
+      if (room === this.corridor) ds.add(this.doors.indexOf(this.start.mainDoor!));
       else for (const [other, e] of adj.get(room.idx) ?? []) {
         if (!reachesHub(other, room.idx)) continue;
         for (const di of e.doors) ds.add(di);
@@ -1437,20 +1722,23 @@ class HotelGen {
 
   // ───────────────────────────── exit signs ─────────────────────────────
 
-  /** An exit sign prop (+ its always-on light and the sign face). Returns false if its slot is taken. */
-  private exitSignProp(pos: Vec3, yaw: number, key: string, room: Room): boolean {
+  /** An exit sign prop (+ its always-on light and the sign panel, floors.json fixtures.exit_sign.panel, or panelArrow
+   *  for a direction sign, centred on the light box face). Returns false if its slot (box and panel) is taken. */
+  private exitSignProp(pos: Vec3, yaw: number, key: string, room: Room, arrow: boolean): boolean {
     const fd = Object.values(FLOORS.fixtures).find((f) => f.light === 'exit_sign')!;
     const cfg = propConfig(fd.prop!);
     const def: PropDef = { id: '', kind: fd.prop!, room: room.id, yaw: round4(wrap(yaw)), pos: rv(pos) };
-    const body = localBoxToWorld(def, propLocalBounds(def.kind), 'prop', 'exit_sign');
+    const [sx, sy, sz] = cfg.size;
+    const [pw, ph] = exitPanelSize(cfg.size, arrow);
+    const bw = Math.max(sx, pw), bh = Math.max(sy, ph);
+    const body = localBoxToWorld(def, [-bw / 2, sy / 2 - bh / 2, 0, bw / 2, sy / 2 + bh / 2, sz], 'prop', 'exit_sign');
     if (!this.wallSlotFree(body)) return false;
     def.id = this.nextPropId();
     this.props.push(def);
     this.placed.push({ def, bodies: [body], cols: [], flat: false });
     this.addFixture(room, fd, def, lightAnchorWorld(def)!);
-    const [sx, sy, sz] = cfg.size;
     const face = localToWorld(def, [0, sy / 2, sz + 0.004]);
-    this.signs.push({ id: `sign:${this.signs.length + 1}`, textKey: key, style: 'exit', pos: rv(face), yaw: def.yaw, width: round3(sx * 0.92), height: round3(sy * 0.8) });
+    this.signs.push({ id: `sign:${this.signs.length + 1}`, textKey: key, style: 'exit', pos: rv(face), yaw: def.yaw, width: round3(pw), height: round3(ph) });
     return true;
   }
 
@@ -1458,15 +1746,57 @@ class HotelGen {
   private placeExitDoorSign(): void {
     const ex = this.exitInfo;
     const [ecx, ecz] = this.cellXZ(ex.cell);
-    if (!this.exitSignAt(ecx, ecz, ex.side, 'sign.exit', this.corridor)) this.stats.skipped.push('corridor:sign:sign.exit (REQUIRED)');
+    if (!this.exitSignAt(ecx, ecz, ex.side, 'sign.exit', this.corridor, false)) this.stats.skipped.push('corridor:sign:sign.exit (REQUIRED)');
+  }
+
+  /** The exit's target when it hangs beside the exit door (params.panel.at 'exit', the card reader): on the corridor
+   *  end wall, the side away from the door's hinge first, else on a side wall of the exit cell next to the door. */
+  private placeExitPanel(rng: Rng): void {
+    const spec = this.P.panel;
+    if (!spec || spec.at !== 'exit') return;
+    const ex = this.exitInfo;
+    const [cx, cz] = this.cellXZ(ex.cell);
+    const cfg = propConfig(spec.prop);
+    const rule: PropRule = { kind: spec.prop, at: 'wall', name: 'panel', required: true };
+    const ow = openingWidth(this.cells[ex.cell].edges[ex.side], ex.door);
+    const he = hingeEndOf(ex.door);
+    const poses: Array<{ x: number; z: number; yaw: number }> = [];
+    {
+      const f = edgeFrame(cx, cz, ex.side);
+      const mid = edgeMid(cx, cz, ex.side);
+      for (const sgn of [-1, 1]) {
+        const t = sgn * he * (ow / 2 + 0.15 + cfg.size[0] / 2);
+        poses.push({ x: mid.x + f.tx * t + f.nx * WALL_T, z: mid.z + f.tz * t + f.nz * WALL_T, yaw: sideYaw(ex.side) });
+      }
+    }
+    for (const s of rng.shuffle(SIDES.filter((sd) => sd !== ex.side && sd !== opposite(ex.side)))) {
+      if (!SOLID_EDGES.has(this.cells[ex.cell].edges[s])) continue;
+      const f = edgeFrame(cx, cz, s);
+      // the end of this side wall nearest the exit edge
+      const [ox, oz] = SIDE_DIR[ex.side];
+      const t0 = (ox * f.tx + oz * f.tz) > 0 ? CELL - WALL_T - 0.25 : WALL_T + 0.25;
+      poses.push({ x: f.ax + f.tx * t0 + f.nx * WALL_T, z: f.az + f.tz * t0 + f.nz * WALL_T, yaw: sideYaw(s) });
+    }
+    for (const p of poses) {
+      const placed = this.tryPlace(this.corridor, rule, { x: p.x, y: cfg.mount ?? 0, z: p.z, yaw: p.yaw }, null, null);
+      if (placed) { this.exitPanel = placed; this.corridor.named.set('panel', placed); return; }
+    }
+    this.stats.skipped.push(`corridor:${spec.prop} (REQUIRED)`);
+  }
+
+  private panelSpec(): PanelSpec { return this.P.panel ?? { kind: 'fuse_panel', template: 'electrical', prop: 'panel' }; }
+  /** The room that holds the exit's target (the corridor for a panel beside the exit door). */
+  private panelRoom(): Room | undefined {
+    const spec = this.panelSpec();
+    return spec.at === 'exit' ? this.corridor : this.rooms.find((r) => r.tplId === spec.template);
   }
 
   /** Exit sign on the wall of side `side` of cell (cx, cz), facing into the cell. */
-  private exitSignAt(cx: number, cz: number, side: Side, key: string, room: Room): boolean {
+  private exitSignAt(cx: number, cz: number, side: Side, key: string, room: Room, arrow: boolean): boolean {
     const cfg = propConfig(Object.values(FLOORS.fixtures).find((f) => f.light === 'exit_sign')!.prop!);
     const f = edgeFrame(cx, cz, side);
     const mid = { x: f.ax + f.tx * CELL / 2, z: f.az + f.tz * CELL / 2 };
-    return this.exitSignProp({ x: mid.x + f.nx * WALL_T, y: cfg.mount ?? 0, z: mid.z + f.nz * WALL_T }, sideYaw(side), key, room);
+    return this.exitSignProp({ x: mid.x + f.nx * WALL_T, y: cfg.mount ?? 0, z: mid.z + f.nz * WALL_T }, sideYaw(side), key, room, arrow);
   }
 
   /** Wayfinding along the corridor paths reception -> exit and electrical room -> exit: a sign at the start, at every
@@ -1482,8 +1812,8 @@ class HotelGen {
       const [sdx, sdz] = SIDE_DIR[cs.side];
       starts.push({ cell: this.idx(cs.cx, cs.cz), din: [-sdx, -sdz] });
     };
-    fromDoor(this.reception.mainDoor);
-    fromDoor(this.rooms.find((r) => r.tplId === 'electrical')?.mainDoor);
+    fromDoor(this.start.mainDoor);
+    fromDoor(this.panelRoom()?.mainDoor);
     const signed = new Set<number>();
     const dirOf = (a: number, b: number): [number, number] => { const [ax, az] = this.cellXZ(a), [bx, bz] = this.cellXZ(b); return [bx - ax, bz - az]; };
     for (const st of starts) {
@@ -1510,13 +1840,15 @@ class HotelGen {
     const key = dot > 0 ? 'sign.exit_right' : dot < 0 ? 'sign.exit_left' : 'sign.exit_ahead';
     const face = sideFromDir(din[0], din[1]);
     const kind = this.cells[ci].edges[face];
-    if ((kind === 'wall' || kind === 'damaged') && this.exitSignAt(cx, cz, face, key, this.corridor)) return true;
+    if ((kind === 'wall' || kind === 'damaged') && this.exitSignAt(cx, cz, face, key, this.corridor, true)) return true;
     // hung from the ceiling across the corridor, facing the walker
     const H = this.P.exitSignHang;
     const cfg = propConfig(Object.values(FLOORS.fixtures).find((f) => f.light === 'exit_sign')!.prop!);
+    // the box hangs so that the taller of box and panel touches the ceiling (less the gap)
+    const top = Math.max(cfg.size[1], exitPanelSize(cfg.size, true)[1]);
     for (const off of H.offsetsM) {
-      const pos = { x: (cx + 0.5) * CELL + din[0] * off, y: WALL_H - cfg.size[1] - H.ceilingGapM, z: (cz + 0.5) * CELL + din[1] * off };
-      if (this.exitSignProp(pos, sideYaw(face), key, this.corridor)) return true;
+      const pos = { x: (cx + 0.5) * CELL + din[0] * off, y: WALL_H - H.ceilingGapM - cfg.size[1] / 2 - top / 2, z: (cz + 0.5) * CELL + din[1] * off };
+      if (this.exitSignProp(pos, sideYaw(face), key, this.corridor, true)) return true;
     }
     return false;
   }
@@ -1707,7 +2039,7 @@ class HotelGen {
     }
     const D = r.res * Math.SQRT2, O = r.res;
     while (heap.size) {
-      const [i, d] = heap.pop();
+      const i = heap.pop(), d = heap.key;
       if (d > dist[i]) continue;
       if (d > maxDist) break;
       const ix = i % r.nx, iz = Math.floor(i / r.nx);
@@ -1764,40 +2096,53 @@ class HotelGen {
     const P = this.P;
     const distSpawn = this.distField(this.spawnPts[0]);
     const at = (d: Float64Array, p: Vec3): number => d[this.raster.at(p.x, p.z)] ?? Infinity;
-    // panel
-    const elec = this.rooms.find((r) => r.tplId === 'electrical');
-    const panelProp = elec?.named.get('panel');
-    if (!panelProp) throw new Error(`generator seed ${this.seed}: no fuse panel`);
-    const ip = interactWorld(panelProp.def)!;
-    this.panel = { id: 'panel:main', pos: rv(ip), yaw: panelProp.def.yaw, kind: 'fuse_panel' };
-    const panelStand = this.nearestFree(ip.x + Math.sin(panelProp.def.yaw) * 0.6, ip.z + Math.cos(panelProp.def.yaw) * 0.6);
+    // the exit's target: a named prop (fuse panel, generator, bell) or the panel beside the exit door
+    const spec = this.panelSpec();
+    const panelProp = spec.at === 'exit' ? this.exitPanel : this.panelRoom()?.named.get(spec.prop);
+    let ip: Vec3, pyaw = 0;
+    if (panelProp) {
+      const c = propConfig(panelProp.def.kind);
+      ip = interactWorld(panelProp.def) ?? localToWorld(panelProp.def, spec.interact ?? [0, c.size[1], c.size[2] / 2]);
+      pyaw = panelProp.def.yaw;
+    } else {
+      // no target: the layout stays usable and the self-check (REQUIRED) re-rolls the attempt
+      this.stats.skipped.push(`panel:${spec.prop} (REQUIRED)`);
+      ip = { ...this.spawnPts[0] };
+    }
+    this.panel = { id: 'panel:main', pos: rv(ip), yaw: pyaw, kind: spec.kind as LevelLayout['panel']['kind'] };
+    const panelStand = this.nearestFree(ip.x + Math.sin(pyaw) * 0.6, ip.z + Math.cos(pyaw) * 0.6);
     const distPanel = this.distField(panelStand, P.fuses.minFromPanelM + 1);
 
     const weightedOrder = <T extends { w: number }>(list: T[]): T[] =>
       list.map((c) => ({ c, k: -Math.log(1 - rng.next()) / Math.max(1e-9, c.w) })).sort((a, b) => a.k - b.k).map((e) => e.c);
 
-    // fuses
+    // objective items (fuses, keycards, the manager's key + fuel, the key of 214): spread apart, one per room
+    const kinds = objectiveKinds(P);
+    const total = kinds.reduce((a, k) => a + k.count, 0);
+    const onlyRooms = P.fuses.rooms ? new Set(P.fuses.rooms) : null;
     const fc = weightedOrder(this.spotCandidates(P.fuses.zones, rng, P.fuses.surfaceChance)
-      .filter((c) => at(distSpawn, c.stand) >= P.fuses.minFromSpawnM && at(distSpawn, c.stand) < Infinity && !(at(distPanel, c.stand) < P.fuses.minFromPanelM)));
+      .filter((c) => at(distSpawn, c.stand) >= P.fuses.minFromSpawnM && at(distSpawn, c.stand) < Infinity && !(at(distPanel, c.stand) < P.fuses.minFromPanelM))
+      .filter((c) => !onlyRooms || onlyRooms.has(c.room.id) || (c.room.number !== undefined && onlyRooms.has(c.room.number))));
     let spacing = P.minItemSpacing;
     let chosen: SpotCand[] = [];
     const slack = P.fuses.spacingSlackM;
-    for (let attempt = 0; attempt < P.fuses.spacingTries && chosen.length < P.fuses.count; attempt++) {
+    for (let attempt = 0; attempt < P.fuses.spacingTries && chosen.length < total; attempt++) {
       chosen = [];
       const fields: Float64Array[] = [];
       for (const c of fc) {
-        if (chosen.length >= P.fuses.count) break;
+        if (chosen.length >= total) break;
         if (chosen.some((o) => o.room === c.room)) continue;
         if (fields.some((f) => at(f, c.stand) < spacing + slack)) continue;
         chosen.push(c);
         fields.push(this.distField(c.stand, spacing + 2 * slack));
       }
-      if (chosen.length < P.fuses.count) { spacing *= P.fuses.spacingRelax; this.stats.relaxed.push(`fuse spacing → ${spacing.toFixed(1)}`); }
+      if (chosen.length < total) { spacing *= P.fuses.spacingRelax; this.stats.relaxed.push(`fuse spacing → ${spacing.toFixed(1)}`); }
     }
-    for (const c of chosen) {
-      this.addItem('fuse', c);
-      if (P.fuses.openRoom && c.room.mainDoor && c.room.tplId === 'guest_room') c.room.mainDoor.openAtStart = true;
-    }
+    const kindOf: ItemKind[] = kinds.flatMap((k) => Array.from({ length: k.count }, () => k.item));
+    chosen.forEach((c, k) => {
+      this.addItem(kindOf[k], c);
+      if (P.fuses.openRoom && c.room.mainDoor && c.room.tpl.shape === 'guest') c.room.mainDoor.openAtStart = true;
+    });
     // batteries
     const nb = rng.int(P.batteries.count[0], P.batteries.count[1]);
     const bc = weightedOrder(this.spotCandidates(P.batteries.zones, rng, P.batteries.surfaceChance).filter((c) => at(distSpawn, c.stand) < Infinity));
@@ -1884,7 +2229,7 @@ class HotelGen {
       const room = this.rooms.find((r) => r.id === p.def.room)!;
       if (room.locked) continue;
       const face = portraitFaceWorld(p.def);
-      const w = room.tplId === 'reception' ? 0 : 1;
+      const w = room === this.start ? 0 : 1;
       push('portrait_eyes', face, p.def.yaw, p.def.room);
       if (w === 0) { const list = cands.portrait_eyes; list.unshift(list.pop()!); }
     }
@@ -1966,23 +2311,24 @@ class HotelGen {
     // shot targets
     const shotTargets: LevelLayout['shotTargets'] = [];
     for (const r of this.rooms) {
-      if (r.tplId !== 'guest_room' || r.locked) continue;
+      if (r.tpl.shape !== 'guest' || r.locked) continue;
       const cells = this.groupCells(r, 'bed');
       let sx = 0, sz = 0;
       for (const i of cells) { const [cx, cz] = this.cellXZ(i); sx += (cx + 0.5) * CELL; sz += (cz + 0.5) * CELL; }
       shotTargets.push({ kind: 'room', id: r.number!, pos: rv({ x: sx / cells.length, y: 1.2, z: sz / cells.length }), room: r.id });
     }
-    const elev = this.rooms.find((r) => r.tplId === 'elevator_lobby');
+    const elev = this.rooms.find((r) => r.tplId === 'elevator_lobby' && r.elevators.length) ?? this.rooms.find((r) => r.elevators.length);
     if (elev && elev.elevators[0]) {
       const e = elev.elevators[0];
       const f = edgeFrame(e.cx, e.cz, e.side);
       shotTargets.push({ kind: 'elevator', id: e.id, pos: rv({ x: f.ax + f.tx * CELL / 2 + f.nx * 0.2, y: 1.2, z: f.az + f.tz * CELL / 2 + f.nz * 0.2 }), room: elev.id });
     }
-    const bell = this.reception.named.get('bell');
-    if (bell) shotTargets.push({ kind: 'bell', id: bell.def.id, pos: bell.def.pos, room: this.reception.id });
+    const bellRoom = this.rooms.find((r) => r.named.has('bell'));
+    const bell = bellRoom?.named.get('bell');
+    if (bell && bellRoom) shotTargets.push({ kind: 'bell', id: bell.def.id, pos: bell.def.pos, room: bellRoom.id });
     const zoneSeen = new Set<string>();
     for (const r of this.rooms) {
-      if (r.locked || r.tpl.shape === 'porch' || r.tplId === 'guest_room' || zoneSeen.has(r.zone)) continue;
+      if (r.locked || r.tpl.shape === 'porch' || r.tpl.shape === 'guest' || zoneSeen.has(r.zone)) continue;
       zoneSeen.add(r.zone);
       let sx = 0, sz = 0;
       for (const i of r.cells) { const [cx, cz] = this.cellXZ(i); sx += (cx + 0.5) * CELL; sz += (cz + 0.5) * CELL; }
@@ -1990,6 +2336,32 @@ class HotelGen {
       shotTargets.push({ kind: 'zone', id: r.zone, pos: rv({ x: p.x, y: 1.2, z: p.z }), room: r.id });
     }
     for (const a of this.anomalies) shotTargets.push({ kind: 'anomaly', id: a.id, pos: a.pos, room: a.room });
+    // extra monster spawn points (several bodies): far from the players, spread apart, deterministic (no rng)
+    const MS = P.monsterSpawns;
+    if (MS) {
+      const cands: Array<{ p: Vec3; d: number; room: string }> = [];
+      for (const r of this.rooms) {
+        if (r.locked || r.tpl.shape === 'porch' || r === this.start) continue;
+        const cells = r.tpl.shape === 'guest' ? this.groupCells(r, 'bed') : r.cells.filter((i) => !exitSpur.has(i));
+        for (const i of cells.slice().sort((a, b) => a - b)) {
+          const [cx, cz] = this.cellXZ(i);
+          const p = this.nearestFree((cx + 0.5) * CELL, (cz + 0.5) * CELL, 1, r);
+          const ri = this.raster.at(p.x, p.z);
+          if (!this.raster.isFree(ri) || this.raster.gate[ri] >= 0) continue;
+          const d = distSpawn[ri];
+          if (Number.isFinite(d) && d >= MS.minFromSpawnM) cands.push({ p, d, room: r.id });
+        }
+      }
+      cands.sort((a, b) => b.d - a.d || a.p.x - b.p.x || a.p.z - b.p.z);
+      const picked: typeof cands = [];
+      for (const c of cands) {
+        if (picked.length >= MS.count) break;
+        if (picked.some((q) => Math.hypot(q.p.x - c.p.x, q.p.z - c.p.z) < MS.spacingM)) continue;
+        picked.push(c);
+      }
+      picked.forEach((c, k) => shotTargets.push({ kind: 'monster_spawn', id: `spawn:${k + 1}`, pos: rv(c.p), room: c.room }));
+    }
+    for (const d of this.dressing) shotTargets.push({ kind: `dressing:${d.monster}`, id: d.id, pos: d.pos, room: d.room });
 
     return {
       version: 1,
@@ -2018,6 +2390,14 @@ class HotelGen {
 // ───────────────────────────── helpers ─────────────────────────────
 
 function round4(v: number): number { return Math.round(v * 10000) / 10000; }
+
+/** Clearance of a hide spot's eye from other solids (m): the near plane and the overlay sit in front of it. */
+const HIDE_EYE_PAD = 0.06;
+/** Point within pad of an oriented box (rotation about Y), height included. */
+function pointInBox(p: Vec3, b: SolidBox, pad: number): boolean {
+  if (p.y < b.cy - b.hy - pad || p.y > b.cy + b.hy + pad) return false;
+  return pointBoxDistXZ(p.x, p.z, b) < pad;
+}
 
 /** Sign rules placed in the 'door' phase (before furniture). */
 const DOOR_SIGNS: ReadonlySet<string> = new Set(['door_out', 'door_above_out', 'elevator_above', 'elevator_side']);
@@ -2048,7 +2428,70 @@ function sideFromYaw(yaw: number): Side {
 function furnishRank(r: Room): number {
   const order = ['reception', 'lounge', 'office', 'electrical', 'elevator_lobby', 'linen', 'storage', 'staff', 'stair', 'tv_room', 'guest_room', 'porch', 'corridor'];
   const k = order.indexOf(r.tplId);
-  return k < 0 ? 99 : k;
+  if (k >= 0) return k;
+  if (r.tpl.rank !== undefined) return r.tpl.rank;
+  // other templates: the start hall first, then rooms, guest rooms, porches, the corridor last
+  return ({ hall: 0, guest: 10, porch: 11, corridor: 12 } as Record<string, number>)[r.tpl.shape] ?? 9.5;
+}
+
+/** Objective item kinds and counts of a floor (default: params.fuses.count fuses). */
+function objectiveKinds(P: FloorParams): Array<{ item: ItemKind; count: number }> {
+  return P.fuses.kinds ?? [{ item: 'fuse', count: P.fuses.count }];
+}
+
+/** Size [w, h] of the exit sign panel: floors.json fixtures.exit_sign.panel (panelArrow for a direction sign), else
+ *  the light box face. */
+function exitPanelSize(box: number[], arrow: boolean): [number, number] {
+  const fx = Object.values(FLOORS.fixtures).find((f) => f.light === 'exit_sign');
+  const p = (arrow ? fx?.panelArrow : undefined) ?? fx?.panel;
+  return p ? [p[0], p[1]] : [box[0] * 0.92, box[1] * 0.8];
+}
+
+/** Every combination of widths, one from each [min, max] range (deterministic order). */
+function widthCombos(ranges: Array<[number, number]>): number[][] {
+  let out: number[][] = [[]];
+  for (const [a, b] of ranges) {
+    const next: number[][] = [];
+    for (const c of out) for (let w = a; w <= b; w++) next.push([...c, w]);
+    out = next;
+  }
+  return out;
+}
+
+/** Can `len` be split into parts of width in [a, b]? */
+function partitionable(len: number, a: number, b: number): boolean {
+  if (len === 0) return true;
+  const ok = new Uint8Array(len + 1);
+  ok[0] = 1;
+  for (let x = 1; x <= len; x++) for (let w = a; w <= Math.min(b, x); w++) if (ok[x - w]) { ok[x] = 1; break; }
+  return ok[len] === 1;
+}
+
+/** A band's blocks in order: the fixed blocks (widths from their ranges) and filler blocks for the rest, shuffled.
+ *  With rng null only says whether the band can be filled at all. */
+function bandSequence(spec: BandSpec, len: number, rng: Rng | null, T: Record<string, TemplateDef>): Array<{ tpl: string; w: number }> | null {
+  const fixed = spec.blocks ?? [];
+  for (const b of fixed) if (!T[b.tpl]) throw new Error(`floors.json: missing template ${b.tpl}`);
+  for (const t of spec.fill.tpl) if (!T[t]) throw new Error(`floors.json: missing template ${t}`);
+  const [fa, fb] = spec.fill.w;
+  const combos = widthCombos(fixed.map((b) => b.w)).filter((ws) => {
+    const rest = len - ws.reduce((a, b) => a + b, 0);
+    return rest >= 0 && partitionable(rest, fa, fb);
+  });
+  if (!combos.length) return null;
+  if (!rng) return [];
+  const ws = rng.pick(combos);
+  let rest = len - ws.reduce((a, b) => a + b, 0);
+  const fill: number[] = [];
+  while (rest > 0) {
+    const opts: number[] = [];
+    for (let w = fa; w <= Math.min(fb, rest); w++) if (partitionable(rest - w, fa, fb)) opts.push(w);
+    const w = rng.pick(opts);
+    fill.push(w);
+    rest -= w;
+  }
+  const seq = [...fixed.map((b, i) => ({ tpl: b.tpl, w: ws[i] })), ...fill.map((w) => ({ tpl: rng.pick(spec.fill.tpl), w }))];
+  return rng.shuffle(seq);
 }
 
 /** Partition a width into parts of 2 or 3. */
@@ -2069,6 +2512,8 @@ function splitWidths(total: number, rng: Rng): number[] {
 class MinHeap {
   private ids: number[] = [];
   private ks: number[] = [];
+  /** key of the entry the last pop() returned (no tuple per pop: the floods pop hundreds of thousands) */
+  key = 0;
   get size(): number { return this.ids.length; }
   push(id: number, k: number): void {
     const ids = this.ids, ks = this.ks;
@@ -2082,9 +2527,10 @@ class MinHeap {
     }
     ids[i] = id; ks[i] = k;
   }
-  pop(): [number, number] {
+  pop(): number {
     const ids = this.ids, ks = this.ks;
-    const top: [number, number] = [ids[0], ks[0]];
+    const top = ids[0];
+    this.key = ks[0];
     const lid = ids.pop()!, lk = ks.pop()!;
     const n = ids.length;
     if (n > 0) {

@@ -1,6 +1,7 @@
 // Boot: settings/profile → UI → audio → render context (quality) → first-launch brightness + profile → main menu →
 // session (solo / host / join) → lobby → GameClient rounds → debrief. URL params: see src/client/params.ts.
 import { QUALITY, TUNING, type QualityId } from './core/config';
+import { hasString, t } from './core/strings';
 import { createRenderContext, detectQuality, rendererName, type RenderContext } from './render/renderer';
 import { AudioEngine } from './audio/audio';
 import { UI } from './ui/ui';
@@ -10,21 +11,23 @@ import {
   turnServers, type Settings, type StoredProfile,
 } from './persist/store';
 import {
-  createHostSession, createSoloSession, joinSession, NetError, type Profile, type Session, type SessionOptions,
+  createHostSession, createSoloSession, joinSession, NetError, type HostStartOptions, type Profile, type Session, type SessionOptions,
 } from './net/session';
 import { normalizeRoomCode } from './net/roomcode';
 import type * as THREE from 'three';
 import type { Sim as SimClass } from './sim/sim';
 import type { GameEvent, RoundResult, RoundStart } from './sim/types';
-import type { GameClient } from './client/game';
+import type { GameClient, RoundStage } from './client/game';
+import type { ReelPlayer } from './replay/reel';
 import { parseParams, type UrlParams } from './client/params';
 import { FpsCounter, FrameStatsLog } from './debug/stats';
+import { CLIENT } from './client/config';
 import { DebugOverlay } from './debug/overlay';
 import { installHooks } from './debug/hooks';
 
 const DETECT_KEY = 'es.detectedQuality';
 // Round code loads on demand through a glob (a missing module is a clear runtime error, not a dead menu).
-const ROUND_CODE = import.meta.glob(['./sim/sim.ts', './client/game.ts', './core/assets.ts']);
+const ROUND_CODE = import.meta.glob(['./sim/sim.ts', './client/game.ts', './core/assets.ts', './replay/reel.ts']);
 
 /** Cached auto-detect result ({ id, gpu }), or null when absent/corrupt. */
 function readDetected(): { id: QualityId; gpu: string } | null {
@@ -46,6 +49,10 @@ export class App {
   detected: QualityId | null = null;
   lastResult: RoundResult | null = null;
   lastError: string | null = null;
+  /** the debrief's highlight reel (plays inside the finished round's level) */
+  reel: ReelPlayer | null = null;
+  /** why no reel plays this debrief (tests / debug): null when one plays */
+  reelNote: string | null = null;
   readonly frames = new FrameStatsLog();
   fps: FpsCounter | null = null;
   overlay: DebugOverlay | null = null;
@@ -56,6 +63,8 @@ export class App {
   private roundStartedAt = 0;
   private autoStarted = false;
   private assetsReady = false;
+  private reelModule: typeof import('./replay/reel') | null = null;
+  private pendingStage: RoundStage | null = null;
 
   constructor() {
     this.params = parseParams(location.search, location.hash);
@@ -159,10 +168,12 @@ export class App {
       if (!load) throw new Error(`[client] ${path} is missing: the round cannot start`);
       return (await load()) as T;
     };
-    const [sim, game] = await Promise.all([
+    const [sim, game, reel] = await Promise.all([
       need<{ Sim: typeof SimClass }>('./sim/sim.ts'),
       need<{ GameClient: typeof GameClient }>('./client/game.ts'),
+      need<typeof import('./replay/reel')>('./replay/reel.ts'),
     ]);
+    this.reelModule = reel;
     // core/assets.ts (KTX2/Meshopt/Draco decoders for the level view) is optional while the level view is missing
     if (!this.assetsReady) {
       this.assetsReady = true;
@@ -175,18 +186,18 @@ export class App {
 
   private async sessionOptions(): Promise<SessionOptions> {
     const { Sim } = await this.loadRoundCode();
-    const seed = this.params.seed;
     return {
       transport: this.params.net,
       turn: turnServers(this.settings),
-      // ?seed=N: forced round seed. hostStart() has no seed parameter (contract request); the factory rewrites the
-      // RoundStart it is handed, which is the same object the host broadcasts as roundStart.
-      simFactory: (o) => {
-        if (seed !== null) o.start.seed = seed;
-        // ?nomonster=1 (tests): SimFlags.monsterDisabled — the monster exists but never wakes
-        return new Sim({ ...o, flags: { monsterDisabled: this.params.nomonster } });
-      },
+      // ?nomonster=1 / ?nodirector=1 / ?nocatch=1 (tests): SimFlags — the monster exists but never wakes / no scares /
+      // an awake monster never catches
+      simFactory: (o) => new Sim({ ...o, flags: { monsterDisabled: this.params.nomonster, directorDisabled: this.params.nodirector, noCatch: this.params.nocatch } }),
     };
+  }
+
+  /** Every round this session starts: ?seed=N (tests) forces the seed; otherwise the host rolls a fresh one. */
+  private startOpts(): HostStartOptions | undefined {
+    return this.params.seed !== null ? { seed: this.params.seed } : undefined;
   }
 
   // ───────────────────────────── menus ─────────────────────────────
@@ -293,11 +304,13 @@ export class App {
       s.on('lobby', () => this.onLobby()),
       s.on('event', (ev) => this.onSessionEvent(ev)),
       s.on('error', (err) => this.onNetError(err.code, err.detail)),
-      s.on('closed', (c) => this.onClosed(c.reason)),
+      s.on('closed', (c) => this.onClosed(c.reason, c.code)),
+      s.on('notice', (n) => { if (this.screen === 'round' || this.screen === 'lobby') this.ui.toast(t(`client.notice.${n.code}`), 'warn'); }),
     );
   }
 
   leaveSession(): void {
+    this.disposeReel();
     for (const u of this.sessionUnsub) u();
     this.sessionUnsub = [];
     this.game?.dispose();
@@ -310,6 +323,7 @@ export class App {
   showLobby(): void {
     const s = this.session;
     if (!s) return;
+    this.disposeReel();
     this.screen = 'lobby';
     const model: LobbyModel = {
       lobby: s.lobby(), localId: s.localId, role: s.role, joinLink: s.joinLink(), progress: loadProgress(),
@@ -317,7 +331,7 @@ export class App {
     this.ui.lobby(model, {
       setReady: (r) => s.setReady(r),
       setup: (p) => s.hostSetup(p),
-      start: () => s.hostStart(),
+      start: () => s.hostStart(this.startOpts()),
       leave: () => this.menu(),
       editProfile: () => this.openProfile(() => this.showLobby()),
     });
@@ -340,6 +354,7 @@ export class App {
 
   private async beginRound(start: RoundStart): Promise<void> {
     if (!this.game) return;
+    this.disposeReel();
     this.screen = 'loading';
     this.lastResult = null;
     try {
@@ -365,15 +380,31 @@ export class App {
     if (!s || !g) return;
     const round = g.currentRound;
     const roster = round?.start.roster ?? [];
+    const mode = round?.start.mode ?? 'coop';
     const notes = round ? [...round.model.notes] : [];
-    g.endRound();
+    // the level stays built: the reel replays the round inside it
+    const stage = g.detachStage();
     const me = result.stats[s.localId];
     const award = addRoundResult(me?.points ?? 0, notes);
+    this.pendingStage = stage; // held through the ending sequence; disposeReel() frees it if the debrief never opens
+    const open = (): void => { this.pendingStage = null; this.openDebrief(result, roster, mode, award, stage); };
+    // the true ending (M6): the ending sequence and the credits come first, then the round's debrief
+    if (result.outcome === 'finale_complete' || result.finale) {
+      this.screen = 'other';
+      this.ui.ending({ done: open });
+    } else open();
+  }
+
+  private openDebrief(result: RoundResult, roster: RoundStart['roster'], mode: RoundStart['mode'], award: ReturnType<typeof addRoundResult>, stage: RoundStage | null): void {
+    const s = this.session;
+    if (!s) { stage?.dispose(); return; }
+    this.disposeReel();
     this.screen = 'debrief';
     const hostish = s.role !== 'client';
-    this.ui.debrief({
+    let reel: ReelPlayer | null = null;
+    const el = this.ui.debrief({
       outcome: result.outcome,
-      mode: round?.start.mode ?? 'coop',
+      mode,
       monsterWon: result.monsterWon,
       shotDone: result.shotDone,
       players: roster.map((r) => ({
@@ -385,10 +416,41 @@ export class App {
       newNotes: award.newNotes,
       progress: loadProgress(),
     }, {
-      again: hostish ? () => s.hostStart() : undefined,
+      skip: () => reel?.skip(),
+      again: hostish ? () => s.hostStart(this.startOpts()) : undefined,
       lobby: hostish ? () => s.hostReturnToLobby() : undefined,
       menu: () => this.menu(),
     });
+    reel = this.startReel(result, stage, el);
+    this.reel = reel;
+    // clips listed but nothing to replay them from: the strip must not wait for a tape that never comes
+    if (!reel && result.clips.length) this.ui.debriefReelDone();
+  }
+
+  /** The highlight reel: RoundResult.reel from the host, else this client's own replay log of the round. */
+  private startReel(result: RoundResult, stage: RoundStage | null, el: HTMLElement): ReelPlayer | null {
+    const clips = result.clips;
+    if (!stage) { this.reelNote = 'no round stage'; return null; }
+    if (!clips.length) { this.reelNote = 'no clips'; stage.dispose(); return null; }
+    const mod = this.reelModule;
+    if (!mod) { this.reelNote = 'reel module not loaded'; stage.dispose(); return null; }
+    const own = stage.recorder.extract(clips, { seed: stage.start.seed, floor: stage.start.floor, roster: stage.start.roster }, CLIENT.reel.padS);
+    const host = result.reel;
+    const useHost = !!host && host.seed === stage.start.seed && host.floor === stage.start.floor && mod.reelClips(clips, host).length > 0;
+    const data = useHost ? host! : own;
+    if (!mod.reelClips(clips, data).length) { this.reelNote = 'no frames for the clips'; stage.dispose(); return null; }
+    this.reelNote = null;
+    return new mod.ReelPlayer(stage, data, clips, el, {
+      onClip: (i, p) => this.ui.debriefClip(i, p),
+      onDone: () => this.ui.debriefReelDone(),
+    }, useHost ? 'host' : 'client');
+  }
+
+  disposeReel(): void {
+    this.reel?.dispose();
+    this.reel = null;
+    this.pendingStage?.dispose();
+    this.pendingStage = null;
   }
 
   private onNetError(code: string, detail?: string): void {
@@ -399,9 +461,11 @@ export class App {
     this.showError(code);
   }
 
-  private onClosed(reason: 'host_left' | 'kicked' | 'closed' | 'failed'): void {
+  private onClosed(reason: 'host_left' | 'kicked' | 'closed' | 'failed', netCode?: string): void {
     if (reason === 'closed') return; // we closed it ourselves
-    const code = reason === 'failed' ? 'ice_failed' : reason === 'kicked' ? 'kicked' : 'host_left';
+    const byReason = reason === 'failed' ? 'ice_failed' : reason === 'kicked' ? 'kicked' : 'host_left';
+    // a more precise code when the UI has words for it (reel_lost: the host left before the round's result came)
+    const code = netCode && hasString(`err.${netCode}`) ? netCode : byReason;
     this.lastError = code;
     this.game?.endRound();
     this.showError(code);
@@ -410,6 +474,9 @@ export class App {
   private showError(code: string, retry?: () => void): void {
     this.screen = 'error';
     this.game?.endRound();
+    this.disposeReel();
+    // a code without its own words (sim_failed ...) reads as the generic error, never as a raw key
+    if (!hasString(`err.${code}`)) code = 'unknown';
     this.ui.error(`err.${code}`, {
       back: () => this.menu(),
       retry,
@@ -437,11 +504,13 @@ export class App {
     }
     if (p.autostart === 'solo') {
       const s = await this.startSolo();
-      s?.hostStart();
+      if (s) this.applyParamSetup(s);
+      s?.hostStart(this.startOpts());
       return;
     }
     if (p.autostart === 'host') {
       const s = await this.startHost();
+      if (s) this.applyParamSetup(s);
       s?.setReady(true);
       this.maybeAutoStart();
       return;
@@ -452,13 +521,24 @@ export class App {
     }
   }
 
+  /** ?floor= / ?monster= / ?mode= / ?hunter= (tests): the lobby choices a host would make, through the same call. */
+  private applyParamSetup(s: Session): void {
+    const p = this.params;
+    const setup: Parameters<Session['hostSetup']>[0] = {};
+    if (p.floor) setup.floor = p.floor;
+    if (p.monster) setup.monster = p.monster;
+    if (p.mode && s.role === 'host') setup.mode = p.mode;
+    if (p.hunter && s.role === 'host') setup.monsterPlayer = p.hunter;
+    if (Object.keys(setup).length) s.hostSetup(setup);
+  }
+
   private maybeAutoStart(): void {
     const s = this.session;
     if (!s || this.params.autostart !== 'host' || this.autoStarted || s.role !== 'host') return;
     const players = s.lobby().players.filter((x) => x.connected);
     if (players.length >= this.params.players && players.every((x) => x.ready)) {
       this.autoStarted = true;
-      s.hostStart();
+      s.hostStart(this.startOpts());
     }
   }
 
@@ -477,6 +557,7 @@ export class App {
       const info = this.rc.renderer.info;
       this.frames.push({ t: now, ms: dt * 1000, cpuMs, calls: info.render.calls, triangles: info.render.triangles, programs: info.programs?.length ?? 0 });
     }
+    else if (this.reel) this.reel.update(dt);
     this.fps?.tick(dt, g?.active ? `${this.rc.renderer.info.render.calls} dc` : '');
   }
 

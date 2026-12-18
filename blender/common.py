@@ -86,6 +86,14 @@ PLACEHOLDER = {
     "plastic_white_lounger": ((0.9, 0.9, 0.88), 0.0, 0.4, 1.0, 0.0),
     "fluo_tube": ((0.9, 0.95, 0.9), 0.0, 0.3, 1.0, 1.0),
     "exit_sign_emissive": ((0.1, 0.8, 0.3), 0.0, 0.3, 1.0, 1.0),
+    # wave 2 (M5 floors)
+    "steel_kitchen": ((0.62, 0.63, 0.62), 1.0, 0.35, 1.0, 0.0),
+    "sauna_wood": ((0.55, 0.36, 0.20), 0.0, 0.7, 1.0, 0.0),
+    "wood_lacquer_black": ((0.03, 0.03, 0.03), 0.0, 0.15, 1.0, 0.0),
+    "ivory": ((0.88, 0.85, 0.74), 0.0, 0.3, 1.0, 0.0),
+    "velvet": ((0.30, 0.06, 0.10), 0.0, 0.9, 1.0, 0.0),
+    "pool_water": ((0.10, 0.30, 0.32), 0.0, 0.05, 0.6, 0.0),
+    "pool_tile": ((0.45, 0.65, 0.70), 0.0, 0.3, 1.0, 0.0),
 }
 
 
@@ -322,8 +330,13 @@ class Part:
             v.co = Vector((c[0] + v.co.x * r.x, c[1] + v.co.z * r.y, c[2] + v.co.y * r.z))
         return self._merge(src, mid, xf)
 
-    def lathe(self, profile, mid, segs=16, c=(0, 0, 0), xf=None, close=True, recalc=True, arc=360.0, a0=0.0):
-        """Revolve [(r, y), ...] (bottom to top) about the vertical axis through c. r == 0 makes a pole."""
+    def lathe(self, profile, mid, segs=16, c=(0, 0, 0), xf=None, close=True, recalc=True, arc=360.0, a0=0.0,
+              loop=False):
+        """Revolve [(r, y), ...] (bottom to top) about the vertical axis through c. r == 0 makes a pole.
+        loop=True: the profile is a CLOSED loop (no pole), its last ring is joined back to the first and no caps are
+        made: a closed torus-topology shell (lamp shade, porthole ring), which orient_faces orients by its volume."""
+        if loop:
+            close = False
         src = bmesh.new()
         full = abs(arc - 360.0) < 1e-6
         n = segs if full else segs + 1
@@ -337,6 +350,8 @@ class Part:
                 a = math.radians(a0 + arc * i / segs)
                 ring.append(src.verts.new((c[0] + r * math.sin(a), c[1] + y, c[2] + r * math.cos(a))))
             rings.append(ring)
+        if loop:
+            rings.append(rings[0])  # the same vertices: topologically closed
         for k in range(len(rings) - 1):
             ra, rb = rings[k], rings[k + 1]
             for i in range(n if full else n - 1):
@@ -538,6 +553,20 @@ class Part:
             out += self.poly_faces([verts[i] for i in used], [[remap[i] for i in f] for f in fs], m, xf=xf, recalc=False)
         return out
 
+    def annulus(self, c, r0, r1, t0, t1, mid, segs=16, axis="Z", back=True, xf=None):
+        """Flat washer between radii r0 < r1 around the 3D centre c, thickness t0..t1 along the axis from c ('Z': faces
+        +Z, z in [c.z + t0, c.z + t1]; 'Y': lies flat facing +Y, y in [c.y + t0, c.y + t1]). Built with slab: front,
+        optional back, inner and outer rims (closed when back=True)."""
+        polys = []
+        for i in range(segs):
+            a, b = 2 * math.pi * i / segs, 2 * math.pi * (i + 1) / segs
+            polys.append([(c[0] + r0 * math.cos(a), c[1] + r0 * math.sin(a)), (c[0] + r1 * math.cos(a), c[1] + r1 * math.sin(a)),
+                          (c[0] + r1 * math.cos(b), c[1] + r1 * math.sin(b)), (c[0] + r0 * math.cos(b), c[1] + r0 * math.sin(b))])
+        m = rot("X", -90, c) if axis == "Y" else None
+        if xf is not None:
+            m = xf if m is None else xf @ m
+        return self.slab(polys, c[2] + t0, c[2] + t1, mid, mid if back else None, lambda a_, b_: mid, xf=m)
+
     def absorb(self, other):
         """Append another Part's faces (materials, fixed UVs kept); `other` is consumed."""
         vmap = {}
@@ -655,14 +684,20 @@ def _assign_uv0(part):
             l[uv].uv = ((u - u0) / max(u1 - u0, 1e-6), (v - v0) / max(v1 - v0, 1e-6))
 
 
-def _mark_sharp(bm, angle_deg):
+# Cloth drawn with few, deep folds: edges between two faces of these materials always shade smooth (a pleat strip of
+# zigzag columns reads as soft folds, not as a faceted accordion).
+SOFT_MATS = {"curtain"}
+
+
+def _mark_sharp(bm, angle_deg, soft=()):
     lim = math.radians(angle_deg)
     for e in bm.edges:
         if len(e.link_faces) != 2:
             e.smooth = False
             continue
         f0, f1 = e.link_faces
-        e.smooth = f0.normal.angle(f1.normal, 0.0) <= lim and f0.material_index == f1.material_index
+        same = f0.material_index == f1.material_index
+        e.smooth = same and (f0.material_index in soft or f0.normal.angle(f1.normal, 0.0) <= lim)
 
 
 def make_object(name, part, parent=None, loc=(0.0, 0.0, 0.0), collection=None):
@@ -671,7 +706,7 @@ def make_object(name, part, parent=None, loc=(0.0, 0.0, 0.0), collection=None):
     bm = part.bm
     bm.normal_update()
     _assign_uv0(part)
-    _mark_sharp(bm, SHARP_ANGLE_DEG)
+    _mark_sharp(bm, SHARP_ANGLE_DEG, {part.mats.index(m) for m in part.mats if m in SOFT_MATS})
     bmesh.ops.transform(bm, matrix=THREE_TO_BLENDER, verts=bm.verts[:])
     bm.normal_update()
     me = bpy.data.meshes.new(name)
@@ -816,20 +851,25 @@ def _min_rect_angle(hull):
     return best_a
 
 
-def _shelf_pack(dims, s, m):
-    """Shelf packing of (w, h) boxes (sorted by height, descending) scaled by s with margin m into the unit square.
-    Returns (fits, [(x, y)])."""
+def _shelf_pack(dims, s, m, width=1.0):
+    """Shelf packing of (w, h) boxes (sorted by height, descending) scaled by s with margin m into a width x 1 domain
+    (width = atlas aspect, 1.0 = the unit square). Returns (fits, [(x, y)])."""
     x = y = shelf = 0.0
     pos = []
     for (w, h) in dims:
         W, Hh = w * s + m, h * s + m
-        if x > 0.0 and x + W > 1.0:
+        if x > 0.0 and x + W > width:
             y += shelf
             x = shelf = 0.0
         pos.append((x, y))
         x += W
         shelf = max(shelf, Hh)
-    return (y + shelf <= 1.0 and all(w * s + m <= 1.0 for (w, _h) in dims)), pos
+    return (y + shelf <= 1.0 and all(w * s + m <= width for (w, _h) in dims)), pos
+
+
+def atlas_wh(size):
+    """Atlas size as (width, height) px: an int is a square atlas."""
+    return (size, size) if isinstance(size, int) else (int(size[0]), int(size[1]))
 
 
 def lightmap_uvs(mesh_objs, angle_deg=60.0, hidden=None, hidden_scale=0.08, size=2048, margin_px=6):
@@ -841,11 +881,15 @@ def lightmap_uvs(mesh_objs, angle_deg=60.0, hidden=None, hidden_scale=0.08, size
     rectangle, and all islands are shelf-packed with one scale (binary search) and margin_px pixels between them.
     hidden(obj, centre_three, normal_three) -> True marks contact faces nobody sees (a wall's back on the edge line,
     a bottom on the floor): they never share an island with visible faces, their islands shrink to hidden_scale so
-    the atlas goes to visible surfaces, and bake_ao fills them with a neutral value (HIDDEN_FACES)."""
+    the atlas goes to visible surfaces, and bake_ao fills them with a neutral value (HIDDEN_FACES).
+    size: int (square) or (width, height) px. A wide atlas is packed into an aspect x 1 domain of square texels and its
+    u divided by the aspect, so texels stay square in metres; a square atlas runs exactly the arithmetic it always did."""
     t0 = time.time()
     lim = math.cos(math.radians(angle_deg))
     inv = THREE_TO_BLENDER.inverted()
-    m = margin_px / float(size)
+    sw, sh = atlas_wh(size)
+    aspect = sw / float(sh)
+    m = margin_px / float(sh)
     HIDDEN_FACES.clear()
     islands = []  # (w, h, uv layer, [(loop, x, y)]) in metres, island-local, min corner at 0
     bms = []
@@ -903,20 +947,23 @@ def lightmap_uvs(mesh_objs, angle_deg=60.0, hidden=None, hidden_scale=0.08, size
         bms.append((o, bm, uvl))
     order = sorted(range(len(islands)), key=lambda i: (-round(islands[i][1], 9), -round(islands[i][0], 9), i))
     dims = [(islands[i][0], islands[i][1]) for i in order]
-    lo, hi = 0.0, 1.0 / math.sqrt(max(sum(w * h for w, h in dims), 1e-12))
+    lo, hi = 0.0, (1.0 if aspect == 1.0 else math.sqrt(aspect)) / math.sqrt(max(sum(w * h for w, h in dims), 1e-12))
     for _ in range(40):
         mid = (lo + hi) / 2
-        if _shelf_pack(dims, mid, m)[0]:
+        if _shelf_pack(dims, mid, m, aspect)[0]:
             lo = mid
         else:
             hi = mid
-    ok, pos = _shelf_pack(dims, lo, m)
+    ok, pos = _shelf_pack(dims, lo, m, aspect)
     if not ok:
         raise RuntimeError("UV1 packing failed")
     for (px, py), i in zip(pos, order):
         uvl = islands[i][2]
         for l, x, y in islands[i][3]:
-            l[uvl].uv = (px + m / 2 + x * lo, py + m / 2 + y * lo)
+            if aspect == 1.0:
+                l[uvl].uv = (px + m / 2 + x * lo, py + m / 2 + y * lo)
+            else:
+                l[uvl].uv = ((px + m / 2 + x * lo) / aspect, py + m / 2 + y * lo)
     for o, bm, uvl in bms:
         for f in bm.faces:  # an island never folds: every face keeps the orientation of its projection
             uv = [l[uvl].uv for l in f.loops]
@@ -934,11 +981,11 @@ def lightmap_uvs(mesh_objs, angle_deg=60.0, hidden=None, hidden_scale=0.08, size
             if not (-1e-4 <= d.uv.x <= 1.0001 and -1e-4 <= d.uv.y <= 1.0001):
                 bad += 1
     dens, hid_share = _uv1_stats(mesh_objs, hidden)
-    used = sum(w * h for w, h in dims) * lo * lo
+    used = sum(w * h for w, h in dims) * lo * lo / aspect
     log("lightmap_uvs: %d meshes, %d islands, %.1fs, hidden faces %d (UV1 share %.3f), median density %.4f UV1/m "
-        "(= %.0f px/m at %d), atlas fill %.3f, folded faces %d, UV1 outside 0..1: %d" % (
+        "(= %.0f px/m at %s), atlas fill %.3f, folded faces %d, UV1 outside 0..1: %d" % (
             len(mesh_objs), len(islands), time.time() - t0, sum(len(v) for v in HIDDEN_FACES.values()), hid_share,
-            dens, dens * size, size, used, flipped, bad))
+            dens, dens * math.sqrt(sw * sh), sw if sw == sh else "%dx%d" % (sw, sh), used, flipped, bad))
     if bad:
         raise RuntimeError("UV1 outside 0..1")
 
@@ -1000,24 +1047,25 @@ def wire_ao(mats, img):
 
 def _raster_uv1(mesh_objs, size):
     """Per-pixel coverage counts of the UV1 triangles: (visible, hidden) int16 arrays [row = v, col = u], pixel
-    centres strictly inside a triangle (shared edges are not counted twice)."""
+    centres strictly inside a triangle (shared edges are not counted twice). size: int or (width, height)."""
     import numpy as np
-    vis = np.zeros((size, size), np.int16)
-    hid = np.zeros((size, size), np.int16)
+    sw, sh = atlas_wh(size)
+    vis = np.zeros((sh, sw), np.int16)
+    hid = np.zeros((sh, sw), np.int16)
     for o in mesh_objs:
         me = o.data
         me.calc_loop_triangles()
         uv = me.uv_layers["UV1"].data
         hset = HIDDEN_FACES.get(o.name, ())
         for lt in me.loop_triangles:
-            a, b, c = [(uv[li].uv.x * size - 0.5, uv[li].uv.y * size - 0.5) for li in lt.loops]
+            a, b, c = [(uv[li].uv.x * sw - 0.5, uv[li].uv.y * sh - 0.5) for li in lt.loops]
             area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
             if abs(area) < 1e-12:
                 continue
             x0 = max(0, int(math.floor(min(a[0], b[0], c[0]))))
-            x1 = min(size - 1, int(math.ceil(max(a[0], b[0], c[0]))))
+            x1 = min(sw - 1, int(math.ceil(max(a[0], b[0], c[0]))))
             y0 = max(0, int(math.floor(min(a[1], b[1], c[1]))))
-            y1 = min(size - 1, int(math.ceil(max(a[1], b[1], c[1]))))
+            y1 = min(sh - 1, int(math.ceil(max(a[1], b[1], c[1]))))
             if x1 < x0 or y1 < y0:
                 continue
             gx = np.arange(x0, x1 + 1, dtype=np.float64)[None, :]
@@ -1056,23 +1104,24 @@ def bake_ao(mesh_objs, size, name, distance, samples=BAKE_SAMPLES):
     sc.world.light_settings.distance = distance
     sc.render.bake.margin = BAKE_MARGIN_PX
     sc.render.bake.margin_type = "EXTEND"
-    img = bpy.data.images.new(name, size, size, alpha=False)
+    sw, sh = atlas_wh(size)
+    img = bpy.data.images.new(name, sw, sh, alpha=False)
     img.colorspace_settings.name = "Non-Color"
     mats = _materials_of(mesh_objs)
     wire_ao(mats, img)
     _select_only(mesh_objs)
     bpy.ops.object.bake(type="AO", use_clear=True, margin=BAKE_MARGIN_PX, margin_type="EXTEND", uv_layer="UV1",
                         target="IMAGE_TEXTURES", use_selected_to_active=False)
-    px = np.empty(size * size * 4, dtype=np.float32)
+    px = np.empty(sw * sh * 4, dtype=np.float32)
     img.pixels.foreach_get(px)
-    px = px.reshape(size, size, 4)
+    px = px.reshape(sh, sw, 4)
     ao = px[:, :, 0].copy()
     covered = ao > 1e-4
     coverage = float(covered.mean())
     # noise estimate before/after: mean |ao - 3x3 mean| over covered pixels
     def box3(a):
         p = np.pad(a, 1, mode="edge")
-        return sum(p[1 + dy:1 + dy + size, 1 + dx:1 + dx + size] for dy in (-1, 0, 1) for dx in (-1, 0, 1))
+        return sum(p[1 + dy:1 + dy + sh, 1 + dx:1 + dx + sw] for dy in (-1, 0, 1) for dx in (-1, 0, 1))
     w = covered.astype(np.float32)
     num = box3(ao * w)
     den = box3(w)
@@ -1095,9 +1144,9 @@ def bake_ao(mesh_objs, size, name, distance, samples=BAKE_SAMPLES):
     img.pixels.foreach_set(px.ravel())
     img.update()
     img.pack()
-    log("bake_ao %s: %dpx %d samples dist %.2f, %d meshes, %d materials, coverage %.3f, mean AO %.3f, "
+    log("bake_ao %s: %spx %d samples dist %.2f, %d meshes, %d materials, coverage %.3f, mean AO %.3f, "
         "grain |ao-box3| %.4f, UV1 overlap %d px, visible %d px, hidden %d px (AO %.3f before fill) filled %d px "
-        "with %.3f, %.1fs" % (name, size, samples, distance, len(mesh_objs), len(mats), coverage,
+        "with %.3f, %.1fs" % (name, sw if sw == sh else "%dx%d" % (sw, sh), samples, distance, len(mesh_objs), len(mats), coverage,
                               float(filt[vis].mean()) if vis.any() else 0, noise_before, overlap, int(vis.sum()),
                               int(hid.sum()), hid_before, int(region.sum()), fill_val, time.time() - t0))
     return img

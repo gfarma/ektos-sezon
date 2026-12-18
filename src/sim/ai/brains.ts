@@ -1,46 +1,21 @@
-// Brain registry: monsters.json 'brain' name -> class. A new monster behaviour is a new class in this table,
-// never an if-chain on the monster kind. 'hunter' is complete; 'statue' and 'mimic' are M5 stubs.
-import type { EntityId, MonsterAIState, MonsterKind, MonsterSnap, PlayerId, Vec3 } from '../types';
-import { monsterConfig, monsterKinds } from '../params';
-import { copy } from '../geom';
+// Brain registry: monsters.json 'brain' name -> class (+ how its bodies spawn). A new monster behaviour is a new class
+// in this table, never an if-chain on the monster kind.
+//   hunter: the Clerk (and the Lady at the Pool, visibleTo 'camcorder': same brain, wet prints from behaviour)
+//   statue: the Mannequins (several bodies, move only when unobserved)
+//   mimic:  the Guest in 214 (wears a survivor's look, walks with the group, fake pings, hunts the lonely)
+import type { LevelLayout } from '../../level/layout';
+import type { ICollisionWorld, INavGrid } from '../../level/api';
+import type { Rng } from '../../core/rng';
+import type { MonsterKind, Vec3 } from '../types';
+import { DIRECTOR, STATUE, TUNING, monsterConfig, monsterKinds } from '../params';
+import { dist2, withY } from '../geom';
 import { HunterBrain, type BrainInit } from './hunter';
-import type { AIWorld, HeardNoise, MonsterBrain, MonsterDebug } from './world';
+import { StatueBrain } from './statue';
+import { MimicBrain } from './mimic';
+import { bodyPoints } from './observe';
+import type { MonsterBrain } from './world';
 
-/** M5 stub for the Mannequins: holds still where it stands (pose 'frozen'), never hunts. */
-export class StatueBrain implements MonsterBrain {
-  readonly id: EntityId;
-  readonly kind: MonsterKind;
-  readonly brainName: string = 'statue';
-  pos: Vec3;
-  yaw: number;
-  controlledBy: PlayerId | null = null;
-  readonly ai: MonsterAIState = 'dormant';
-  readonly dragging: PlayerId | null = null;
-
-  constructor(init: BrainInit) { this.id = init.id; this.kind = init.kind; this.pos = copy(init.pos); this.yaw = init.yaw; }
-  hearingMult(): number { return monsterConfig(this.kind).senses.hearing; }
-  update(_w: AIWorld, _dt: number, _heard: readonly HeardNoise[]): void { /* stub */ }
-  onHideEnter(): void { /* stub */ }
-  onHideExit(): void { /* stub */ }
-  forget(): void { /* stub */ }
-  setControlled(pos: Vec3, yaw: number): void { this.pos = copy(pos); this.yaw = yaw; }
-  snapshot(): MonsterSnap {
-    return { id: this.id, kind: this.kind, pos: copy(this.pos), yaw: this.yaw, headYaw: 0, headPitch: 0, pose: 'frozen', ai: this.ai, targetId: null, controlledBy: this.controlledBy, dragging: null };
-  }
-  debug(): MonsterDebug {
-    const c = monsterConfig(this.kind).senses;
-    return {
-      id: this.id, kind: this.kind, brain: this.brainName, ai: this.ai, pose: 'frozen', pos: copy(this.pos), yaw: this.yaw, headYaw: 0,
-      targetId: null, goal: null, path: [], notice: {}, sight: {}, lastKnown: {}, heard: [], motion: 'still', stateT: 0, detail: { stub: true },
-      senses: { fovDeg: c.sightFovDeg, range: c.sightRange, peripheralFovDeg: c.peripheralFovDeg, peripheralRange: c.peripheralRange, hearing: c.hearing },
-    };
-  }
-}
-
-/** M5 stub for the Guest in 214: hunts like the hunter until the imitation behaviours exist. */
-export class MimicBrain extends HunterBrain {
-  override readonly brainName: string = 'mimic';
-}
+export { StatueBrain, MimicBrain };
 
 export type BrainCtor = new (init: BrainInit) => MonsterBrain;
 
@@ -50,11 +25,69 @@ export const BRAINS: Readonly<Record<string, BrainCtor>> = {
   mimic: MimicBrain,
 };
 
+export interface SpawnCtx { layout: LevelLayout; nav: INavGrid; collision: ICollisionWorld; rng: Rng; kind: MonsterKind; count: number; first?: Vec3 }
+export type SpawnFn = (c: SpawnCtx) => Vec3[];
+
+/** One body at the layout's monster spawn, the others close to it (director.json ai.spawnSpreadM). */
+const spawnAtMonster: SpawnFn = (c) => {
+  const out: Vec3[] = [];
+  for (let i = 0; i < c.count; i++) {
+    let pos = c.first ?? c.layout.spawn.monster;
+    if (i > 0) pos = c.nav.randomPoint(c.rng, (p) => dist2(p, c.layout.spawn.monster) <= DIRECTOR.ai.spawnSpreadM);
+    out.push(c.nav.nearestWalkable(pos));
+  }
+  return out;
+};
+
+/**
+ * Statue bodies: distinct places across the floor. Candidates are the patrol nodes (shuffled with the seed), then random
+ * walkable points; each must be out of line of sight of every player spawn (at eye height), at least spawnMinPathM
+ * walking from the spawn, and spawnSpacingM from the other bodies. The constraints relax (spacing, then path, then
+ * sight) only when a floor cannot hold that many bodies.
+ */
+const spawnSpread: SpawnFn = (c) => {
+  const h = monsterConfig(c.kind).height;
+  const eyes = c.layout.spawn.players.map((p) => withY(p, TUNING.player.eyeStand));
+  const sp = c.layout.spawn.players[0] ?? c.layout.spawn.monster;
+  const nodes = c.layout.patrol.map((p) => c.nav.nearestWalkable(p));
+  c.rng.shuffle(nodes);
+  const out: Vec3[] = c.first ? [c.nav.nearestWalkable(c.first)] : [];
+  const unseen = (p: Vec3) => !bodyPoints(p, h).some((q) => eyes.some((e) => c.collision.lineOfSight(e, q)));
+  const levels: Array<{ spacing: number; path: number; sight: boolean }> = [
+    { spacing: STATUE.spawnSpacingM, path: STATUE.spawnMinPathM, sight: true },
+    { spacing: STATUE.spawnSpacingM / 2, path: STATUE.spawnMinPathM, sight: true },
+    { spacing: STATUE.spawnSpacingM / 2, path: STATUE.spawnMinPathM / 2, sight: true },
+    { spacing: 1, path: 0, sight: false },
+  ];
+  for (const L of levels) {
+    const ok = (p: Vec3) => c.nav.isWalkable(p) && out.every((q) => dist2(q, p) >= L.spacing)
+      && (!L.sight || unseen(p)) && (L.path <= 0 || c.nav.pathDistance(sp, p) >= L.path);
+    for (const p of nodes) { if (out.length >= c.count) break; if (ok(p)) out.push(p); }
+    for (let k = 0; k < STATUE.spawnTries && out.length < c.count; k++) { const p = c.nav.randomPoint(c.rng); if (ok(p)) out.push(p); }
+    if (out.length >= c.count) break;
+  }
+  while (out.length < c.count) out.push(c.nav.randomPoint(c.rng));
+  return out.slice(0, c.count);
+};
+
+export const BRAIN_SPAWNS: Readonly<Record<string, SpawnFn>> = {
+  hunter: spawnAtMonster,
+  statue: spawnSpread,
+  mimic: spawnAtMonster,
+};
+
 export function createBrain(kind: MonsterKind, init: BrainInit): MonsterBrain {
   const name = monsterConfig(kind).brain;
   const Ctor = BRAINS[name];
   if (!Ctor) throw new Error(`monsters.json ${kind}: brain '${name}' is not registered in sim/ai/brains.ts`);
   return new Ctor(init);
+}
+
+/** Spawn points for every body of a monster kind (monsters.json count, at least 1). */
+export function spawnBodies(c: Omit<SpawnCtx, 'count'>): Vec3[] {
+  const cfg = monsterConfig(c.kind);
+  const fn = BRAIN_SPAWNS[cfg.brain] ?? spawnAtMonster;
+  return fn({ ...c, count: Math.max(1, cfg.count) });
 }
 
 /** Config validation: every monster's brain is registered and can be constructed. Returns the list of problems. */
@@ -63,8 +96,9 @@ export function validateMonsterBrains(): string[] {
   for (const kind of monsterKinds()) {
     const name = monsterConfig(kind).brain;
     if (!BRAINS[name]) { problems.push(`${kind}: brain '${name}' not registered`); continue; }
+    if (!BRAIN_SPAWNS[name]) problems.push(`${kind}: brain '${name}' has no spawn rule in BRAIN_SPAWNS`);
     try {
-      new BRAINS[name]({ id: 'm1', kind, pos: { x: 0, y: 0, z: 0 }, yaw: 0, rng: { float: () => 0, chance: () => false } as never });
+      new BRAINS[name]({ id: 'm1', kind, pos: { x: 0, y: 0, z: 0 }, yaw: 0, rng: { float: () => 0, chance: () => false, int: () => 0, pick: <T>(a: T[]) => a[0] } as never });
     } catch (e) { problems.push(`${kind}: ${(e as Error).message}`); }
   }
   return problems;

@@ -1,0 +1,17 @@
+{
+  "_doc": "Hunt mode (BRIEF §11, SPEC M3): one player drives the monster. Abilities are Action { a: 'ability', id, aim? }. The ids a monster may use = monsters.json <kind>.hunt.abilities + alwaysAllowed + extraAbilities.<kind> (extraAbilities: contract request, move into monsters.json hunt.abilities). Per ability: cooldownS (refused while cooling down; the 'ability' event carries the cooldown), announce = who gets the 'ability' GameEvent: 'all' (presentation for everyone) or 'hunter' (deceptive abilities: survivors must not be told the ping / the drips / the swap were the monster). aimMaxM = an aim point farther than this from the monster's body is clamped to it. grab: catch within tuning.catch.rangeM with line of sight (no auto-catch for a human hunter); 'use' on a hide spot opens it (same cooldown). cut_lights: every working fixture within radiusM of the aim point (else the body) goes off for durationS, then back to its mode. slam_door: the nearest door within rangeM, inside frontDeg of the monster's facing and in line of sight, slams shut (door_slam noise) and locks for lockS. lunge: speed.lunge x hunt.speedMult for durationS. bell: the reception bell rings (scare bell_ring) and every survivor's flashlight flickers for flickerS. swap (mannequins): control passes to the body nearest the aim (else the next body). reposition (mannequins): an unobserved, uncontrolled body nearest the aim moves to a point near it that no survivor sees, at least minSurvivorDistM from every survivor. drip (pool lady): a trail of 'prints' wet footprints spacingM apart, one every stepS, starting at the aim point. fake_ping: a ping that comes 'from' a real survivor (the disguise source if alive or downed) at the aim point, kind from kinds. Units: metres, seconds, degrees.",
+  "alwaysAllowed": ["grab"],
+  "extraAbilities": { "mannequins": ["reposition"] },
+  "moveBudgetStartS": 0.25,
+  "abilities": {
+    "grab": { "cooldownS": 1.5, "announce": "all" },
+    "cut_lights": { "cooldownS": 30, "announce": "all", "radiusM": 9, "durationS": 12, "aimMaxM": 20 },
+    "slam_door": { "cooldownS": 18, "announce": "all", "rangeM": 6, "frontDeg": 70, "lockS": 4 },
+    "lunge": { "cooldownS": 9, "announce": "all", "durationS": 0.6 },
+    "bell": { "cooldownS": 45, "announce": "all", "flickerS": 4 },
+    "swap": { "cooldownS": 6, "announce": "hunter", "aimMaxM": 60 },
+    "reposition": { "cooldownS": 20, "announce": "hunter", "aimMaxM": 30, "searchRadiusM": 6, "minSurvivorDistM": 5, "tries": 40 },
+    "drip": { "cooldownS": 20, "announce": "hunter", "aimMaxM": 25, "prints": 8, "spacingM": 1.2, "stepS": 0.45 },
+    "fake_ping": { "cooldownS": 25, "announce": "hunter", "aimMaxM": 30, "kinds": ["here", "item", "help"] }
+  }
+}

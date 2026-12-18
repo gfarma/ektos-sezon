@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { DataConnection } from 'peerjs';
-import { PeerLink } from './peer';
-import { NET } from './protocol';
+import { FAREWELL_MSG, PeerLink, PeerTransport, isFarewell } from './peer';
+import { NET, maxRelChars } from './protocol';
 
 /** Two fake PeerJS DataConnections wired back to back (string data, in order), no WebRTC. */
 function fakePair(): [DataConnection, DataConnection, { sent: string[] }] {
@@ -94,5 +94,86 @@ describe('PeerLink: bounded reassembly, forgotten when closed', () => {
     l.close();
     l.close();
     expect(gone).toBe(1);
+  });
+});
+
+describe("PeerLink: a 'rel' message over the receiver's part limit is never sent", () => {
+  it('maxRelChars() chars with a surrogate pair on every chunk edge = exactly relMaxChunks parts, delivered whole; relMaxChunks x relChunkChars + 1 chars are refused at the sender', () => {
+    const C = NET.relChunkChars;
+    const emoji = '😀';
+    // every chunk edge lands on a high surrogate, so every part is cut to C - 1 chars: the worst case
+    const unit = 'x'.repeat(C - 3) + emoji; // C - 1 chars
+    const worst = ('ab' + unit.repeat(NET.relMaxChunks + 1)).slice(0, maxRelChars());
+    expect(worst.length).toBe(maxRelChars());
+    const [ca, cb, log] = fakePair();
+    const a = new PeerLink(ca, null), b = new PeerLink(cb, null);
+    const got: string[] = [];
+    b.attach((_ch, d) => got.push(d), () => {});
+    a.send('rel', worst);
+    const parts = log.sent.length;
+    expect(parts).toBe(NET.relMaxChunks);
+    expect(got.length).toBe(1);
+    expect(got[0] === worst).toBe(true);
+    expect(b.describe().chunkDrops).toBe(0);
+    // relMaxChunks + 1 parts: the receiver would drop every part, so the sender does not send it
+    const over = 'x'.repeat(NET.relMaxChunks * C + 1);
+    const err = console.error;
+    const logged: string[] = [];
+    console.error = (m: string) => { logged.push(String(m)); };
+    try { a.send('rel', over); } finally { console.error = err; }
+    console.log(`[peer] ${worst.length} chars (worst case) -> ${parts} parts, arrived whole; ${over.length} chars -> not sent (${logged[0]})`);
+    expect(log.sent.length).toBe(parts);
+    expect(a.describe().oversizeDrops).toBe(1);
+    expect(logged.length).toBe(1);
+    a.send('rel', '{"t":"b"}'); // the link still works
+    expect(got[got.length - 1]).toBe('{"t":"b"}');
+  });
+});
+
+describe('PeerTransport.farewell (host leaving on purpose)', () => {
+  /** a PeerLink whose remote PeerJS id is `peerId` */
+  const linkTo = (peerId: string) => {
+    const [c] = fakePair();
+    (c as unknown as { peer: string }).peer = peerId;
+    return new PeerLink(c, null);
+  };
+  it("hands one farewell per open link to the broker socket, addressed to that player's peer id; nothing without a broker", () => {
+    const t = new PeerTransport();
+    const sent: unknown[] = [];
+    const peer = { destroyed: false, disconnected: false, socket: { send: (m: unknown) => sent.push(m) } };
+    const inner = t as unknown as { peer: unknown; links: Set<PeerLink> };
+    inner.peer = peer;
+    inner.links = new Set([linkTo('client-a'), linkTo('client-b')]);
+    expect(t.farewell()).toBe(2);
+    expect(sent).toEqual([{ ...FAREWELL_MSG, dst: 'client-a' }, { ...FAREWELL_MSG, dst: 'client-b' }]);
+    expect(sent.every((m) => (m as { type: string }).type !== 'LEAVE')).toBe(true); // the PeerServer drops the SENDER on a LEAVE
+    expect(t.farewellsSent).toBe(2);
+    peer.disconnected = true; // broker gone: the connections' own close is all that is left
+    expect(t.farewell()).toBe(0);
+    expect(sent.length).toBe(2);
+    inner.peer = null;
+    expect(t.farewell()).toBe(0);
+  });
+
+  it("a player's link closes on its host's farewell as relayed by the broker, and on nothing else", () => {
+    const host = 'ektossezon-KMB482';
+    const relayed = { ...FAREWELL_MSG, dst: 'me', src: host }; // what the PeerServer delivers (src = the real sender)
+    expect(isFarewell(relayed, host)).toBe(true);
+    expect(isFarewell({ ...relayed, src: 'ektossezon-ZZZ999' }, host)).toBe(false); // another room's host
+    expect(isFarewell({ ...relayed, type: 'LEAVE' }, host)).toBe(false);
+    expect(isFarewell({ type: 'CANDIDATE', src: host, payload: { candidate: {}, connectionId: 'dc_1' } }, host)).toBe(false); // a real ICE candidate
+    expect(isFarewell({ type: 'CANDIDATE', src: host, payload: null }, host)).toBe(false);
+    expect(isFarewell({ ...relayed, payload: { ...FAREWELL_MSG.payload, connectionId: 'dc_1' } }, host)).toBe(false); // marker on a real connection's id
+    // the broker only relays a well-formed candidate (anything else made it drop the sender): keep it one
+    expect(FAREWELL_MSG.payload.candidate).toEqual({ candidate: '', sdpMid: '0', sdpMLineIndex: 0 });
+    expect(isFarewell(null, host)).toBe(false);
+    const [c] = fakePair();
+    const l = new PeerLink(c, null);
+    const closes: string[] = [];
+    l.attach(() => {}, (r) => closes.push(r));
+    l.remoteFarewell();
+    l.remoteFarewell(); // once only
+    expect(closes).toEqual(['closed']);
+    expect(l.describe().farewellsReceived).toBe(2);
   });
 });

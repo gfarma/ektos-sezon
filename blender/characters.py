@@ -1,15 +1,23 @@
-"""EKTOS SEZON - the two skinned characters, built procedurally (no hand edits, no clips).
+"""EKTOS SEZON - the skinned characters and the first-person arms, built procedurally (no hand edits, no clips).
 
     blender -b --factory-startup --python-exit-code 1 --python blender/characters.py -- \
         [--out public/assets/models/characters.glb] [--rig src/client/avatar/rig.json] \
-        [--preview <dir>] [--autoweights-probe]
+        [--preview <dir>] [--autoweights-probe] [--plant-fail]
 
 Output
-  characters.glb  CHR_survivor (armature node) > CHR_survivor_body, CHR_survivor_part_<hood|beanie|backpack|scarf|cap>
-                  CHR_clerk    (armature node) > CHR_clerk_body, CHR_clerk_face_normal, CHR_clerk_face_wrong
+  characters.glb  CHR_survivor  (armature) > CHR_survivor_body, CHR_survivor_face_normal, CHR_survivor_face_wrong,
+                                             CHR_survivor_part_<hood|beanie|backpack|scarf|cap>
+                  CHR_clerk     (armature) > CHR_clerk_body, CHR_clerk_face_normal, CHR_clerk_face_wrong
+                  CHR_pool_lady (armature) > CHR_pool_lady_body (robe, swimsuit, bare feet, wet hair over the face)
+                  CHR_mannequin (armature) > CHR_mannequin_body (featureless dummy with seams)
+                  CHR_fp_arms   (empty)    > CHR_fp_arm_<R|L> (plain mesh) > ANCHOR_fp_hand_<R|L> (the held item's grip)
                   Skins on, no animations, no textures. Each armature has exactly the 22 bones in BONES.
-  rig.json        what the GLB cannot carry: head length (top of head), eye point, hand grip anchors.
-                  Written by this script; never edited by hand.
+                  *_face_wrong: the camcorder face (build_wrong_face): an ashen grey mask over the head and a grey
+                  sleeve down the neck into the collar (no colour seam at the jaw), black hollows too far apart and
+                  at different heights, a smile split almost ear to ear, the features slid off the face.
+  rig.json        what the GLB cannot carry, per rig (survivor, clerk, lady, mannequin): head length (top of head),
+                  eye point, hand grip anchors. Written by this script; never edited by hand.
+  --preview       Eevee renders: lineup, every face variant, the heads, the first-person arms holding held.glb items.
 
 Conventions
   Blender: Z up, characters face -Y, their LEFT is +X. glTF/three: (x, y, z) -> (x, z, -y): face +Z, left +X.
@@ -456,7 +464,16 @@ SURVIVOR = dict(
         "M_skin": ("#c99a7c", 0.55, 0.0), "M_jacket": ("#2b3a4f", 0.62, 0.0), "M_pants": ("#34425a", 0.85, 0.0),
         "M_shoes": ("#3a3836", 0.6, 0.0), "M_hair": ("#2a1d15", 0.7, 0.0), "M_accent": ("#9c2b2b", 0.7, 0.0),
         "M_eye": ("#1a1414", 0.35, 0.0), "M_gear": ("#1d1f22", 0.7, 0.0),
+        "M_skin_wrong": ("#b9bcb8", 0.6, 0.0), "M_void": ("#000000", 1.0, 0.0), "M_socket": ("#262422", 0.95, 0.0),
+        "M_lip_wrong": ("#8d8a88", 0.6, 0.0),
     },
+    # the Guest in 214's camcorder face (build_wrong_face); u/v in metres on the head (u + = character's left)
+    wrong=dict(eye_L=(0.040, -0.010, 0.16, (0.0, 0.0)), eye_R=(0.044, -0.022, -0.12, (0.003, -0.003)),
+               eye_r=(0.021, 0.017), socket_scale=(1.3, 1.4), nose=(0.0, -0.036, 0.8, 0.28),
+               slide=(0.009, -0.007, 0.09),
+               smile=dict(v0=-0.074, half_w=0.086, corner_rise=0.034, lip_up=0.0026, lip_lo=0.0030, seam_w=0.0050,
+                          seam_ext=0.010, split_open=0.021, skew=0.003, n=19),
+               mask_add=0.0006, mask_tuck=0.05, ear_size=1.03, decal_lift=0.0016),
 )
 
 CLERK = dict(
@@ -472,7 +489,59 @@ CLERK = dict(
         "M_hair": ("#1c1a18", 0.45, 0.0), "M_eye": ("#090808", 0.3, 0.0), "M_mouth": ("#8c5f58", 0.55, 0.0),
         "M_brass": ("#b08d3c", 0.35, 0.9), "M_trousers": ("#211f22", 0.8, 0.0), "M_shoes": ("#0c0c0d", 0.22, 0.0),
         "M_sclera": ("#d8d1c2", 0.4, 0.0),
+        "M_skin_wrong": ("#a9aaa2", 0.6, 0.0), "M_void": ("#000000", 1.0, 0.0), "M_socket": ("#262422", 0.95, 0.0),
+        "M_lip_wrong": ("#8d8a88", 0.6, 0.0),
     },
+    # the camcorder face (BRIEF 10), build_wrong_face; the normal face is build_face('normal')
+    wrong=dict(eye_L=(0.042, 0.004, 0.18, (0.0, 0.0)), eye_R=(0.046, -0.010, -0.10, (0.003, -0.003)),
+               eye_r=(0.023, 0.0185), socket_scale=(1.3, 1.4), nose=(0.0, -0.032, 0.9, 0.28),
+               slide=(0.010, -0.008, 0.10),
+               smile=dict(v0=-0.066, half_w=0.088, corner_rise=0.036, lip_up=0.0028, lip_lo=0.0032, seam_w=0.0050,
+                          seam_ext=0.010, split_open=0.023, skew=0.004, n=19),
+               mask_add=0.0006, mask_tuck=0.05, ear_size=1.08 * 1.03, decal_lift=0.0016),
+)
+
+# The Lady at the Pool: 1.70 m, barefoot, a faded hotel bathrobe over a modest one-piece, long wet hair over the face.
+# Her whole body is camcorder-only (monsters.json visibleTo); under night vision only luminance survives, so the
+# read is a pale figure, a white robe and a black curtain of hair.
+LADY = dict(
+    obj="CHR_pool_lady", key="lady", height=1.70,
+    ankle_z=0.075, shin=0.40, thigh=0.40, hip_x=0.085, pelvis_up=0.03,
+    torso=0.50, spine_at=0.17, chest_at=0.45, neck=0.115, head_len=0.18,
+    shoulder_x=0.158, shoulder_drop=0.05, clav_in=0.03,
+    upperarm=0.27, forearm=0.245, hand=0.175,
+    foot_fwd=0.118, ball_z=0.02, toe_len=0.058,
+    head=dict(c=(0.0, 0.0, 1.590), rx=0.069, ry_f=0.092, ry_b=0.097, rz_t=0.110, rz_b=0.112, jaw=0.33),
+    mats={
+        "M_skin": ("#a9b9c3", 0.42, 0.0), "M_hair": ("#08090a", 0.32, 0.0), "M_robe": ("#d3cfc3", 0.93, 0.0),
+        "M_robe_dark": ("#b7b2a4", 0.93, 0.0), "M_swim": ("#2b4650", 0.55, 0.0), "M_eye": ("#040404", 0.9, 0.0),
+        "M_mouth": ("#5d6268", 0.6, 0.0),
+    },
+)
+
+# The Mannequins: a featureless boutique dummy, rigged like the humans (same 22 bones). No face, no ears, no hair;
+# seams where a shop mannequin comes apart (neck, waist, upper arms, wrists).
+MANNEQUIN = dict(
+    obj="CHR_mannequin", key="mannequin", height=1.85,
+    ankle_z=0.08, shin=0.45, thigh=0.45, hip_x=0.088, pelvis_up=0.03,
+    torso=0.55, spine_at=0.17, chest_at=0.45, neck=0.11, head_len=0.18,
+    shoulder_x=0.168, shoulder_drop=0.05, clav_in=0.03,
+    upperarm=0.30, forearm=0.27, hand=0.18,
+    foot_fwd=0.13, ball_z=0.022, toe_len=0.064,
+    head=dict(c=(0.0, 0.0, 1.745), rx=0.067, ry_f=0.088, ry_b=0.094, rz_t=0.105, rz_b=0.125, jaw=0.42),
+    mats={"M_plastic": ("#d8c2b3", 0.6, 0.0), "M_seam": ("#57524b", 0.6, 0.0)},
+)
+
+# First-person arms (viewmodel): two forearms + hands built around the held items' grips. Colours are the
+# survivor's slots (the client recolours M_jacket / M_accent / M_skin by outfit like the avatar).
+FP_ARMS = dict(
+    obj="CHR_fp_arms",
+    mats={"M_skin": ("#c99a7c", 0.55, 0.0), "M_jacket": ("#2b3a4f", 0.62, 0.0), "M_accent": ("#9c2b2b", 0.7, 0.0)},
+    barrel_r=0.018,            # held.glb HELD_flashlight handle radius around ANCHOR_grip_flashlight (measured)
+    cam_side=0.012,            # held.glb HELD_camcorder side face (x 0.045) minus ANCHOR_grip_camcorder x (0.033)
+    cam_bottom=-0.045,         # camcorder bottom (y -0.055) relative to its grip anchor (y -0.010)
+    forearm_dir_R=(-0.30, -0.50, -0.81), forearm_dir_L=(0.30, -0.50, -0.81),   # grip space: x = item left, y up, z fwd
+    forearm_len=0.34,
 )
 
 
@@ -823,18 +892,18 @@ def nose(mb, proj, u, v, size, mat, wfn, tilt=0.0):
 
 
 def smile(mb, proj, v0, half_w, corner_rise, lip_up, lip_lo, seam_w, seam_ext, mat_lip, mat_seam, wfn, n=11,
-          split_open=0.0, skew=0.0):
+          split_open=0.0, skew=0.0, u0=0.0, lift=0.0):
     curve, wu, wl, ws = [], [], [], []
     for i in range(n):
         u = -half_w + 2 * half_w * i / (n - 1)
         t = u / half_w
         v = v0 + corner_rise * t * t + skew * t
-        curve.append((u, v))
+        curve.append((u0 + u, v))
         taper = 1.0 - 0.75 * abs(t) ** 2.2
-        wu.append((u, v + lip_up * 0.5 * taper, lip_up * taper))
-        wl.append((u, v - lip_lo * 0.5 * taper, lip_lo * taper))
-    decal_band(mb, proj, [(a, b) for (a, b, _) in wu], [c for (_, _, c) in wu], mat_lip, wfn, 0.0012)
-    decal_band(mb, proj, [(a, b) for (a, b, _) in wl], [c for (_, _, c) in wl], mat_lip, wfn, 0.0012)
+        wu.append((u0 + u, v + lip_up * 0.5 * taper, lip_up * taper))
+        wl.append((u0 + u, v - lip_lo * 0.5 * taper, lip_lo * taper))
+    decal_band(mb, proj, [(a, b) for (a, b, _) in wu], [c for (_, _, c) in wu], mat_lip, wfn, 0.0012 + lift)
+    decal_band(mb, proj, [(a, b) for (a, b, _) in wl], [c for (_, _, c) in wl], mat_lip, wfn, 0.0012 + lift)
     # seam: longer than the lips by seam_ext on each side, following the same curve
     sc, sw = [], []
     m = n + 4
@@ -842,9 +911,51 @@ def smile(mb, proj, v0, half_w, corner_rise, lip_up, lip_lo, seam_w, seam_ext, m
         u = -(half_w + seam_ext) + 2 * (half_w + seam_ext) * i / (m - 1)
         t = u / half_w
         v = v0 + corner_rise * t * t + skew * t
-        sc.append((u, v))
+        sc.append((u0 + u, v))
         sw.append(seam_w * (1.0 - 0.6 * min(1.0, abs(t)) ** 3) + split_open * max(0.0, 1.0 - abs(t) * 1.4))
-    decal_band(mb, proj, sc, sw, mat_seam, wfn, 0.0020)
+    decal_band(mb, proj, sc, sw, mat_seam, wfn, 0.0020 + lift)
+
+
+def neck_sleeve(fm, W, pts, radii, ry_scale, add=0.0010):
+    """the camcorder face's grey skin over the body's neck tube (same path, add metres out, neck weights): its lower
+    end is inside the collar, so the grey never meets the warm skin where it can be seen"""
+    tube(fm, pts, [r + add for r in radii], ["M_skin_wrong"] * (len(pts) - 1), W.neck, 12, hint=Vector((1, 0, 0)),
+         ry_scale=ry_scale)
+
+
+def build_wrong_face(fm, P, proj, shape, hc, dirs, faces, hair_hi, wfn):
+    """The face only the camcorder sees (BRIEF 10): a greyer skin mask over the whole head below the hair, black
+    eye hollows too far apart and at different heights, a smile split almost ear to ear, every feature slid a
+    little off the face (down and to the character's left, rotated). Uncanny, no blood. Parameters: P['wrong']."""
+    Wf = P["wrong"]
+    # greyer skin: a shell 0.8 mm over the head, tucked under the hair (hair_hi raised), and greyer ears on top
+    lift = Wf["mask_tuck"]
+    shell(fm, shape, hc, dirs, faces, 1.0, Wf["mask_add"], lambda d: -2.0, "M_skin_wrong", wfn,
+          hi=lambda d: hair_hi(d) + lift)
+    build_ears(fm, P, "M_skin_wrong", Wf["ear_size"])
+    du, dv, rot = Wf["slide"]
+    cr, sr = math.cos(rot), math.sin(rot)
+
+    def slid(u, v, extra=(0.0, 0.0)):
+        """the feature layout slides off the face: rotate about the face centre, then shift"""
+        return (u * cr - v * sr + du + extra[0], u * sr + v * cr + dv + extra[1])
+    # black hollows: a dark socket ring under each void; the right eye sits lower and slid further than the left
+    for sx, (eu, ev, erot, slide2) in (( 1.0, Wf["eye_L"]), (-1.0, Wf["eye_R"])):
+        cu, cv = slid(sx * eu, ev, slide2)
+        ru, rv = Wf["eye_r"]
+        su, sv = Wf["socket_scale"]
+        # decals sit well above the mask: a flat decal triangle across a crease of the head dips ~0.8 mm
+        decal_ellipse(fm, proj, cu, cv - rv * 0.15, ru * su, rv * sv, "M_socket", wfn, Wf["decal_lift"] + 0.0004, seg=16, rings_n=3, rot=erot)
+        decal_ellipse(fm, proj, cu, cv, ru, rv, "M_void", wfn, Wf["decal_lift"] + 0.0010, seg=16, rings_n=3, rot=erot)
+    nu, nv_, nsize, ntilt = Wf["nose"]
+    nc = slid(nu, nv_)
+    nose(fm, proj, nc[0], nc[1], nsize, "M_skin_wrong", wfn, tilt=ntilt)
+    S = Wf["smile"]
+    # the smile is laid along the slid frame: sample its centre curve there, then hand it to smile() through skew
+    v0 = slid(0.0, S["v0"])[1]
+    smile(fm, proj, v0, S["half_w"], S["corner_rise"], S["lip_up"], S["lip_lo"], S["seam_w"], S["seam_ext"],
+          "M_lip_wrong", "M_void", wfn, n=S["n"], split_open=S["split_open"], skew=S["skew"] + math.tan(rot) * S["half_w"],
+          u0=slid(0.0, S["v0"])[0], lift=Wf["decal_lift"])
 
 
 # ───────────────────────────── the survivor ─────────────────────────────
@@ -924,24 +1035,36 @@ def build_survivor():
     build_ears(mb, P, "M_skin")
     headw = Weights.rigid("head")
     # hair: a shell over the skull above the hairline
-    shell(mb, shape, hc, dirs, faces, 1.055, 0.002, hairline(0.55, 0.12, -0.50), "M_hair", headw)
+    hair_line = hairline(0.55, 0.12, -0.50)
+    shell(mb, shape, hc, dirs, faces, 1.055, 0.002, hair_line, "M_hair", headw)
     proj = CylProj(mb.bvh("head"), hc, 0.080)
-    ev = -0.015
-    for sx in (1.0, -1.0):
-        decal_ellipse(mb, proj, sx * 0.031, ev, 0.0115, 0.0052, "M_eye", headw, 0.0012, seg=10, rings_n=1)
-        decal_band(mb, proj, [(sx * 0.014, ev + 0.020), (sx * 0.030, ev + 0.024), (sx * 0.046, ev + 0.020)],
-                   [0.0045, 0.0055, 0.0035], "M_hair", headw, 0.0014)
-    nose(mb, proj, 0.0, ev - 0.012, 0.85, "M_skin", headw)
-    decal_band(mb, proj, [(-0.020, -0.073), (-0.008, -0.0755), (0.008, -0.0755), (0.020, -0.073)],
-               [0.0025, 0.0035, 0.0035, 0.0025], "M_eye", headw, 0.0012)
-
     body_obj = finish(mb, rig, P)
+
+    # faces are their own meshes (layers per role: a player's normal face is seen by everyone; the Guest in 214
+    # wears it on EYE_ONLY and the wrong one on CAM_ONLY)
+    ev = -0.015
+    fm = MB(f"{P['obj']}_face_normal")
+    for sx in (1.0, -1.0):
+        decal_ellipse(fm, proj, sx * 0.031, ev, 0.0115, 0.0052, "M_eye", headw, 0.0012, seg=10, rings_n=1)
+        decal_band(fm, proj, [(sx * 0.014, ev + 0.020), (sx * 0.030, ev + 0.024), (sx * 0.046, ev + 0.020)],
+                   [0.0045, 0.0055, 0.0035], "M_hair", headw, 0.0014)
+    nose(fm, proj, 0.0, ev - 0.012, 0.85, "M_skin", headw)
+    decal_band(fm, proj, [(-0.020, -0.073), (-0.008, -0.0755), (0.008, -0.0755), (0.020, -0.073)],
+               [0.0025, 0.0035, 0.0035, 0.0025], "M_eye", headw, 0.0012)
+    face_objs = [finish(fm, rig, P)]
+    wm = MB(f"{P['obj']}_face_wrong")
+    build_wrong_face(wm, P, proj, shape, hc, dirs, faces, hair_line, headw)
+    # the grey goes down the neck under the collar: no colour seam at the jaw
+    neck_sleeve(wm, W, [Vector((0, 0.008, nb - 0.05)), Vector((0, 0.008, nb + 0.04)), Vector((0, 0.004, J["head_base"] + 0.04))],
+                [0.050, 0.048, 0.046], 1.08)
+    face_objs.append(finish(wm, rig, P))
+
     eye_l = proj.hit(0.031, ev)[0]
     eye_r = proj.hit(-0.031, ev)[0]
     eye = (eye_l + eye_r) * 0.5
 
     parts = build_survivor_parts(P, J, W, shape, hc, dirs, faces, rig)
-    return rig, P, J, [body_obj] + parts, grips, eye
+    return rig, P, J, [body_obj] + face_objs + parts, grips, eye
 
 
 def build_survivor_parts(P, J, W, shape, hc, dirs, faces, rig):
@@ -1128,7 +1251,8 @@ def build_clerk():
     shape, hc, dirs, faces = build_head(mb, P, "M_skin")
     build_ears(mb, P, "M_skin", 1.08)
     headw = Weights.rigid("head")
-    shell(mb, shape, hc, dirs, faces, 1.035, 0.002, hairline(0.62, 0.18, -0.42), "M_hair", headw)
+    hair_line = hairline(0.62, 0.18, -0.42)
+    shell(mb, shape, hc, dirs, faces, 1.035, 0.002, hair_line, "M_hair", headw)
 
     # uniform details on the torso front: shirt V, tie, brass buttons, name tag, cuff buttons
     fp = FrontProj(mb.bvh("torso"))
@@ -1146,10 +1270,15 @@ def build_clerk():
 
     faces_objs = []
     proj = CylProj(mb.bvh("head"), hc, 0.078)
-    for variant in ("normal", "wrong"):
-        fm = MB(f"{P['obj']}_face_{variant}")
-        build_face(fm, proj, variant, headw)
-        faces_objs.append(finish(fm, rig, P))
+    fm = MB(f"{P['obj']}_face_normal")
+    build_face(fm, proj, "normal", headw)
+    faces_objs.append(finish(fm, rig, P))
+    fm = MB(f"{P['obj']}_face_wrong")
+    build_wrong_face(fm, P, proj, shape, hc, dirs, faces, hair_line, headw)
+    # the grey goes down the long neck into the shirt collar: no colour seam at the jaw
+    neck_sleeve(fm, W, [Vector((0, 0.008, nb - 0.05)), Vector((0, 0.008, nb + 0.06)), Vector((0, 0.004, J["head_base"] + 0.045))],
+                [0.042, 0.040, 0.039], 1.08)
+    faces_objs.append(finish(fm, rig, P))
 
     ev = -0.010
     eye_l = proj.hit(0.030, ev)[0]
@@ -1158,27 +1287,555 @@ def build_clerk():
 
 
 def build_face(fm, proj, variant, wfn):
+    """the clerk's naked-eye face (the camcorder one is build_wrong_face)"""
+    if variant != "normal":
+        raise RuntimeError(f"build_face: unknown variant {variant}")
     ev = -0.010
-    if variant == "normal":
-        for sx in (1.0, -1.0):
-            decal_ellipse(fm, proj, sx * 0.030, ev, 0.0135, 0.0058, "M_sclera", wfn, 0.0010, seg=12, rings_n=1)
-            decal_ellipse(fm, proj, sx * 0.029, ev, 0.0052, 0.0052, "M_eye", wfn, 0.0016, seg=10, rings_n=1)
-            decal_band(fm, proj, [(sx * 0.014, ev + 0.020), (sx * 0.030, ev + 0.025), (sx * 0.047, ev + 0.021)],
-                       [0.0042, 0.0050, 0.0032], "M_hair", wfn, 0.0014)
-        nose(fm, proj, 0.0, ev - 0.014, 1.05, "M_skin", wfn)
-        # fixed closed-lip smile, about 60 % wider than a human mouth
-        smile(fm, proj, -0.070, 0.040, 0.012, 0.0042, 0.0050, 0.0016, 0.004, "M_mouth", "M_eye", wfn)
+    for sx in (1.0, -1.0):
+        decal_ellipse(fm, proj, sx * 0.030, ev, 0.0135, 0.0058, "M_sclera", wfn, 0.0010, seg=12, rings_n=1)
+        decal_ellipse(fm, proj, sx * 0.029, ev, 0.0052, 0.0052, "M_eye", wfn, 0.0016, seg=10, rings_n=1)
+        decal_band(fm, proj, [(sx * 0.014, ev + 0.020), (sx * 0.030, ev + 0.025), (sx * 0.047, ev + 0.021)],
+                   [0.0042, 0.0050, 0.0032], "M_hair", wfn, 0.0014)
+    nose(fm, proj, 0.0, ev - 0.014, 1.05, "M_skin", wfn)
+    # fixed closed-lip smile, about 60 % wider than a human mouth
+    smile(fm, proj, -0.070, 0.040, 0.012, 0.0042, 0.0050, 0.0016, 0.004, "M_mouth", "M_eye", wfn)
+
+
+# ───────────────────────────── shared helpers for the wave-2 bodies ─────────────────────────────
+
+def open_sheet(mb, rows, mat, wfn, axis_x=0.0, axis_y=0.0):
+    """Quads between consecutive rows of points (no wrap); normals face away from the vertical axis at
+    (axis_x, axis_y). The material is double-sided in the GLB, so the inside of an open garment renders too."""
+    ids = [[mb.v(p, wfn(p)) for p in r] for r in rows]
+    for i in range(len(rows) - 1):
+        for j in range(len(rows[i]) - 1):
+            a, b, c, d = ids[i][j], ids[i][j + 1], ids[i + 1][j + 1], ids[i + 1][j]
+            zc = (rows[i][j].z + rows[i + 1][j].z) * 0.5
+            mb.face([a, b, c, d], mat, Vector((axis_x, axis_y, zc)), True)
+    return ids
+
+
+def ring_loop(mb, path, tube_r, mat, wfn, m=6, hint=UP):
+    """A closed tube along a closed path (seams, belts)."""
+    n = len(path)
+    rings, centers = [], []
+    for i, p in enumerate(path):
+        d = (path[(i + 1) % n] - path[(i - 1) % n]).normalized()
+        ax, ay = frame_for(d, hint)
+        rings.append(ring(p, ax, ay, tube_r, tube_r, tube_r, 2.0, m))
+        centers.append(p)
+    rings.append(rings[0])
+    centers.append(centers[0])
+    loft(mb, rings, centers, [mat] * n, wfn)
+
+
+def ellipse_path(z, rx, yf, yb, n=24, cy=0.0, e=2.0):
+    """horizontal loop at height z: x = rx sin a, y = front (-yf) .. back (+yb); a = 0 is the front"""
+    out = []
+    for k in range(n):
+        a = 2 * math.pi * k / n
+        s, c = math.sin(a), math.cos(a)
+        out.append(Vector((rx * spow(s, e), cy - (yf if c >= 0 else yb) * spow(c, e), z)))
+    return out
+
+
+def decal_strip(mb, proj, z0, z1, xl, xr, mat, wfn, offset, nz=8, nx=4):
+    """a grid between two boundary curves x = xl(z) .. xr(z), projected onto a surface (follows its curvature)"""
+    pts, faces = [], []
+    for i in range(nz + 1):
+        z = z0 + (z1 - z0) * i / nz
+        a, b = xl(z), xr(z)
+        for j in range(nx + 1):
+            pts.append((a + (b - a) * j / nx, z))
+    for i in range(nz):
+        for j in range(nx):
+            k = i * (nx + 1) + j
+            faces.append([k, k + 1, k + nx + 2, k + nx + 1])
+    return decal_grid(mb, proj, pts, faces, mat, wfn, offset)
+
+
+def station_at(stations, z):
+    """interpolated (rx, yf, yb) of a torso station list at height z (clamped)"""
+    st = sorted(stations, key=lambda s: s[0])
+    if z <= st[0][0]:
+        return st[0][1:4]
+    for a, b in zip(st, st[1:]):
+        if a[0] <= z <= b[0]:
+            t = 0.0 if b[0] == a[0] else (z - a[0]) / (b[0] - a[0])
+            return tuple(lerp(a[k], b[k], t) for k in (1, 2, 3))
+    return st[-1][1:4]
+
+
+def ellipse_radius(rx, yf, yb, phi):
+    """distance from the axis to an ellipse (x half-axis rx, front yf, back yb) in direction phi (0 = front -Y)"""
+    s, c = math.sin(phi), math.cos(phi)
+    ry = yf if c >= 0 else yb
+    return 1.0 / math.sqrt((s / rx) ** 2 + (c / ry) ** 2)
+
+
+# ───────────────────────────── the Lady at the Pool ─────────────────────────────
+
+def build_wet_hair(mb, P, J, shape, hc, torso, extra_r):
+    """Long wet hair in clumps: each clump starts on the scalp and falls straight down from the widest part of
+    the body under it (it never tucks back in), so a curtain hangs over the face and down the chest. Weights:
+    head at the root, blending into the chest below the chin (a hanging head bends the hair, it does not swing
+    it through the chest). extra_r(z, phi) -> extra body radius (collar, nose)."""
+    H = P["head"]
+    nb, hb = J["neck_base"], J["head_base"]
+    chin = hc.z - H["rz_b"] * 0.85
+    head_tab = {}
+
+    def head_r(z, phi):
+        key = round(phi, 4)
+        tab = head_tab.get(key)
+        if tab is None:
+            tab = []
+            for k in range(73):
+                e = -math.pi / 2 + math.pi * k / 72
+                d = Vector((math.cos(e) * math.sin(phi), -math.cos(e) * math.cos(phi), math.sin(e)))
+                p = shape(d)
+                tab.append((p.z, p.x * math.sin(phi) - p.y * math.cos(phi)))
+            head_tab[key] = tab
+        best = 0.0
+        for (pz, r) in tab:
+            if abs(pz - z) < 0.012:
+                best = max(best, r)
+        return best
+
+    def body_r(z, phi):
+        r = head_r(z, phi)
+        if nb - 0.06 <= z <= hb + 0.05:
+            r = max(r, 0.046)
+        if z <= nb + 0.004:
+            r = max(r, ellipse_radius(*station_at(torso, z), phi) * 1.06)
+        return r + extra_r(z, phi)
+
+    def wfn(p):
+        t = smoothstep(chin, chin - 0.14, p.z)
+        return mix_w({"head": 1.0}, {"chest": 1.0}, t) if t > 0 else {"head": 1.0}
+
+    # (azimuth deg, root elevation deg, end z, width, thickness)
+    clumps = []
+    for i, a in enumerate((-36, -25, -14, -4, 6, 16, 27, 37)):            # the curtain over the face
+        clumps.append((a, 62 - (i % 3) * 4, 1.22 + 0.035 * ((i * 7) % 3), 0.030, 0.008))
+    for a in (-43, 43):                                                  # in front of the shoulders
+        clumps.append((a, 50, 1.27, 0.030, 0.008))
+    for a in (-62, 62, -78, 78):                                         # over the ears, ending above the collar
+        clumps.append((a, 44, nb + 0.115, 0.030, 0.008))
+    for i, a in enumerate(range(100, 261, 16)):                          # down the back
+        clumps.append((a, 44 - (i % 2) * 8, 1.12 + 0.03 * (i % 3), 0.038, 0.009))
+    n_ring = 6
+    # back clumps fall BEHIND the shoulders: below the neck their azimuth turns toward the spine by back_bend
+    # (else they slide out along the shoulder slope and splay like legs), lying on the body at that azimuth
+    back_bend, bend_top, bend_low = 0.6, nb + 0.07, nb - 0.10
+
+    def drape_r(z_top, z, phi_k):
+        """the widest body radius at azimuth phi_k from z_top down to z (the hair drapes, then hangs)"""
+        r, zz = 0.0, z_top
+        while zz >= z - 0.012:
+            r = max(r, body_r(zz, phi_k))
+            zz -= 0.012
+        return r + 0.010
+
+    for ci, (az, el, zend, wdt, thk) in enumerate(clumps):
+        phi = math.radians(az)
+        u = Vector((math.sin(phi), -math.cos(phi), 0.0))
+        tang = Vector((math.cos(phi), math.sin(phi), 0.0))
+        e = math.radians(el)
+        root = shape(Vector((math.cos(e) * u.x, math.cos(e) * u.y, math.sin(e))))
+        r_root = root.x * u.x + root.y * u.y
+        bend = back_bend if 90 < az < 270 else 0.0
+        steps = 11
+        pts, rr, frames = [], r_root, []
+        for k in range(steps):
+            t = k / (steps - 1)
+            z = root.z + (zend - root.z) * t
+            if bend > 0.0:
+                phk = phi + (math.pi - phi) * bend * smoothstep(bend_top, bend_low, z)
+                uk = Vector((math.sin(phk), -math.cos(phk), 0.0))
+                tk = Vector((math.cos(phk), math.sin(phk), 0.0))
+                rk = max(r_root, drape_r(root.z, z, phk))
+            else:
+                # the widest body radius between the root and here (the hair drapes, then hangs)
+                for zz in (z + 0.012, z, z - 0.012):
+                    rr = max(rr, body_r(zz, phi) + 0.010)
+                uk, tk, rk = u, tang, rr
+            wob = 0.004 * math.sin(ci * 1.7 + t * 5.0) * t
+            pts.append(Vector((0, 0, z)) + uk * rk + tk * wob)
+            frames.append((uk, tk))
+        pts[0] = root - u * 0.004 + Vector((0, 0, 0.0))
+        rings, centers = [], []
+        for k, p in enumerate(pts):
+            t = k / (steps - 1)
+            w = wdt * (0.55 + 0.45 * smoothstep(0.0, 0.15, t)) * (1.0 - 0.5 * t ** 1.6)
+            th = thk * (1.0 - 0.5 * t)
+            uk, tk = frames[k]
+            rings.append(ring(p, tk, uk, w * 0.5, th * 0.5, th * 0.5, 2.0, n_ring))
+            centers.append(p)
+        loft(mb, rings, centers, ["M_hair"] * (steps - 1), wfn, cap0="M_hair", cap1="M_hair")
+
+
+def build_lady():
+    P = LADY
+    J = joints(P)
+    rig = make_armature(P, J)
+    W = Weights(P, J)
+    mb = MB(P["obj"] + "_body")
+    B = J["B"]
+    nb = J["neck_base"]
+
+    torso = [
+        (0.835, 0.050, 0.045, 0.055, "M_swim"),
+        (0.865, 0.132, 0.078, 0.098, "M_swim"),
+        (0.905, 0.157, 0.090, 0.112, "M_swim"),
+        (0.960, 0.147, 0.086, 0.100, "M_swim"),
+        (0.995, 0.140, 0.083, 0.094, "M_robe"),
+        (0.995, 0.150, 0.093, 0.104, "M_robe"),
+        (1.050, 0.146, 0.092, 0.100, "M_robe"),
+        (1.140, 0.152, 0.104, 0.098, "M_robe"),
+        (1.220, 0.160, 0.116, 0.098, "M_robe"),
+        (1.290, 0.165, 0.110, 0.096, "M_robe"),
+        (1.345, 0.163, 0.094, 0.092, "M_robe"),
+        (1.385, 0.118, 0.074, 0.078, "M_robe"),
+        (nb + 0.003, 0.060, 0.052, 0.056, "M_robe"),
+    ]
+    build_torso(mb, W, torso)
+    mb.section("torso", (0, 0))
+
+    # robe front: a V opening (skin above the swimsuit's neckline, the swimsuit below) and raised lapels
+    fp = FrontProj(mb.bvh("torso"))
+    zt, zb, zn = nb - 0.014, 1.030, 1.262
+    xw = lambda z: 0.004 + 0.050 * (z - zb) / (zt - zb)  # noqa: E731
+    decal_strip(mb, fp, zn, zt, lambda z: -xw(z), xw, "M_skin", W.torso, 0.0016, nz=6, nx=4)
+    decal_strip(mb, fp, zb, zn, lambda z: -xw(z), xw, "M_swim", W.torso, 0.0016, nz=8, nx=3)
+    for sx in (1.0, -1.0):
+        decal_band(mb, fp, [(sx * (xw(zt) + 0.006), zt), (sx * (xw(zb) + 0.006), zb)], [0.020, 0.012],
+                   "M_robe_dark", W.torso, 0.0035)
+    # belt + knot + tails
+    belt = ellipse_path(1.010, 0.154, 0.097, 0.107, n=28, e=2.4)
+    ring_loop(mb, belt, 0.010, "M_robe_dark", W.torso)
+    kc = Vector((0.050, -0.104, 1.004))
+    ellipsoid(mb, kc, (Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1))), (0.024, 0.014, 0.018), "M_robe_dark",
+              W.torso, 10, 6)
+    for k, (dx, zend) in enumerate(((0.030, 0.80), (0.064, 0.84))):
+        tail = [kc + Vector((dx - 0.05, -0.004, -0.01)), Vector((dx + 0.004, -0.118 - 0.004 * k, 0.93)),
+                Vector((dx + 0.008, -0.128 - 0.004 * k, zend))]
+        rings, centers = [], []
+        for p in tail:
+            rings.append(ring(p, Vector((1, 0, 0)), Vector((0, 1, 0)), 0.016, 0.004, 0.004, 2.6, 8))
+            centers.append(p)
+        loft(mb, rings, centers, ["M_robe_dark"] * 2, W.torso, cap0="M_robe_dark", cap1="M_robe_dark")
+
+    # robe skirt: hangs open at the front below the belt; the flaps follow the thighs toward the hem
+    sk = [(1.004, 0.156, 0.099, 0.110, 0.03), (0.940, 0.176, 0.110, 0.128, 0.07), (0.870, 0.190, 0.120, 0.140, 0.12),
+          (0.780, 0.198, 0.130, 0.146, 0.18), (0.680, 0.205, 0.140, 0.150, 0.24), (0.600, 0.210, 0.146, 0.153, 0.28),
+          (0.535, 0.214, 0.151, 0.155, 0.31)]
+    z_top, z_hem = sk[0][0], sk[-1][0]
+
+    def skirt_w(p):
+        h = smoothstep(z_top - 0.02, z_hem + 0.10, p.z)
+        rx = station_at([(s[0], s[1], s[2], s[3]) for s in sk], p.z)[0]
+        f = max(-1.0, min(1.0, p.x / (0.55 * rx)))
+        wl, wr = h * 0.85 * (0.5 + 0.5 * f), h * 0.85 * (0.5 - 0.5 * f)
+        w = {"pelvis": max(0.0, 1.0 - wl - wr)}
+        if wl > 0:
+            w["thigh_L"] = wl
+        if wr > 0:
+            w["thigh_R"] = wr
+        return w
+    rows = []
+    ncol = 26
+    for (z, rx, yf, yb, gap) in sk:
+        row = []
+        for j in range(ncol + 1):
+            a = gap + (2 * math.pi - 2 * gap) * j / ncol
+            s, c = math.sin(a), math.cos(a)
+            row.append(Vector((rx * s, -(yf if c >= 0 else yb) * c, z)))
+        rows.append(row)
+    open_sheet(mb, rows, "M_robe", skirt_w)
+
+    # bare legs
+    for side in ("L", "R"):
+        hip, knee = B[f"thigh_{side}"]
+        ank = B[f"shin_{side}"][1]
+        top = hip + Vector((0, 0, 0.07))
+        pts = [top, hip, knee, ank]
+        L0 = (hip - top).length
+        L1 = (knee - hip).length
+        L2 = (ank - knee).length
+        st = [(0.0, 0.064, "M_swim"), (L0, 0.078, "M_skin"), (L0 + 0.10, 0.069, "M_skin"),
+              (L0 + 0.22, 0.058, "M_skin"), (L0 + 0.33, 0.048, "M_skin"), (L0 + L1, 0.043, "M_skin"),
+              (L0 + L1 + 0.08, 0.049, "M_skin"), (L0 + L1 + 0.18, 0.044, "M_skin"),
+              (L0 + L1 + 0.30, 0.033, "M_skin"), (L0 + L1 + L2 - 0.03, 0.029, "M_skin"), (L0 + L1 + L2, 0.029, "M_skin")]
+        build_limb(mb, W.leg(side), pts, st, 12, hint=Vector((1, 0, 0)), ry_scale=1.06)
+
+    # arms: wide three-quarter robe sleeves, bare forearms
+    for side in ("L", "R"):
+        sh = B[f"shoulder_{side}"][1]
+        el = B[f"upperarm_{side}"][1]
+        wr = B[f"forearm_{side}"][1]
+        ins = sh + (sh - el).normalized() * 0.05
+        pts = [ins, sh, el, wr]
+        L1 = (el - sh).length
+        L2 = (wr - el).length
+        e0 = 0.05 + L1
+        st = [(0.0, 0.046, "M_robe"), (0.05, 0.060, "M_robe"), (0.12, 0.058, "M_robe"), (0.22, 0.055, "M_robe"),
+              (e0, 0.056, "M_robe"), (e0 + 0.07, 0.061, "M_robe"), (e0 + 0.07, 0.030, "M_skin"),
+              (e0 + 0.14, 0.030, "M_skin"), (e0 + L2 - 0.03, 0.024, "M_skin"), (e0 + L2, 0.023, "M_skin")]
+        build_limb(mb, W.arm(side), pts, st, 12, hint=FWD)
+
+    grips = {}
+    for side in ("L", "R"):
+        grips[side] = build_hand(mb, J, side, 0.95, "M_skin")
+
+    # bare feet (soles at z = 0)
+    prof = [(0.058, 0.019, 0.040, 0.007), (0.052, 0.029, 0.062, 0.002), (0.032, 0.033, 0.076, 0.0),
+            (0.000, 0.033, 0.079, 0.0), (-0.040, 0.035, 0.060, 0.0), (-0.085, 0.039, 0.043, 0.0),
+            (-0.115, 0.040, 0.034, 0.0), (-0.142, 0.036, 0.027, 0.001), (-0.160, 0.027, 0.021, 0.003),
+            (-0.172, 0.014, 0.015, 0.005)]
+    for side in ("L", "R"):
+        build_shoe(mb, W, side, J, P, prof, "M_skin")
+
+    # neck + the robe's rolled shawl collar
+    tube(mb, [Vector((0, 0.008, nb - 0.05)), Vector((0, 0.008, nb + 0.05)), Vector((0, 0.004, J["head_base"] + 0.04))],
+         [0.041, 0.038, 0.037], ["M_skin", "M_skin"], W.neck, 12, hint=Vector((1, 0, 0)), ry_scale=1.08)
+    path = []
+    for i in range(13):
+        a = math.radians(-128 + 256 * i / 12)
+        path.append(Vector((math.sin(a) * 0.080, math.cos(a) * 0.070 + 0.008, nb - 0.004 - 0.050 * max(0.0, -math.cos(a)))))
+    radii = [0.012 + 0.010 * max(0.0, math.cos(math.radians(-128 + 256 * i / 12))) for i in range(13)]
+    tube(mb, path, radii, ["M_robe"] * 12, W.torso, 10, hint=UP, ry_scale=0.8, cap0="M_robe", cap1="M_robe")
+
+    shape, hc, dirs, faces = build_head(mb, P, "M_skin")
+    build_ears(mb, P, "M_skin", 0.95)
+    headw = Weights.rigid("head")
+    shell(mb, shape, hc, dirs, faces, 1.03, 0.002, hairline(0.42, 0.02, -0.60), "M_hair", headw)
+    proj = CylProj(mb.bvh("head"), hc, 0.076)
+    ev = -0.012
+    # the face behind the hair: sunken dark eyes, a thin grey mouth
+    for sx in (1.0, -1.0):
+        decal_ellipse(mb, proj, sx * 0.029, ev, 0.0135, 0.0095, "M_eye", headw, 0.0014, seg=12, rings_n=2, rot=sx * 0.12)
+    nose(mb, proj, 0.0, ev - 0.014, 0.8, "M_skin", headw)
+    decal_band(mb, proj, [(-0.022, -0.060), (0.0, -0.064), (0.022, -0.060)], [0.0020, 0.0030, 0.0020], "M_mouth", headw, 0.0012)
+
+    def extra(z, phi):
+        e = 0.0
+        if abs(z - (nb + 0.0)) < 0.05:
+            e = max(e, 0.030)                       # the collar roll
+        if abs(phi) < math.radians(25) and hc.z - 0.07 < z < hc.z + 0.02:
+            e = max(e, 0.020)                       # the nose
+        return e
+    build_wet_hair(mb, P, J, shape, hc, [(s[0], s[1], s[2], s[3]) for s in torso], extra)
+
+    obj = finish(mb, rig, P)
+    eye = (proj.hit(0.029, ev)[0] + proj.hit(-0.029, ev)[0]) * 0.5
+    return rig, P, J, [obj], grips, eye
+
+
+# ───────────────────────────── the Mannequins ─────────────────────────────
+
+def build_mannequin():
+    P = MANNEQUIN
+    J = joints(P)
+    rig = make_armature(P, J)
+    W = Weights(P, J)
+    mb = MB(P["obj"] + "_body")
+    B = J["B"]
+    nb = J["neck_base"]
+    torso = [
+        (0.955, 0.050, 0.045, 0.055, "M_plastic"),
+        (0.985, 0.128, 0.074, 0.094, "M_plastic"),
+        (1.030, 0.152, 0.086, 0.106, "M_plastic"),
+        (1.090, 0.140, 0.080, 0.094, "M_plastic"),
+        (1.150, 0.128, 0.077, 0.084, "M_plastic"),
+        (1.250, 0.138, 0.090, 0.084, "M_plastic"),
+        (1.350, 0.155, 0.104, 0.087, "M_plastic"),
+        (1.440, 0.166, 0.097, 0.089, "M_plastic"),
+        (1.500, 0.162, 0.084, 0.084, "M_plastic"),
+        (1.535, 0.118, 0.066, 0.070, "M_plastic"),
+        (nb + 0.003, 0.050, 0.046, 0.048, "M_plastic"),
+    ]
+    build_torso(mb, W, torso)
+    mb.section("torso", (0, 0))
+    # waist seam (where the torso comes apart)
+    zw = 1.120
+    rx, yf, yb = station_at(torso, zw)
+    ring_loop(mb, ellipse_path(zw, rx * 1.012, yf * 1.015, yb * 1.015, n=28, e=2.6), 0.0032, "M_seam", W.torso)
+
+    for side in ("L", "R"):
+        hip, knee = B[f"thigh_{side}"]
+        ank = B[f"shin_{side}"][1]
+        top = hip + Vector((0, 0, 0.07))
+        pts = [top, hip, knee, ank]
+        L0 = (hip - top).length
+        L1 = (knee - hip).length
+        L2 = (ank - knee).length
+        st = [(0.0, 0.066, "M_plastic"), (L0, 0.079, "M_plastic"), (L0 + 0.12, 0.070, "M_plastic"),
+              (L0 + 0.28, 0.057, "M_plastic"), (L0 + L1 - 0.04, 0.047, "M_plastic"), (L0 + L1, 0.046, "M_plastic"),
+              (L0 + L1 + 0.09, 0.051, "M_plastic"), (L0 + L1 + 0.22, 0.044, "M_plastic"),
+              (L0 + L1 + 0.36, 0.032, "M_plastic"), (L0 + L1 + L2 - 0.02, 0.031, "M_plastic"), (L0 + L1 + L2, 0.031, "M_plastic")]
+        build_limb(mb, W.leg(side), pts, st, 12, hint=Vector((1, 0, 0)), ry_scale=1.05)
+
+    for side in ("L", "R"):
+        sh = B[f"shoulder_{side}"][1]
+        el = B[f"upperarm_{side}"][1]
+        wr = B[f"forearm_{side}"][1]
+        ins = sh + (sh - el).normalized() * 0.05
+        pts = [ins, sh, el, wr]
+        L1 = (el - sh).length
+        L2 = (wr - el).length
+        e0 = 0.05 + L1
+        st = [(0.0, 0.040, "M_plastic"), (0.05, 0.048, "M_plastic"), (0.14, 0.044, "M_plastic"), (0.26, 0.039, "M_plastic"),
+              (e0, 0.034, "M_plastic"), (e0 + 0.10, 0.035, "M_plastic"), (e0 + L2 - 0.02, 0.025, "M_plastic"),
+              (e0 + L2, 0.024, "M_plastic")]
+        build_limb(mb, W.arm(side), pts, st, 12, hint=FWD)
+        # seams: upper arm (detachable arm) and wrist
+        for dist, r, wfn_bone in ((0.10, 0.0465, None), (e0 + L2 - 0.012, 0.0258, None)):
+            d = (el - sh).normalized() if dist < e0 else (wr - el).normalized()
+            c = sh + (el - sh).normalized() * (dist - 0.05) if dist < e0 else el + d * (dist - e0)
+            ax, ay = frame_for(d, FWD)
+            loop = [c + ax * (r * math.cos(2 * math.pi * k / 20)) + ay * (r * math.sin(2 * math.pi * k / 20)) for k in range(20)]
+            ring_loop(mb, loop, 0.0026, "M_seam", W.arm(side), m=5, hint=d)
+
+    grips = {}
+    for side in ("L", "R"):
+        grips[side] = build_hand(mb, J, side, 1.0, "M_plastic")
+
+    prof = [(0.060, 0.020, 0.042, 0.007), (0.054, 0.031, 0.066, 0.002), (0.034, 0.035, 0.080, 0.0),
+            (0.000, 0.035, 0.084, 0.0), (-0.045, 0.037, 0.064, 0.0), (-0.092, 0.041, 0.046, 0.0),
+            (-0.124, 0.042, 0.036, 0.0), (-0.154, 0.038, 0.028, 0.001), (-0.173, 0.028, 0.022, 0.003),
+            (-0.186, 0.015, 0.016, 0.005)]
+    for side in ("L", "R"):
+        build_shoe(mb, W, side, J, P, prof, "M_plastic")
+
+    tube(mb, [Vector((0, 0.006, nb - 0.05)), Vector((0, 0.006, nb + 0.05)), Vector((0, 0.003, J["head_base"] + 0.05))],
+         [0.042, 0.039, 0.037], ["M_plastic", "M_plastic"], W.neck, 12, hint=Vector((1, 0, 0)), ry_scale=1.06)
+    ring_loop(mb, ellipse_path(nb + 0.020, 0.0405, 0.0432, 0.0432, n=20, cy=0.006), 0.0026, "M_seam", W.neck, m=5)
+    shape, hc, dirs, faces = build_head(mb, P, "M_plastic")
+    proj = CylProj(mb.bvh("head"), hc, 0.075)
+    obj = finish(mb, rig, P)
+    eye = (proj.hit(0.03, -0.01)[0] + proj.hit(-0.03, -0.01)[0]) * 0.5
+    return rig, P, J, [obj], grips, eye
+
+
+# ───────────────────────────── first-person arms ─────────────────────────────
+
+def G(x, y, z):
+    """grip space (three axes: x = item left, y = up, z = item forward) -> Blender (glTF export maps it back)"""
+    return Vector((x, -z, y))
+
+
+def build_fp_arm(side):
+    """One forearm + hand around its held item, in grip space (ANCHOR_grip_<item> of held.glb at the origin).
+    R: a fist around the flashlight barrel (thumb over the top, fingers curled under). L: palm flat on the
+    camcorder's left side, fingers forward along it, thumb on top. The forearm leaves down and back toward the
+    camera, out of the bottom of the view."""
+    F = FP_ARMS
+    mb = MB(f"{F['obj'].replace('arms', 'arm')}_{side}")
+    w0 = lambda p: {"root": 1.0}  # noqa: E731 (static mesh: weights are unused)
+    if side == "R":
+        rb = F["barrel_r"]
+        # fingers: arcs around the barrel axis (z) under it, index at the front
+        for z, rf, a0 in ((0.027, 0.0085, 112), (0.008, 0.0092, 108), (-0.012, 0.0088, 110), (-0.031, 0.0076, 116)):
+            rc = rb + rf + 0.0012
+            pts, radii = [], []
+            for k in range(8):
+                a = math.radians(a0 + 182 * k / 7)
+                rk = rc + (0.006 if k == 0 else 0.0)
+                pts.append(G(-rk * math.sin(a), rk * math.cos(a), z))
+                radii.append(rf * (1.08 if k < 3 else 1.0 - 0.18 * (k - 2) / 5))
+            tube(mb, pts, radii, ["M_skin"] * 7, w0, 8, hint=G(0, 0, 1), cap0="M_skin", cap1="M_skin")
+        # back of the hand: from the knuckle row (right of the barrel, a little low) back and down to the wrist
+        kc = G(-(rb + 0.021), -0.012, -0.002)
+        wr = G(-(rb + 0.045), -0.054, -0.050)
+        d = (kc - wr).normalized()
+        across = G(0, 0, 1) - d * G(0, 0, 1).dot(d)
+        across.normalize()
+        thick = d.cross(across).normalized()
+        rings, centers = [], []
+        for t, hw, ht in ((0.0, 0.027, 0.020), (0.35, 0.033, 0.019), (0.75, 0.040, 0.016), (1.0, 0.039, 0.013), (1.07, 0.033, 0.011)):
+            c = wr.lerp(kc, t)
+            rings.append(ring(c, across, thick, hw, ht, ht, 2.6, 12))
+            centers.append(c)
+        loft(mb, rings, centers, ["M_skin"] * 4, w0, cap0="M_skin", cap1="M_skin")
+        # thumb over the top of the barrel
+        tp = [G(-(rb + 0.018), -0.004, -0.034), G(-(rb + 0.008), rb + 0.006, -0.020), G(-0.006, rb + 0.0095, -0.004),
+              G(0.007, rb + 0.0065, 0.010)]
+        tube(mb, tp, [0.0125, 0.011, 0.0095, 0.0080], ["M_skin"] * 3, w0, 8, hint=G(0, 1, 0), cap0="M_skin", cap1="M_skin")
+        wrist = wr
     else:
-        # eyes too far apart, too big, fully dark, not level
-        for sx, dv in ((1.0, 0.005), (-1.0, -0.002)):
-            decal_ellipse(fm, proj, sx * 0.043, ev + dv, 0.0175, 0.0105, "M_eye", wfn, 0.0012, seg=14, rings_n=2,
-                          rot=sx * 0.12)
-            decal_band(fm, proj, [(sx * 0.020, ev + 0.036 + dv), (sx * 0.040, ev + 0.033 + dv), (sx * 0.058, ev + 0.024 + dv)],
-                       [0.0030, 0.0035, 0.0022], "M_hair", wfn, 0.0014)
-        nose(fm, proj, 0.004, ev - 0.006, 0.85, "M_skin", wfn, tilt=0.12)
-        # the smile runs almost ear to ear and the seam splits open past the lips
-        smile(fm, proj, -0.066, 0.066, 0.034, 0.0030, 0.0036, 0.0030, 0.012, "M_mouth", "M_eye", wfn,
-              n=15, split_open=0.0045, skew=0.003)
+        s, bot = F["cam_side"], F["cam_bottom"]
+        # support grip: the palm under the camcorder's left half, fingers curling up its left side, the thumb
+        # lying forward under the right half
+        pc = G(s - 0.024, bot - 0.012, -0.006)
+        rings, centers = [], []
+        for z, hx, hy in ((-0.056, 0.022, 0.014), (-0.040, 0.030, 0.013), (-0.006, 0.033, 0.012), (0.024, 0.031, 0.011), (0.038, 0.026, 0.009)):
+            c = pc + G(0, 0, z + 0.006)
+            rings.append(ring(c, G(1, 0, 0), G(0, 1, 0), hx, hy, hy, 2.8, 12))
+            centers.append(c)
+        loft(mb, rings, centers, ["M_skin"] * 4, w0, cap0="M_skin", cap1="M_skin")
+        for z, rf in ((0.030, 0.0084), (0.011, 0.0090), (-0.008, 0.0087), (-0.026, 0.0076)):
+            fp = [G(s - 0.004, bot - 0.012, z), G(s + 0.008, bot - 0.008, z), G(s + rf + 0.0015, bot + 0.008, z),
+                  G(s + rf + 0.0012, bot + 0.030, z + 0.002), G(s + rf, bot + 0.046, z + 0.004)]
+            tube(mb, fp, [rf, rf, rf * 0.97, rf * 0.9, rf * 0.8], ["M_skin"] * 4, w0, 8, hint=G(0, 0, 1), cap0="M_skin", cap1="M_skin")
+        tp = [G(s - 0.046, bot - 0.012, -0.026), G(s - 0.054, bot - 0.0105, 0.000), G(s - 0.056, bot - 0.0095, 0.024)]
+        tube(mb, tp, [0.0115, 0.0100, 0.0085], ["M_skin"] * 2, w0, 8, hint=G(0, 1, 0), cap0="M_skin", cap1="M_skin")
+        wrist = G(s - 0.014, bot - 0.024, -0.060)
+    # forearm: wrist (skin) -> cuff (accent) -> sleeve (jacket)
+    fd = Vector(F["forearm_dir_" + side])
+    fdir = G(fd.x, fd.y, fd.z).normalized()
+    L = F["forearm_len"]
+    pts = [wrist + fdir * t for t in (-0.012, 0.0, 0.035, 0.050, 0.050, 0.085, 0.20, L)]
+    radii = [0.022, 0.026, 0.028, 0.029, 0.040, 0.043, 0.049, 0.053]
+    mats = ["M_skin", "M_skin", "M_skin", "M_accent", "M_accent", "M_jacket", "M_jacket"]
+    tube(mb, pts, radii, mats, w0, 14, hint=G(0, 1, 0), cap0="M_skin", cap1="M_jacket")
+    return mb, wrist + fdir * L
+
+
+def finish_static(mb, mats, parent=None, origin=Vector()):
+    """A plain (unskinned) mesh object; vertices are stored relative to `origin`, which becomes its location."""
+    me = bpy.data.meshes.new(mb.name)
+    me.from_pydata([tuple(c - origin) for c in mb.co], [], mb.faces)
+    used = []
+    for m in mb.fm:
+        if m not in used:
+            used.append(m)
+    for m in used:
+        me.materials.append(material(m, mats[m]))
+    me.polygons.foreach_set("material_index", [used.index(m) for m in mb.fm])
+    me.polygons.foreach_set("use_smooth", [bool(s) for s in mb.fs])
+    me.validate()
+    me.update()
+    ob = bpy.data.objects.new(mb.name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    if parent is not None:
+        ob.parent = parent
+    ob.location = origin
+    ob["tris"] = mb.tris()
+    return ob
+
+
+def build_fp_arms():
+    """CHR_fp_arms (empty) > CHR_fp_arm_<R|L> (mesh, origin at the forearm's far end) > ANCHOR_fp_hand_<R|L>
+    (empty at the grip: identity rotation, so its frame is the held item's: +Z three = item forward)."""
+    F = FP_ARMS
+    root = bpy.data.objects.new(F["obj"], None)
+    bpy.context.scene.collection.objects.link(root)
+    arms, anchors = [], []
+    for side, offx in (("R", -0.30), ("L", 0.30)):
+        mb, far = build_fp_arm(side)
+        # place each arm beside the other in the file (the runtime re-roots it at its anchor)
+        shift = Vector((offx, 0.0, 1.2))
+        ob = finish_static(mb, F["mats"], root, origin=far)
+        ob.location = far + shift
+        anc = bpy.data.objects.new(f"ANCHOR_fp_hand_{side}", None)
+        bpy.context.scene.collection.objects.link(anc)
+        anc.parent = ob
+        anc.location = -far            # the grip (grip-space origin) in the arm's local space
+        anc.empty_display_size = 0.03
+        arms.append(ob)
+        anchors.append(anc)
+    return root, arms, anchors
 
 
 # ───────────────────────────── materials, objects, checks ─────────────────────────────
@@ -1289,11 +1946,13 @@ def autoweights_probe(rig, body):
     bpy.data.objects.remove(ob)
 
 
-def render_preview(outdir, rigs):
+def render_preview(outdir, chars, fp_root):
+    """Eevee previews: lineup (front, side, 3/4, back), a close-up of every face variant and head, and the first-
+    person arms holding the real held.glb items placed on their anchors (imported here, removed afterwards)."""
     os.makedirs(outdir, exist_ok=True)
     sc = bpy.context.scene
     sc.render.engine = "BLENDER_EEVEE"
-    sc.render.resolution_x, sc.render.resolution_y = 1000, 1000
+    sc.render.resolution_x, sc.render.resolution_y = 1600, 900
     sc.render.film_transparent = False
     if sc.world is None:
         sc.world = bpy.data.worlds.new("W")
@@ -1302,40 +1961,85 @@ def render_preview(outdir, rigs):
         bg.inputs[0].default_value = (0.18, 0.18, 0.2, 1)
         bg.inputs[1].default_value = 0.6
     cam = bpy.data.objects.new("PCAM", bpy.data.cameras.new("PCAM"))
-    cam.data.lens = 60
+    cam.data.lens = 50
     sc.collection.objects.link(cam)
     key = bpy.data.objects.new("PKEY", bpy.data.lights.new("PKEY", "SUN"))
     key.data.energy = 3.0
     key.rotation_euler = (math.radians(50), 0, math.radians(-35))
     sc.collection.objects.link(key)
-    rigs[0].location.x = -0.55
-    rigs[1].location.x = 0.55
-    views = {"front": (0, -6.0, 1.15), "side": (6.0, 0, 1.15), "threequarter": (-4.0, -4.6, 1.6), "back": (0, 6.0, 1.2)}
-    for name, loc in views.items():
+    sc.camera = cam
+
+    def shot(name, loc, tgt, lens):
+        cam.data.lens = lens
         cam.location = Vector(loc)
-        tgt = Vector((0, 0, 1.0))
-        cam.rotation_euler = (tgt - cam.location).to_track_quat("-Z", "Y").to_euler()
-        sc.camera = cam
-        sc.render.filepath = os.path.join(outdir, f"preview_{name}.png")
+        cam.rotation_euler = (Vector(tgt) - cam.location).to_track_quat("-Z", "Y").to_euler()
+        sc.render.filepath = os.path.join(outdir, name)
         bpy.ops.render.render(write_still=True)
-    # face close-ups (clerk normal/wrong, survivor)
-    cam.data.lens = 85
-    clerk_faces = [o for o in rigs[1].children if "face" in o.name]
-    for label, show in (("clerk_normal", "normal"), ("clerk_wrong", "wrong")):
-        for o in clerk_faces:
-            o.hide_render = show not in o.name
-        cam.location = Vector((0.55 - 0.25, -0.75, 1.98))
-        cam.rotation_euler = (Vector((0.55, 0, 1.93)) - cam.location).to_track_quat("-Z", "Y").to_euler()
-        sc.render.filepath = os.path.join(outdir, f"preview_face_{label}.png")
-        bpy.ops.render.render(write_still=True)
-    for o in clerk_faces:
+
+    n = len(chars)
+    gap = 0.8
+    xs = [(i - (n - 1) / 2) * gap for i in range(n)]
+    for (rig, _P), x in zip(chars, xs):
+        rig.location.x = x
+    fp_root.hide_render = True
+    for o in fp_root.children_recursive:
+        o.hide_render = True
+    views = {"front": (0, -7.5, 1.15), "side": (7.5, 0, 1.15), "threequarter": (-5.0, -5.8, 1.6), "back": (0, 7.5, 1.2)}
+    for name, loc in views.items():
+        shot(f"preview_{name}.png", loc, (0, 0, 1.0), 50)
+    # every face variant, and the heads of the bodies without face meshes
+    sc.render.resolution_x, sc.render.resolution_y = 900, 900
+    for (rig, P), x in zip(chars, xs):
+        hc = Vector(P["head"]["c"]) + Vector((x, 0, 0))
+        loc = hc + Vector((-0.22, -0.62, 0.04))
+        faces = [o for o in rig.children if "_face_" in o.name]
+        if not faces:
+            shot(f"preview_head_{P['key']}.png", loc, hc - Vector((0, 0, 0.03)), 85)
+            shot(f"preview_head_{P['key']}_front.png", hc + Vector((0.0, -0.75, -0.02)), hc - Vector((0, 0, 0.06)), 70)
+            continue
+        for show in faces:
+            for o in faces:
+                o.hide_render = o is not show
+            label = show.name.split("_face_")[1]
+            shot(f"preview_face_{P['key']}_{label}.png", loc, hc - Vector((0, 0, 0.02)), 85)
+            shot(f"preview_face_{P['key']}_{label}_front.png", hc + Vector((0.0, -0.70, -0.01)), hc - Vector((0, 0, 0.025)), 85)
+        for o in faces:
+            o.hide_render = False
+    for rig, _P in chars:
+        rig.location.x = 0
+    # first-person arms with the real held items
+    for o in [fp_root] + list(fp_root.children_recursive):
         o.hide_render = False
-    cam.location = Vector((-0.55 - 0.22, -0.65, 1.67))
-    cam.rotation_euler = (Vector((-0.55, 0, 1.63)) - cam.location).to_track_quat("-Z", "Y").to_euler()
-    sc.render.filepath = os.path.join(outdir, "preview_face_survivor.png")
-    bpy.ops.render.render(write_still=True)
-    rigs[0].location.x = 0
-    rigs[1].location.x = 0
+    for rig, _P in chars:
+        rig.hide_render = True
+        for o in rig.children:
+            o.hide_render = True
+    held = os.path.join(REPO, "public", "assets", "models", "held.glb")
+    imported = []
+    if os.path.exists(held):
+        before = set(bpy.data.objects)
+        bpy.ops.import_scene.gltf(filepath=held)
+        imported = [o for o in bpy.data.objects if o not in before]
+        bpy.context.view_layer.update()
+        for item, grip, side in (("HELD_flashlight", "ANCHOR_grip_flashlight", "R"), ("HELD_camcorder", "ANCHOR_grip_camcorder", "L")):
+            it = bpy.data.objects.get(item)
+            gp = bpy.data.objects.get(grip)
+            an = bpy.data.objects.get(f"ANCHOR_fp_hand_{side}")
+            if it and gp and an:
+                rel = it.matrix_world.inverted() @ gp.matrix_world
+                it.matrix_world = an.matrix_world @ rel.inverted()
+        bpy.context.view_layer.update()
+    else:
+        print(f"PREVIEW: {held} missing, arms rendered without items")
+    sc.render.resolution_x, sc.render.resolution_y = 1200, 900
+    c = Vector((0.0, 0.0, 1.2))
+    # behind and above each hand, roughly where the first-person camera sits
+    shot("preview_fp_R.png", c + Vector((-0.30 - 0.06, 0.36, 0.20)), c + Vector((-0.30, 0.0, 0.0)), 35)
+    shot("preview_fp_L.png", c + Vector((0.30 + 0.06, 0.36, 0.20)), c + Vector((0.30, 0.0, 0.0)), 35)
+    shot("preview_fp_side.png", c + Vector((0.9, -0.35, 0.25)), c, 40)
+    shot("preview_fp_below.png", c + Vector((0.1, -0.5, -0.45)), c, 40)
+    for o in imported:
+        bpy.data.objects.remove(o, do_unlink=True)
     sc.camera = None
     for o in (cam, key):
         bpy.data.objects.remove(o)
@@ -1367,29 +2071,50 @@ def strip_material_suffixes(path):
     return renamed
 
 
+BUDGET = {"CHR_survivor": 8000, "CHR_clerk": 9000, "CHR_pool_lady": 9000, "CHR_mannequin": 6000}
+FP_BUDGET = 3000
+
+
+def check_fp_arms(root, arms, anchors):
+    """first-person arms: two plain meshes (no skin), one ANCHOR_fp_hand_<side> under each"""
+    fails = []
+    tris = 0
+    for ob, anc in zip(arms, anchors):
+        t = tri_count(ob)
+        tris += t
+        mods = [m.type for m in ob.modifiers]
+        print(f"  {ob.name}: tris={t} mats={[m.name for m in ob.data.materials]} anchor={anc.name} "
+              f"anchorWorld={tuple(round(v, 4) for v in anc.matrix_world.translation)} mods={mods}")
+        if anc.parent is not ob:
+            fails.append(f"{anc.name} is not a child of {ob.name}")
+        if mods:
+            fails.append(f"{ob.name} has modifiers {mods} (must be a plain mesh)")
+    print(f"CHECK {root.name}: arms={len(arms)} tris={tris}")
+    if tris > FP_BUDGET:
+        fails.append(f"{root.name} tris {tris} > {FP_BUDGET}")
+    return fails
+
+
 def main():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     print("BL", bpy.app.version_string, "background", bpy.app.background)
-    rig_s, P_s, J_s, objs_s, grips_s, eye_s = build_survivor()
-    rig_c, P_c, J_c, objs_c, grips_c, eye_c = build_clerk()
-    rs = check_character(rig_s, objs_s, P_s, J_s)
-    rc = check_character(rig_c, objs_c, P_c, J_c)
+    built = [build_survivor(), build_clerk(), build_lady(), build_mannequin()]
+    fp_root, fp_arms, fp_anchors = build_fp_arms()
+    bpy.context.view_layer.update()
     fails = []
-    if rs["tris"] > 8000:
-        fails.append(f"survivor tris {rs['tris']} > 8000")
-    if rc["tris"] > 9000:
-        fails.append(f"clerk tris {rc['tris']} > 9000")
-    for r, P in ((rs, P_s), (rc, P_c)):
+    for rig, P, J, objs, _grips, _eye in built:
+        r = check_character(rig, objs, P, J)
+        if r["tris"] > BUDGET[P["obj"]]:
+            fails.append(f"{P['obj']} tris {r['tris']} > {BUDGET[P['obj']]}")
         if abs(r["top"] - P["height"]) > 0.001:
             fails.append(f"{P['obj']} skeleton top {r['top']:.4f}")
         if abs(r["zmin"]) > 0.0005:
             fails.append(f"{P['obj']} rest lowest vertex z={r['zmin']:.5f} (soles must sit at 0)")
         if r["bad"]:
             fails.append(f"{P['obj']} {r['bad']} vertices with bad weights")
+    fails += check_fp_arms(fp_root, fp_arms, fp_anchors)
     if AUTOPROBE:
-        autoweights_probe(rig_s, objs_s[0])
-    if PREVIEW:
-        render_preview(PREVIEW, [rig_s, rig_c])
+        autoweights_probe(built[0][0], built[0][3][0])
 
     rigjson = {
         "_doc": "GENERATED by blender/characters.py - do not edit. Model space of each character in three.js axes "
@@ -1401,8 +2126,8 @@ def main():
         "gripTiltDeg": GRIP_TILT_DEG,
         "armDownDeg": ARM_DOWN_DEG,
     }
-    for key, P, J, grips, eye in (("survivor", P_s, J_s, grips_s, eye_s), ("clerk", P_c, J_c, grips_c, eye_c)):
-        rigjson[key] = {
+    for rig, P, J, objs, grips, eye in built:
+        rigjson[P["key"]] = {
             "node": P["obj"],
             "height": round(J["top"], 4),
             "headLength": round(P["head_len"], 4),
@@ -1453,6 +2178,9 @@ def main():
     os.replace(tmp_rig, OUT_RIG)
     print(f"EXPORT {OUT_GLB} bytes={size}")
     print(f"RIG {OUT_RIG}")
+    if PREVIEW:
+        # after the export: the preview moves objects and imports held.glb (removed again); nothing is re-exported
+        render_preview(PREVIEW, [(b[0], b[1]) for b in built], fp_root)
     print("CHARACTERS=OK")
 
 

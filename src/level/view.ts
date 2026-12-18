@@ -18,8 +18,8 @@ import { t } from '../core/strings';
 import type { DoorStateMsg, EntityId, ItemKind, ItemStateMsg, LightMode, LightStateMsg, Vec3 } from '../sim/types';
 import type { DoorDef, LevelLayout, LightDef, SignDef } from './layout';
 import {
-  CELL, DOOR_H, DOOR_W, DOUBLE_W, ELEVATOR_W, FLOORS, PILLAR, WALL_H, WALL_T, WINDOW_H, WINDOW_SILL, WINDOW_W,
-  edgeKey, halfWallBoxes, interactWorld, lightAnchorWorld, pillarVertices, portraitFaceWorld, propLocalBounds, propLocalColBoxes, sideYaw,
+  CELL, DOOR_H, DOOR_W, DOUBLE_W, ELEVATOR_W, FLOORS, PILLAR, POOL_DEPTH, POOL_WATER_Y, WALL_H, WALL_T, WINDOW_H, WINDOW_SILL, WINDOW_W,
+  edgeKey, halfWallBoxes, interactWorld, isBasinZone, lightAnchorWorld, parseColor, pillarVertices, portraitFaceWorld, propLocalBounds, propLocalColBoxes, resolveFloor, sideYaw,
   type SolidBox,
 } from './catalog';
 
@@ -50,12 +50,22 @@ export interface LevelView {
   debugDoorLeaf(id: EntityId): number[] | null;
   /** which scare objects are showing: portrait eyes (prop ids, wide open) and made beds (bed prop ids) (debug / tests) */
   debugScares(): { eyes: string[]; beds: string[] };
-  /** lowest world-space vertex over every visible instance of every level mesh (floor rule; debug / tests) */
-  debugMinY(): { minY: number; mesh: string; checked: number };
-  /** Compile every level material with all render layers visible (CAM_ONLY anomalies included), so raising the
-   *  camcorder later never compiles a shader mid-round; with `scene`, also every shadow-depth variant (one offscreen
-   *  1x1 frame with all instances drawn). Call once after the scene (lights included) is assembled. */
+  /** lowest world-space vertex over every visible instance of every level mesh (floor rule; debug / tests). The pool
+   *  basin pieces (KIT_pool_basin, KIT_pool_side) are below the floor on purpose: counted in `basin`, not in minY. */
+  debugMinY(): { minY: number; mesh: string; checked: number; basin: number };
+  /** Compile every material of the scene (the level's and everything else in it: avatars, monsters, held items) with
+   *  all render layers visible, into an offscreen render target: the game renders into the post chain's targets,
+   *  whose program variant (linear output) differs from the screen's, so compiling for the screen leaves every
+   *  object that was off-screen at prewarm to compile the first time it comes into view. With `scene`, also one
+   *  offscreen 1x1 frame with nothing culled and every shadow map refreshed (shadow-depth variants). Runs by itself
+   *  at the first update() if nobody called it; calling it after the scene (lights included) is assembled is
+   *  better (the cost lands in the loading screen). */
   compile(renderer: THREE.WebGLRenderer, camera: THREE.Camera, scene?: THREE.Object3D): void;
+  /** The level's fixed ambient light (floors.json view.ambient, or the floor's own): render/lights adds it once. */
+  ambient(): { color: number; intensity: number };
+  /** What a hidden player sees from a hide spot's eye: the fraction of rays in a cone (half angles in degrees) around
+   *  the hide yaw that leave the hiding prop's own geometry within maxM (debug / tests; null for an unknown id). */
+  debugHideView(id: EntityId, opts?: { yawDeg?: number; pitchDeg?: number; maxM?: number; n?: number }): { open: number; rays: number; prop: string; fallback: boolean } | null;
 }
 export interface ViewStats {
   batchedMeshes: number; instancedMeshes: number; meshes: number; drawObjects: number; materials: number; instances: number; triangles: number;
@@ -75,19 +85,27 @@ interface MaterialsMod {
 }
 interface FlickerMod { fixtureFlicker(seed: number, mode: LightMode, t: number): number; flickerSeed(id: string): number }
 interface LayersMod { LAYER: { CAM_ONLY: number } }
-const RENDER_MODS = import.meta.glob(['../render/materials.ts', '../render/flicker.ts', '../render/layers.ts'], { eager: true }) as Record<string, unknown>;
+interface WaterRectLike { x0: number; z0: number; x1: number; z1: number }
+interface WaterMod {
+  WaterSurface: new (rect: WaterRectLike, y: number) => { mesh: THREE.Mesh; dispose(): void };
+  setWaterTime(t: number): void;
+}
+const RENDER_MODS = import.meta.glob(['../render/materials.ts', '../render/flicker.ts', '../render/layers.ts', '../render/water.ts'], { eager: true }) as Record<string, unknown>;
 const MATS = RENDER_MODS['../render/materials.ts'] as MaterialsMod | undefined;
 const FLICK = RENDER_MODS['../render/flicker.ts'] as FlickerMod | undefined;
 const CAM_ONLY = (RENDER_MODS['../render/layers.ts'] as LayersMod | undefined)?.LAYER.CAM_ONLY ?? 1;
+/** render/water.ts: the pool's water surface (world-metre ripples, fresnel); the view's own ripple material otherwise */
+const WATER = RENDER_MODS['../render/water.ts'] as WaterMod | undefined;
 let materialsInited = false;
 
 interface ViewCfg {
   doorSwingS: number; ajarRad: number; hideAjarRad: number; hideAjarRadPerS: number; doubleDoorAngle: number;
   elevator: { openS: number; holdS: number; closeS: number; needleRad: number; needleRate: number };
   bell: { seconds: number; amp: number; hz: number; tiltRatio: number };
-  ambient: { sky: string; ground: string; intensity: number };
+  ambient: { color: string; intensity: number };
   moonGlass: { color: string; intensity: number };
   fuseGlow: { color: string; intensity: number };
+  water: { color: string; opacity: number; roughness: number; amp: number; freq: number[]; speed: number[] };
   emissiveGain: number;
   signGlowGain: number;
   signs: { pxPerM: number; dpr: number; atlas: number };
@@ -115,7 +133,10 @@ interface Piece {
   box: THREE.Box3;
 }
 
-const ANIMATED_CHILDREN = new Set(['PROP_wardrobe_door', 'PROP_locker_door', 'KIT_elevator_leaf_L', 'KIT_elevator_leaf_R', 'KIT_elevator_needle']);
+/** Child nodes the view moves: elevator leaves and needle, and the door of every hide prop (PROP_<kind>_door ajar while
+ *  occupied: wardrobe, locker, suite wardrobe). */
+const ANIMATED_CHILDREN = new Set(['KIT_elevator_leaf_L', 'KIT_elevator_leaf_R', 'KIT_elevator_needle',
+  ...Object.values(PROPS.props as Record<string, { node: string; hide?: unknown }>).filter((p) => p.hide).map((p) => `${p.node}_door`)]);
 
 /** Plain Float32 copy of an attribute (de-quantised, de-interleaved): every BatchedMesh part must share layouts. */
 function floatAttr(a: THREE.BufferAttribute | THREE.InterleavedBufferAttribute): THREE.BufferAttribute {
@@ -234,6 +255,15 @@ function kitFallback(name: string): Piece {
     case 'KIT_wall_doorway': return fallbackPiece(name, [{ slot: 'M_wall', boxes: wall('doorway') }], hingeAnchors(DOOR_W, 'doorway'));
     case 'KIT_wall_double': return fallbackPiece(name, [{ slot: 'M_wall', boxes: wall('double') }], hingeAnchors(DOUBLE_W, 'double'));
     case 'KIT_wall_exit': return fallbackPiece(name, [{ slot: 'M_wall', boxes: wall('exit') }], hingeAnchors(DOOR_W, 'exit'));
+    case 'KIT_wall_stairs': return fallbackPiece(name, [{ slot: 'M_wall', boxes: wall('doorway') }], hingeAnchors(DOOR_W, 'stairs'));
+    case 'KIT_pool_basin': return fallbackPiece(name, [
+      { slot: 'M_pool_tile', boxes: [[-hx, -POOL_DEPTH - 0.02, -hx, hx, -POOL_DEPTH, hx]] },
+      { slot: 'M_pool_water', boxes: [[-hx, POOL_WATER_Y - 0.001, -hx, hx, POOL_WATER_Y, hx]] },
+    ]);
+    case 'KIT_pool_side': return fallbackPiece(name, [
+      { slot: 'M_pool_tile', boxes: [[-hx, -POOL_DEPTH, 0, hx, 0, 0.04]] },
+      { slot: 'M_marble_top', boxes: [[-hx, -0.05, -0.15, hx, 0.02, 0.15]] },
+    ]);
     case 'KIT_wall_arch': return fallbackPiece(name, [{ slot: 'M_wall', boxes: wall('arch') }]);
     case 'KIT_wall_elevator': {
       const p = fallbackPiece(name, [
@@ -246,9 +276,9 @@ function kitFallback(name: string): Piece {
       return p;
     }
     case 'KIT_pillar': return fallbackPiece(name, [{ slot: 'M_wall', boxes: [[-PILLAR / 2, 0, -PILLAR / 2, PILLAR / 2, WALL_H, PILLAR / 2]] }]);
-    case 'KIT_door_leaf': case 'KIT_door_exit_leaf': {
+    case 'KIT_door_leaf': case 'KIT_door_exit_leaf': case 'KIT_door_fire_leaf': {
       const w = DOOR_W - 0.04;
-      return fallbackPiece(name, [{ slot: name === 'KIT_door_exit_leaf' ? 'M_metal_painted' : 'M_wood_dark', boxes: [[0, 0.01, -0.0225, w, 0.01 + DOOR_H - 0.02, 0.0225]] }]);
+      return fallbackPiece(name, [{ slot: name === 'KIT_door_leaf' ? 'M_wood_dark' : 'M_metal_painted', boxes: [[0, 0.01, -0.0225, w, 0.01 + DOOR_H - 0.02, 0.0225]] }]);
     }
     case 'KIT_door_double_leaf': {
       const w = (DOUBLE_W - 0.04) / 2 - 0.005;
@@ -295,6 +325,8 @@ const _m3 = new THREE.Matrix4();
 const _v = new THREE.Vector3();
 const _sphere = new THREE.Sphere();
 const ZERO = new THREE.Matrix4().makeScale(0, 0, 0);
+/** Level parts that go below y = 0 on purpose (the pool basin: nothing walks in it). */
+const BELOW_FLOOR = /^kit:KIT_pool_(basin|side):/;
 
 function poseMatrix(pos: Vec3, yaw: number, out = new THREE.Matrix4()): THREE.Matrix4 {
   return out.makeRotationY(yaw).setPosition(pos.x, pos.y, pos.z);
@@ -352,20 +384,42 @@ function drawSign(ctx: CanvasRenderingContext2D, r: AtlasRect, s: { style: strin
     ctx.fillStyle = g;
     ctx.fillRect(r.x, r.y, r.w, r.h);
   }
-  const bw = Math.max(2, Math.round(Math.min(r.w, r.h) * 0.06));
+  const bw = Math.max(2, Math.round(Math.min(r.w, r.h) * (st.borderFrac ?? 0.06)));
   ctx.strokeStyle = st.border;
   ctx.lineWidth = bw;
   ctx.strokeRect(r.x + bw / 2, r.y + bw / 2, r.w - bw, r.h - bw);
+  // exit signs: a leading or trailing arrow is drawn large in its own square at that end (the walker reads the
+  // direction first), the words beside it
+  let text = s.text;
+  let arrow = '', arrowLeft = true;
+  if (st.arrows) {
+    const m0 = /^([\u2190-\u2193])\s+/.exec(text), m1 = /\s+([\u2190-\u2193])$/.exec(text);
+    if (m0) { arrow = m0[1]; text = text.slice(m0[0].length); } else if (m1) { arrow = m1[1]; arrowLeft = false; text = text.slice(0, text.length - m1[0].length); }
+  }
+  const pad = bw * (st.padFrac ?? 2.2);
+  const box = { x: r.x, w: r.w };
+  if (arrow) {
+    const aw = (r.h - pad) * (st.arrowFrac ?? 1);
+    ctx.font = `${st.weight} ${aw * 0.92}px ${FONTS[st.font]}`;
+    ctx.fillStyle = st.fg;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(arrow, arrowLeft ? r.x + pad / 2 + aw / 2 : r.x + r.w - pad / 2 - aw / 2, r.y + r.h / 2);
+    box.w -= aw;
+    if (arrowLeft) box.x += aw;
+  }
   // text: largest size that fits every line
-  const lines = s.text.split('\n');
-  const pad = bw * 2.2;
-  const availW = r.w - pad * 2, availH = r.h - pad * 2;
-  const lineGap = 1.18;
+  const lines = text.split('\n');
+  const availW = box.w - pad * 2, availH = r.h - pad * 2;
+  const lineGap = st.lineGap ?? 1.18;
+  const track = (px: number): void => { (ctx as CanvasRenderingContext2D & { letterSpacing?: string }).letterSpacing = `${((st.tracking ?? 0) * px).toFixed(2)}px`; };
   let size = availH / (lines.length * lineGap);
   ctx.font = `${st.weight} ${size}px ${FONTS[st.font]}`;
+  track(size);
   const widest = Math.max(1, ...lines.map((l) => ctx.measureText(l).width));
   if (widest > availW) size *= availW / widest;
   ctx.font = `${st.weight} ${size}px ${FONTS[st.font]}`;
+  track(size);
   ctx.fillStyle = st.fg;
   ctx.textBaseline = 'middle';
   const left = st.font === 'mono' || lines.length > 3;
@@ -373,7 +427,7 @@ function drawSign(ctx: CanvasRenderingContext2D, r: AtlasRect, s: { style: strin
   const total = lines.length * size * lineGap;
   lines.forEach((l, i) => {
     const y = r.y + r.h / 2 - total / 2 + (i + 0.5) * size * lineGap;
-    ctx.fillText(l, left ? r.x + pad : r.x + r.w / 2, y);
+    ctx.fillText(l, left ? box.x + pad : box.x + box.w / 2, y);
   });
   // fade + scratches over everything
   ctx.fillStyle = `rgba(235,225,200,${(st.age * 0.28).toFixed(3)})`;
@@ -412,8 +466,8 @@ function packAtlas(jobs: SignJob[], size: number): Map<string, AtlasRect> | null
 // ───────────────────────────── build ─────────────────────────────
 
 /**
- * ctx.ambient (default true): add the level's one very low cold HemisphereLight at build time (never added or removed
- * afterwards). Pass false if render/lights.ts owns the ambient (floors.json view.ambient holds its numbers).
+ * The view adds no light: the fixed ambient is LevelView.ambient() (render/lights.ts LightPool.setAmbient adds it
+ * once per round). ctx.ambient is accepted for old callers and ignored.
  */
 export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE.WebGLRenderer; quality: QualityPreset; onProgress?(f: number): void; ambient?: boolean }): Promise<LevelView> {
   const q = ctx.quality;
@@ -459,7 +513,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     const key = `std|${id}|${ao?.uuid ?? '-'}`;
     let m = matCache.get(key);
     if (m) return m;
-    if (MATS) m = ao ? MATS.getMaterialWithAO(id, q, ao, q.aoStrength) : MATS.getMaterial(id, q);
+    // render/materials when it knows the id; else the floors.json fallback colour (ids still being added in parallel)
+    if (MATS && MATS.materialDef(id)) m = ao ? MATS.getMaterialWithAO(id, q, ao, q.aoStrength) : MATS.getMaterial(id, q);
     else {
       const sm = new THREE.MeshStandardMaterial({ color: FLOORS.fallbackColors[id] ?? FLOORS.fallbackColors.default, roughness: 0.85, metalness: 0 });
       if (ao) { sm.aoMap = ao; sm.aoMap.channel = 1; sm.aoMapIntensity = q.aoStrength; }
@@ -501,7 +556,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   for (const c of layout.cells) if (c.zone !== 'void') { needIds.add(c.wallMat); needIds.add(c.floorMat); needIds.add(c.ceilMat); }
   for (const [slot, id] of Object.entries(FLOORS.kitSlots)) if (!slot.startsWith('_')) needIds.add(id);
   for (const p of layout.props) for (const m of propConfig(p.kind).mats) needIds.add(m);
-  if (MATS) await MATS.preloadMaterials([...needIds].filter(Boolean), q, (f) => progress(0.35 + 0.45 * f));
+  if (MATS) await MATS.preloadMaterials([...needIds].filter((id) => id && MATS.materialDef(id)), q, (f) => progress(0.35 + 0.45 * f));
   progress(0.82);
 
   // ── draw groups ──
@@ -540,10 +595,11 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     else if (r.g.im) { r.g.im.setMatrixAt(r.i, v ? it.m : ZERO); r.g.im.instanceMatrix.needsUpdate = true; }
   };
   /** Place every part of a piece; animated children get their own refs. */
-  const placePiece = (glb: string, pc: Piece, world: THREE.Matrix4, matOf: (slot: string) => THREE.Material, o: { cast?: boolean; dynamic?: boolean; layer?: number } = {}): Map<string, Ref[]> => {
+  const placePiece = (glb: string, pc: Piece, world: THREE.Matrix4, matOf: (slot: string) => THREE.Material, o: { cast?: boolean; dynamic?: boolean; layer?: number; skipSlot?: string } = {}): Map<string, Ref[]> => {
     const refs = new Map<string, Ref[]>();
     for (let k = 0; k < pc.parts.length; k++) {
       const part = pc.parts[k];
+      if (o.skipSlot && part.slot === o.skipSlot) continue;
       const mat = matOf(part.slot);
       const m = part.child ? new THREE.Matrix4().multiplyMatrices(world, pc.childLocal.get(part.child) ?? new THREE.Matrix4()) : world;
       const r = add(`${glb}:${pc.name}:${k}`, part.geo, mat, m, { ...o, dynamic: o.dynamic || !!part.child });
@@ -554,7 +610,31 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     return refs;
   };
 
-  // ── kit: floors, ceilings, half-walls, pillars ──
+  // ── pool water: render/water.ts surfaces over the basin rectangles (below); without that module, the kit piece's
+  //    own water plane with one owned material, a few moving ripples bent into the normal (no textures, no pass) ──
+  const W = VIEW.water;
+  const waterUniforms = { uEsTime: { value: 0 } };
+  let waterMatObj: THREE.MeshStandardMaterial | null = null;
+  const waterMat = (): THREE.MeshStandardMaterial => {
+    if (waterMatObj) return waterMatObj;
+    const m = new THREE.MeshStandardMaterial({ color: new THREE.Color(W.color), roughness: W.roughness, metalness: 0, transparent: true, opacity: W.opacity, depthWrite: false });
+    m.name = 'pool_water';
+    m.onBeforeCompile = (sh) => {
+      sh.uniforms.uEsTime = waterUniforms.uEsTime;
+      sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vEsWorld;').replace('#include <project_vertex>', '#include <project_vertex>\nvec4 esW = vec4( transformed, 1.0 );\n#ifdef USE_BATCHING\nesW = batchingMatrix * esW;\n#endif\nvEsWorld = ( modelMatrix * esW ).xyz;');
+      sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vEsWorld;\nuniform float uEsTime;')
+        .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\nvec2 esP = vEsWorld.xz;\nfloat esA = ${W.amp.toFixed(4)};\nvec2 esD = vec2(sin(esP.x * ${W.freq[0].toFixed(3)} + uEsTime * ${W.speed[0].toFixed(3)}) + sin((esP.x + esP.y) * ${W.freq[1].toFixed(3)} - uEsTime * ${W.speed[1].toFixed(3)}), cos(esP.y * ${W.freq[2].toFixed(3)} - uEsTime * ${W.speed[2].toFixed(3)}) + sin((esP.y - esP.x) * ${W.freq[3].toFixed(3)} + uEsTime * ${W.speed[3].toFixed(3)})) * esA;\nnormal = normalize( normal + ( viewMatrix * vec4( esD.x, 0.0, esD.y, 0.0 ) ).xyz );`);
+    };
+    m.customProgramCacheKey = () => 'es-water-1';
+    ownedMats.add(m);
+    waterMatObj = m;
+    return m;
+  };
+  const zones = resolveFloor(layout.floor).def.zones;
+  const zonePiece = (zone: string | undefined, key: string): string | undefined => (zone ? (zones[zone]?.pieces as Record<string, string> | undefined)?.[key] : undefined);
+  const cellAtXZ = (cx: number, cz: number) => (cx >= 0 && cz >= 0 && cx < layout.w && cz < layout.h ? layout.cells[cz * layout.w + cx] : null);
+
+  // ── kit: floors (pool basins), ceilings, half-walls (pool edges), pillars ──
   const elevatorRefs = new Map<EntityId, ElevatorRt>();
   const doorByEdge = new Map(layout.doors.map((d) => [edgeKey(d.cx, d.cz, d.side), d]));
   const pieceWorld = new Map<string, { world: THREE.Matrix4; pc: Piece }>(); // edgeKey|cx,cz → placed wall piece
@@ -562,19 +642,31 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     if (c.zone === 'void') continue;
     const mats = { wall: c.wallMat, floor: c.floorMat, ceil: c.ceilMat };
     const centre = new THREE.Matrix4().makeTranslation((c.cx + 0.5) * CELL, 0, (c.cz + 0.5) * CELL);
-    const fl = kitPiece('KIT_floor');
-    placePiece('kit', fl, centre, (s) => stdMat(slotId(s, mats), fl.ao), { cast: false });
+    const basin = isBasinZone(c.zone);
+    const fl = kitPiece(basin ? 'KIT_pool_basin' : 'KIT_floor');
+    placePiece('kit', fl, centre, (s) => (s === 'M_pool_water' ? waterMat() : stdMat(slotId(s, mats), fl.ao)), { cast: false, skipSlot: basin && WATER ? 'M_pool_water' : undefined });
     const ce = kitPiece('KIT_ceiling');
     placePiece('kit', ce, centre, (s) => stdMat(slotId(s, mats), ce.ao), { cast: false });
     for (let s = 0; s < 4; s++) {
       const k = c.edges[s];
-      if (k === 'open') continue;
+      const f = [[0, -1], [1, 0], [0, 1], [-1, 0]][s];
+      const nbCell = cellAtXZ(c.cx + f[0], c.cz + f[1]);
+      if (k === 'open') {
+        if (basin && !(nbCell && isBasinZone(nbCell.zone))) {
+          // the basin's side wall going down from the deck, owned by the basin cell (+Z into the pool)
+          const ps = kitPiece('KIT_pool_side');
+          const pw = poseMatrix({ x: (c.cx + 0.5) * CELL + f[0] * CELL / 2, y: 0, z: (c.cz + 0.5) * CELL + f[1] * CELL / 2 }, sideYaw(s as 0 | 1 | 2 | 3));
+          placePiece('kit', ps, pw, (sl) => stdMat(slotId(sl, mats), ps.ao), { cast: false });
+        }
+        continue;
+      }
       const door = doorByEdge.get(edgeKey(c.cx, c.cz, s as 0 | 1 | 2 | 3));
-      const name = k === 'wall' ? 'KIT_wall' : k === 'window' ? 'KIT_wall_window' : k === 'damaged' ? 'KIT_wall_damaged'
+      let name = k === 'wall' ? 'KIT_wall' : k === 'window' ? 'KIT_wall_window' : k === 'damaged' ? 'KIT_wall_damaged'
         : k === 'elevator' ? 'KIT_wall_elevator' : k === 'arch' ? 'KIT_wall_arch' : k === 'exit' ? 'KIT_wall_exit'
           : door && door.kind === 'double' ? 'KIT_wall_double' : 'KIT_wall_doorway';
+      // an opening that touches a zone with its own piece (the stairwell door) uses it, from both sides
+      if (k === 'doorway' || k === 'exit') name = zonePiece(c.zone, k) ?? zonePiece(nbCell?.zone, k) ?? name;
       const pc = kitPiece(name);
-      const f = [[0, -1], [1, 0], [0, 1], [-1, 0]][s];
       const mx = (c.cx + 0.5) * CELL + f[0] * CELL / 2, mz = (c.cz + 0.5) * CELL + f[1] * CELL / 2;
       const world = poseMatrix({ x: mx, y: 0, z: mz }, sideYaw(s as 0 | 1 | 2 | 3));
       const refs = placePiece('kit', pc, world, (sl) => stdMat(slotId(sl, mats), pc.ao), { dynamic: false });
@@ -608,7 +700,9 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     const placed = pieceWorld.get(`${edgeKey(d.cx, d.cz, d.side)}|${d.cx},${d.cz}`);
     if (!placed || !['doorway', 'exit'].includes(cell.edges[d.side])) continue;
     const tag = placed.pc.name === 'KIT_wall_double' ? 'double' : placed.pc.name === 'KIT_wall_exit' ? 'exit' : 'doorway';
-    const leafName = d.kind === 'double' ? 'KIT_door_double_leaf' : d.kind === 'exit' ? 'KIT_door_exit_leaf' : 'KIT_door_leaf';
+    const [ldx, ldz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][d.side];
+    const leafName = zonePiece(cell.zone, 'leaf') ?? zonePiece(cellAtXZ(d.cx + ldx, d.cz + ldz)?.zone, 'leaf')
+      ?? (d.kind === 'double' ? 'KIT_door_double_leaf' : d.kind === 'exit' ? 'KIT_door_exit_leaf' : 'KIT_door_leaf');
     const leafPc = kitPiece(leafName);
     const findAnchor = (side: 'L' | 'R'): THREE.Matrix4 | null => {
       for (const [n, m] of placed.pc.anchors) if (n.startsWith(`ANCHOR_hinge_${side}`)) return m;
@@ -853,6 +947,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       bedGeos.set(kind, g);
       return g;
     };
+    const madeUpRooms = new Set((resolveFloor(layout.floor).def.params.madeUp ?? []).map((n) => `room:${n}`));
     const anomAt = (kind: string, p: Vec3, r: number): EntityId | null => layout.anomalies.find((a) => a.kind === kind && Math.hypot(a.pos.x - p.x, a.pos.z - p.z) < r && Math.abs(a.pos.y - p.y) < r)?.id ?? null;
     for (const p of layout.props) {
       if (p.kind === 'portrait') {
@@ -865,8 +960,10 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
         }
         eyes.push({ propId: p.id, anomId, refs, pos: face, yaw: p.yaw, until: -1, state: -1 });
       } else if (p.kind.startsWith('bed')) {
-        const r = add(`anom:bed:${p.kind}`, bedGeo(p.kind), bedMat, poseMatrix(p.pos, p.yaw), { cast: false, visible: false });
-        madeBeds.push({ propId: p.id, anomId: anomAt('made_bed', p.pos, 0.05), refs: [r], shown: false });
+        // made up from the start in the floor's madeUp rooms (the finale's 214)
+        const shown = madeUpRooms.has(p.room);
+        const r = add(`anom:bed:${p.kind}`, bedGeo(p.kind), bedMat, poseMatrix(p.pos, p.yaw), { cast: false, visible: shown });
+        madeBeds.push({ propId: p.id, anomId: anomAt('made_bed', p.pos, 0.05), refs: [r], shown });
       }
     }
     for (const a of layout.anomalies) {
@@ -973,17 +1070,13 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   };
 
   // every material actually used has its maps bound before anything compiles (no late program variants)
-  const late = [...usedIds].filter((id) => !needIds.has(id)).sort();
+  const late = [...usedIds].filter((id) => !needIds.has(id) && MATS?.materialDef(id)).sort();
   if (MATS && late.length) await MATS.preloadMaterials(late, q);
 
   // ── assemble scene graph ──
   const root = new THREE.Group();
   root.name = `level:${layout.floor}:${layout.seed}`;
-  if (ctx.ambient !== false) {
-    const amb = new THREE.HemisphereLight(new THREE.Color(VIEW.ambient.sky), new THREE.Color(VIEW.ambient.ground), VIEW.ambient.intensity);
-    amb.name = 'level:ambient';
-    root.add(amb);
-  }
+  const ambientDef = (FLOORS.floors[layout.floor]?.ambient ?? VIEW.ambient) as { color: string; intensity: number };
   const cull = { dist: Infinity };
   // Own shadow-depth material per caster mesh: three copies each caster's map onto the depth material it uses, and
   // a SHARED one is re-programmed whenever casters of different kinds alternate, so its program variant would depend
@@ -1046,6 +1139,28 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     }
   }
   for (const m of signMeshes) root.add(m);
+  // pool water: one render/water.ts surface per run of basin cells along X, runs of equal span merged along Z (a
+  // rectangular basin is one surface; its ripples are in world metres, so they cross cell edges without a seam)
+  const waters: Array<{ mesh: THREE.Mesh; dispose(): void }> = [];
+  if (WATER) {
+    const runs: Array<{ x0: number; x1: number; z0: number; z1: number }> = [];
+    for (let cz = 0; cz < layout.h; cz++) {
+      for (let cx = 0; cx < layout.w; cx++) {
+        if (!isBasinZone(layout.cells[cz * layout.w + cx].zone)) continue;
+        let ex = cx;
+        while (ex + 1 < layout.w && isBasinZone(layout.cells[cz * layout.w + ex + 1].zone)) ex++;
+        const up = runs.find((r) => r.x0 === cx && r.x1 === ex + 1 && r.z1 === cz);
+        if (up) up.z1 = cz + 1; else runs.push({ x0: cx, x1: ex + 1, z0: cz, z1: cz + 1 });
+        cx = ex;
+      }
+    }
+    for (const r of runs) {
+      const ws = new WATER.WaterSurface({ x0: r.x0 * CELL, z0: r.z0 * CELL, x1: r.x1 * CELL, z1: r.z1 * CELL }, POOL_WATER_Y);
+      ws.mesh.name = `water:${r.x0},${r.z0}`;
+      waters.push(ws);
+      root.add(ws.mesh);
+    }
+  }
   if (plaqueMesh) { plaqueJobs.forEach((_, i) => updatePlaque(i)); root.add(plaqueMesh); }
   const proxies = new THREE.Group();
   proxies.name = 'level:proxies';
@@ -1115,11 +1230,21 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     else cull.dist = (fog as THREE.Fog).far + VIEW.cull.marginM;
   };
 
+  let compiled = false;
   const view: LevelView = {
     root,
     update(dt, time, camera) {
       lastTime = time;
+      waterUniforms.uEsTime.value = time;
+      if (waters.length) WATER!.setWaterTime(time);
       updateCull();
+      if (!compiled) {
+        // nobody compiled the round's programs yet: do it now, once, in the scene the view is in
+        let sc: THREE.Object3D | null = root;
+        while (sc && !(sc as THREE.Scene).isScene) sc = sc.parent;
+        if (sc) view.compile(ctx.renderer, camera, sc);
+        else compiled = true;
+      }
       // doors
       for (const rt of doors.values()) {
         if (rt.angle === rt.target) continue;
@@ -1250,6 +1375,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       for (const m of signMeshes) m.geometry.dispose();
       plaqueMesh?.geometry.dispose();
       plaqueMesh?.dispose();
+      for (const w of waters) w.dispose();
       for (const m of ownedMats) m.dispose();
       for (const m of depthMats) m.dispose();
       atlas.dispose();
@@ -1257,35 +1383,69 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       root.removeFromParent();
     },
     compile(renderer, camera, scene) {
+      compiled = true;
       const mask = camera.layers.mask;
       camera.layers.enableAll();
-      renderer.compile(scene ?? root, camera);
-      camera.layers.mask = mask;
-      if (!scene) return;
-      // Shadow-depth programs compile on a caster's first shadow render, and culling delays that until the caster
-      // enters a shadow frustum: one offscreen frame with every mesh and every instance drawn (no culling) and every
-      // shadow map refreshed.
-      const dist = cull.dist;
-      cull.dist = Infinity;
-      const meshes: THREE.Object3D[] = [...bms, ...ims, ...signMeshes, ...(plaqueMesh ? [plaqueMesh] : [])];
-      const keep = meshes.map((o) => o.frustumCulled);
-      for (const o of meshes) o.frustumCulled = false;
-      for (const bm of bms) bm.perObjectFrustumCulled = false;
-      const refresh = (): void => scene.traverse((o) => {
-        const l = o as THREE.Light & { shadow?: THREE.LightShadow };
-        if (l.isLight && l.castShadow && l.shadow) l.shadow.needsUpdate = true;
-      });
-      refresh();
+      // A render target, not the screen: the post chain renders the scene into targets, and three picks the program
+      // variant by target (outputColorSpace linear there, sRGB on the screen). Compiling for the screen left every
+      // object off-screen at prewarm (the entrance chain, the monster) to compile when it first came into view.
       const rt = new THREE.WebGLRenderTarget(1, 1);
       const prev = renderer.getRenderTarget();
       renderer.setRenderTarget(rt);
-      renderer.render(scene, camera);
-      renderer.setRenderTarget(prev);
-      rt.dispose();
-      meshes.forEach((o, i) => { o.frustumCulled = keep[i]; });
-      for (const bm of bms) bm.perObjectFrustumCulled = true;
-      cull.dist = dist;
-      refresh();
+      try {
+        renderer.compile(scene ?? root, camera);
+        if (!scene) return;
+        // Shadow-depth programs compile on a caster's first shadow render, and culling delays that until the caster
+        // enters a shadow frustum: one offscreen frame with every mesh of the scene and every instance drawn (no
+        // culling, all layers) and every shadow map refreshed.
+        const dist = cull.dist;
+        cull.dist = Infinity;
+        const keep: Array<[THREE.Object3D, boolean]> = [];
+        scene.traverse((o) => {
+          const m = o as THREE.Mesh;
+          if (m.isMesh || (o as THREE.Points).isPoints || (o as THREE.Line).isLine || (o as THREE.Sprite).isSprite) { keep.push([o, o.frustumCulled]); o.frustumCulled = false; }
+        });
+        for (const bm of bms) bm.perObjectFrustumCulled = false;
+        const refresh = (): void => scene.traverse((o) => {
+          const l = o as THREE.Light & { shadow?: THREE.LightShadow };
+          if (l.isLight && l.castShadow && l.shadow) l.shadow.needsUpdate = true;
+        });
+        refresh();
+        renderer.render(scene, camera);
+        for (const [o, f] of keep) o.frustumCulled = f;
+        for (const bm of bms) bm.perObjectFrustumCulled = true;
+        cull.dist = dist;
+        refresh();
+      } finally {
+        renderer.setRenderTarget(prev);
+        rt.dispose();
+        camera.layers.mask = mask;
+      }
+    },
+    ambient() { return { color: parseColor(ambientDef.color), intensity: ambientDef.intensity }; },
+    debugHideView(id, o = {}) {
+      const h = layout.hideSpots.find((x) => x.id === id);
+      const prop = h && propById.get(h.propId);
+      if (!h || !prop) return null;
+      const pc = propPiece(prop.kind);
+      const world = poseMatrix(prop.pos, prop.yaw);
+      const meshes = pc.parts.map((p) => { const m = new THREE.Mesh(p.geo, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide })); m.matrixAutoUpdate = false; m.matrix.copy(p.child ? new THREE.Matrix4().multiplyMatrices(world, pc.childLocal.get(p.child) ?? new THREE.Matrix4()) : world); m.updateMatrixWorld(true); return m; });
+      const yawDeg = o.yawDeg ?? 20, pitchDeg = o.pitchDeg ?? 10, maxM = o.maxM ?? 1.5, n = o.n ?? 9;
+      const ray = new THREE.Raycaster();
+      ray.far = maxM;
+      const eye = new THREE.Vector3(h.eye.x, h.eye.y, h.eye.z);
+      let open = 0, rays = 0;
+      for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+        const yw = h.yaw + THREE.MathUtils.degToRad(yawDeg * (2 * i / (n - 1) - 1));
+        const pt = THREE.MathUtils.degToRad(pitchDeg * (2 * j / (n - 1) - 1));
+        // camera yaw convention: 0 looks toward -Z
+        const dir = new THREE.Vector3(-Math.sin(yw) * Math.cos(pt), Math.sin(pt), -Math.cos(yw) * Math.cos(pt));
+        ray.set(eye, dir);
+        rays++;
+        if (!ray.intersectObjects(meshes, false).length) open++;
+      }
+      for (const m of meshes) (m.material as THREE.Material).dispose();
+      return { open: open / rays, rays, prop: prop.kind, fallback: pc.fallback };
     },
     debugDoorLeaf(id: EntityId): number[] | null {
       const rt = doors.get(id);
@@ -1300,11 +1460,12 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       };
     },
     debugMinY() {
-      let minY = Infinity, mesh = '', checked = 0;
+      let minY = Infinity, mesh = '', checked = 0, basin = 0;
       for (const g of groups.values()) {
         for (const it of g.insts) {
           if (!it.visible) continue;
           const pos = g.parts.get(it.part)!.attributes.position;
+          if (BELOW_FLOOR.test(it.part)) { basin += pos.count; continue; }
           for (let i = 0; i < pos.count; i++) {
             _v.fromBufferAttribute(pos, i).applyMatrix4(it.m);
             checked++;
@@ -1316,7 +1477,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
         const pos = m.geometry.attributes.position;
         for (let i = 0; i < pos.count; i++) { checked++; if (pos.getY(i) < minY) { minY = pos.getY(i); mesh = m.name; } }
       }
-      return { minY, mesh, checked };
+      for (const w of waters) basin += w.mesh.geometry.attributes.position.count;
+      return { minY, mesh, checked, basin };
     },
     stats() {
       let instances = 0, triangles = 0;
@@ -1326,10 +1488,11 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
         for (const it of g.insts) { instances++; triangles += g.parts.get(it.part)!.attributes.position.count / 3; }
       }
       for (const m of signMeshes) { triangles += m.geometry.attributes.position.count / 3; mats.add((m.material as THREE.Material).uuid); }
+      for (const w of waters) { triangles += (w.mesh.geometry.index?.count ?? w.mesh.geometry.attributes.position.count) / 3; mats.add((w.mesh.material as THREE.Material).uuid); }
       if (plaqueMesh) { instances += plaqueMesh.count; triangles += 2 * plaqueMesh.count; mats.add((plaqueMesh.material as THREE.Material).uuid); }
       const instanced = ims.length + (plaqueMesh ? 1 : 0);
       return {
-        batchedMeshes: bms.length, instancedMeshes: instanced, meshes: signMeshes.length, drawObjects: bms.length + instanced + signMeshes.length,
+        batchedMeshes: bms.length, instancedMeshes: instanced, meshes: signMeshes.length + waters.length, drawObjects: bms.length + instanced + signMeshes.length + waters.length,
         materials: mats.size, instances, triangles: Math.round(triangles), cullDistance: cull.dist, fallbackNodes: [...new Set(fallbackNodes)].sort(),
       };
     },

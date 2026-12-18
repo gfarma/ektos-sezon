@@ -80,6 +80,14 @@ export class DepthAOEffect extends Effect {
     this.camera = camera;
   }
 
+  /** EffectComposer.setMainCamera / EffectPass.mainCamera reach every effect: follow the new camera, no rebuild. */
+  override set mainCamera(camera: THREE.Camera) {
+    if ((camera as THREE.PerspectiveCamera).isPerspectiveCamera) this.camera = camera as THREE.PerspectiveCamera;
+  }
+
+  /** The camera the AO reconstructs view positions with. */
+  get viewCamera(): THREE.PerspectiveCamera { return this.camera; }
+
   override setSize(_width: number, height: number): void {
     this.height = height;
   }

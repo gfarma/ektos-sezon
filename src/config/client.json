@@ -111,7 +111,9 @@
     "breathRelease": "breath_release",
     "catchSting": "catch_sting",
     "downed": "body_fall",
-    "note": "pickup"
+    "note": "pickup",
+    "ability": "cam_on",
+    "abilityDenied": "flash_click"
   },
   "scareSounds": {
     "bell_ring": "bell",
@@ -308,7 +310,14 @@
     "exponent": 1.6,
     "noLosFactor": 0.4,
     "riseLerp": 6,
-    "fallLerp": 1.5
+    "fallLerp": 1.5,
+    "disguisedQuietAi": [
+      "dormant",
+      "patrol",
+      "investigate",
+      "search"
+    ],
+    "_disguisedDoc": "A monster wearing a survivor's look (MonsterSnap.disguise: the Guest in 214) does not distort the image while its AI state is one of disguisedQuietAi: one person too many in the group must not give itself away by the screen; when it hunts, it does."
   },
   "fluoBuzz": {
     "radiusM": 7,
@@ -361,5 +370,43 @@
       "cloth",
       "cloth"
     ]
+  },
+  "hunter": {
+    "_doc": "Hunt mode, the monster player (BRIEF 11, SPEC M3). eyeBelowTopM: the camera sits this far under the top of the monster's head (monsters.json height). gaitSpeed: which monsters.json speed.* each gait uses (x hunt.speedMult; the Sim validates against speed.chase). bobScale: head bob relative to a survivor's. historyS/reconcileM/reconcileS: the host's body position is compared with every predicted position of the last historyS; farther than reconcileM for reconcileS = the prediction snaps to the host. aimRayM: ability aim ray length. ownHumVolume: the monster's own breath loop heard from inside (x monsterAudio.humVolume). lookDirs: at the round start the monster player looks down the longest free line among this many directions. chestFrac: the grab hint's line of sight goes to a survivor's chest at this fraction of tuning player.height (the host decides the real catch).",
+    "eyeBelowTopM": 0.15,
+    "gaitSpeed": {
+      "sneak": "stalk",
+      "walk": "investigate",
+      "run": "chase"
+    },
+    "bobScale": 0.6,
+    "historyS": 0.5,
+    "reconcileM": 0.9,
+    "reconcileS": 0.4,
+    "aimRayM": 30,
+    "ownHumVolume": 0.35,
+    "lookDirs": 16,
+    "chestFrac": 0.7
+  },
+  "reel": {
+    "_doc": "Debrief highlight reel (BRIEF 8, SPEC M4). hz: the client's own replay log (used when RoundResult.reel is absent). maxClips: how many of RoundResult.clips play (best first, only clips the frames cover). leadS/tailS: seconds shown before t0 / after t1 of each clip. gapS: black between clips. loop: start again after the last clip. canvasMinW/canvasMaxW: the reel canvas width range in CSS px (height from aspect, the camcorder aspect the Sim scores with); maxDpr: device pixel ratio cap of that canvas. maxGapS: frames farther apart are not interpolated. padS: seconds of the client's own log kept around each clip (>= leadS and tailS).",
+    "hz": 10,
+    "maxClips": 5,
+    "leadS": 0.5,
+    "tailS": 0.5,
+    "gapS": 0.35,
+    "loop": true,
+    "canvasMaxW": 960,
+    "maxGapS": 0.5,
+    "aspect": 1.7778,
+    "padS": 1,
+    "canvasMinW": 320,
+    "maxDpr": 2
+  },
+  "wetPrints": {
+    "_doc": "The Lady at the Pool's footprints arrive as GameEvent scare kind <kind> (pos already under the foot, params yaw/side): drawn on render's DecalPool (look <look>, decal kind <decal> in render.json decals), never through view.playScare.",
+    "kind": "wet_print",
+    "look": "wet",
+    "decal": "wet_foot"
   }
 }

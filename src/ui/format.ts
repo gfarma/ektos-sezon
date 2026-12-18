@@ -11,7 +11,13 @@ export function tapeCounter(seconds: number): string {
   return `${Math.floor(s / 3600)}:${pad2(Math.floor(s / 60) % 60)}:${pad2(s % 60)}`;
 }
 
-/** M:SS for short durations (debrief time alive). */
+/** MM:SS, both padded (the reel caption's tape time: "02:14"). */
+export function clockMS(seconds: number): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  return `${pad2(Math.floor(s / 60))}:${pad2(s % 60)}`;
+}
+
+/** M:SS for short durations (the debrief writes every time, clip moments and time alive alike, as clockMS). */
 export function minSec(seconds: number): string {
   const s = Math.max(0, Math.round(Number.isFinite(seconds) ? seconds : 0));
   return `${Math.floor(s / 60)}:${pad2(s % 60)}`;

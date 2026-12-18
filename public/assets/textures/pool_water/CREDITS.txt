@@ -1,0 +1,13 @@
+asset: generated:ripples
+page: tools/fetch_textures.mjs
+download: generated:ripples
+author: EKTOS SEZON (procedural, tools/fetch_textures.mjs)
+licence: CC0 1.0 Universal (public domain; original procedural texture of this project)
+date: 2026-12-13
+materials: pool_water
+maps: normal
+process: {"ripples":{"seed":7,"waves":40,"kMin":2,"kMax":16,"power":1.6,"slope":0.3}}
+generator: ripples v1 {"waves":40}
+hash: 0370d04e5fb5bd62
+file: normal.ktx2 689333
+file: normal_512.ktx2 174559

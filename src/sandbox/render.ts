@@ -9,6 +9,10 @@
 //   fb=0..1 (flashlight battery)   gamma=<g>   view=corridor|monster|catch   label=0   camonly=0 (hide CAM_ONLY objects)
 //   plant=world (planted violation: CAM_ONLY objects moved to WORLD)
 //   tuning: tm=agx|aces  exp=<exposure>  shadow=vsm  ao=0|1  vol=0|1
+//   wave 2: view=rings (hunter + noise rings through walls; rt=<ring clock>)  view=decals (wet footprints, drips, a
+//   CAM_ONLY handprint; da=<decal age s>)  view=hands (facing the wall with the CAM_ONLY handprints)  view=water (pool room: water in the basin)  amb=<ambient intensity>
+//   play=1 (camcorder PLAYBACK look; pt=<s since the clip cue>)  reel=view|chain|canvas (the highlight-reel paths:
+//   retarget this chain / a second chain / a second canvas, rendering a second scene through a second camera)
 // window.__RS exposes the state and measurement hooks for Playwright.
 import * as THREE from 'three';
 import { KIT, QUALITY, type QualityId, type QualityPreset } from '../core/config';
@@ -17,6 +21,9 @@ import type { LightMode } from '../sim/types';
 import { createRenderContext, detectQualityDetailed, qualityIdOf, rendererName } from '../render/renderer';
 import { PostChain, type FlashKind } from '../render/post';
 import { LightPool, type FixtureLike } from '../render/lights';
+import { NoiseRings } from '../render/noiseRings';
+import { DecalPool } from '../render/decals';
+import { WaterSurface, setWaterTime, updateWater } from '../render/water';
 import { Atmosphere } from '../render/atmosphere';
 import { LAYER, setLayer, cameraModeOf } from '../render/layers';
 import { fixtureFlicker, flickerSeed } from '../render/flicker';
@@ -99,7 +106,7 @@ function std(o: THREE.MeshStandardMaterialParameters): THREE.MeshStandardMateria
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x000000);
-scene.add(new THREE.HemisphereLight(0x1c2230, 0x080604, 0.035));
+// (the ambient fill is the LightPool's own hemisphere light: pool.setAmbient below)
 
 const corridor = new THREE.Group();
 scene.add(corridor);
@@ -221,6 +228,54 @@ for (const o of camOnly) setLayer(o, planted ? LAYER.WORLD : LAYER.CAM_ONLY);
 const showCamOnly = flag('camonly', true);
 for (const o of camOnly) o.visible = showCamOnly;
 
+// Indoor pool room (wave 2, view=water / the reel's second scene): tiled deck around a sunken basin with water.
+// Built by a function so the reel test can build a second copy in a second scene.
+const POOL = { x: 14, z: -8, w: 4.0, d: 6.0, depth: 1.6, waterY: -0.28, room: [9.0, 11.0] };
+function buildPoolRoom(target: THREE.Object3D): { fixtures: FixtureLike[]; water: WaterSurface } {
+  const g = new THREE.Group();
+  g.name = 'poolRoom';
+  target.add(g);
+  const tile = canvasTex(256, 21, (c, r, n) => {
+    c.fillStyle = '#8fa3a4'; c.fillRect(0, 0, n, n);
+    c.strokeStyle = 'rgba(30,40,40,0.55)'; c.lineWidth = 3;
+    for (let i = 0; i <= n; i += n / 8) { c.beginPath(); c.moveTo(i, 0); c.lineTo(i, n); c.stroke(); c.beginPath(); c.moveTo(0, i); c.lineTo(n, i); c.stroke(); }
+    stains(c, r, n, 10, 'rgba(40,50,30,0.3)');
+    noise(c, r, n, 14);
+  }, [4, 4]);
+  const tileMat = std({ map: tile, roughness: 0.35 });
+  const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number, rx = 0, ry = 0): THREE.Mesh => {
+    const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.rotation.set(rx, ry, 0); m.receiveShadow = true; m.castShadow = true; g.add(m); return m;
+  };
+  const [RW, RD] = POOL.room;
+  const x0 = POOL.x - POOL.w / 2, x1 = POOL.x + POOL.w / 2, z0 = POOL.z - POOL.d / 2, z1 = POOL.z + POOL.d / 2;
+  const rx0 = POOL.x - RW / 2, rx1 = POOL.x + RW / 2, rz0 = POOL.z - RD / 2, rz1 = POOL.z + RD / 2;
+  // deck: four slabs around the basin opening (y = 0)
+  const slab = (ax: number, bx: number, az: number, bz: number): void => { add(new THREE.PlaneGeometry(bx - ax, bz - az), tileMat, (ax + bx) / 2, 0, (az + bz) / 2, -Math.PI / 2).castShadow = false; };
+  slab(rx0, rx1, rz0, z0); slab(rx0, rx1, z1, rz1); slab(rx0, x0, z0, z1); slab(x1, rx1, z0, z1);
+  // basin: floor and four inner walls (below y = 0 on purpose: level geometry, nothing walks in it)
+  add(new THREE.PlaneGeometry(POOL.w, POOL.d), tileMat, POOL.x, -POOL.depth, POOL.z, -Math.PI / 2).castShadow = false;
+  add(new THREE.PlaneGeometry(POOL.w, POOL.depth), tileMat, POOL.x, -POOL.depth / 2, z0, 0, 0);
+  add(new THREE.PlaneGeometry(POOL.w, POOL.depth), tileMat, POOL.x, -POOL.depth / 2, z1, 0, Math.PI);
+  add(new THREE.PlaneGeometry(POOL.d, POOL.depth), tileMat, x0, -POOL.depth / 2, POOL.z, 0, Math.PI / 2);
+  add(new THREE.PlaneGeometry(POOL.d, POOL.depth), tileMat, x1, -POOL.depth / 2, POOL.z, 0, -Math.PI / 2);
+  // room walls + ceiling
+  const wallMat = std({ color: 0x6f7f80, roughness: 0.6 });
+  add(new THREE.PlaneGeometry(RW, WALL_H), wallMat, POOL.x, WALL_H / 2, rz0, 0, 0);
+  add(new THREE.PlaneGeometry(RW, WALL_H), wallMat, POOL.x, WALL_H / 2, rz1, 0, Math.PI);
+  add(new THREE.PlaneGeometry(RD, WALL_H), wallMat, rx0, WALL_H / 2, POOL.z, 0, Math.PI / 2);
+  add(new THREE.PlaneGeometry(RD, WALL_H), wallMat, rx1, WALL_H / 2, POOL.z, 0, -Math.PI / 2);
+  add(new THREE.PlaneGeometry(RW, RD), std({ color: 0x55595a }), POOL.x, WALL_H, POOL.z, Math.PI / 2).castShadow = false;
+  // a ladder rail at the basin edge (a caster above the water)
+  const rail = std({ color: 0x9aa0a4, roughness: 0.25, metalness: 0.9 });
+  for (const dx of [-0.25, 0.25]) add(new THREE.CylinderGeometry(0.02, 0.02, 1.0, 10), rail, x1 - 0.6 + dx, 0.5, z0 + 0.05);
+  const water = new WaterSurface({ x0, z0, x1, z1 }, POOL.waterY);
+  g.add(water.mesh);
+  const fixtures: FixtureLike[] = [{ id: 'light:pool', pos: { x: POOL.x - 2.5, y: WALL_H - 0.12, z: POOL.z + 3.2 }, color: 0xcfe2ff, intensity: 6, range: 7, mode: 'flicker', kind: 'fluo' }];
+  return { fixtures, water };
+}
+const poolRoom = buildPoolRoom(scene);
+const poolView = { pos: new THREE.Vector3(POOL.x - 1.2, 1.62, POOL.z + 4.2), look: new THREE.Vector3(POOL.x + 0.2, -0.3, POOL.z - 0.5) };
+
 // ───────────────────────────── render stack ─────────────────────────────
 
 const qParam = params.get('q') ?? 'medium';
@@ -237,6 +292,15 @@ function placeCamera(): void {
   if (view === 'catch') {
     camera.position.set(MON.x + 0.03, 1.84, MON.z + 0.68); // lifted to the face: the catch close-up
     camera.lookAt(MON.x, 1.92, MON.z);
+  } else if (view === 'water') {
+    camera.position.copy(poolView.pos);
+    camera.lookAt(poolView.look);
+  } else if (view === 'decals') {
+    camera.position.set(0.25, 1.62, 1.2);
+    camera.lookAt(0.0, 0.0, -3.4);
+  } else if (view === 'hands') {
+    camera.position.set(-0.6, 1.55, -2.9);
+    camera.lookAt(HALF, 1.35, -4.0);
   } else if (view === 'monster' || hunter) {
     camera.position.set(MON.x + 0.05, 1.95, MON.z + 0.3); // the monster's own eyes, looking back up the corridor
     camera.lookAt(0.2, 1.3, 1.5);
@@ -256,7 +320,8 @@ if (view === 'catch') {
   const head = camera.worldToLocal(new THREE.Vector3(MON.x, 1.8, MON.z)); // beam under the face: classic under-lighting
   pool.local.attachTo(camera, o, { x: head.x - o.x, y: head.y - o.y, z: head.z - o.z });
 }
-pool.setFixtures(fixtures);
+pool.setFixtures([...fixtures, ...poolRoom.fixtures]);
+pool.setAmbient(0x1c2230, num('amb', 0.035), 0x080604); // was the sandbox's own HemisphereLight
 const atmo = new Atmosphere(scene, rc.quality);
 atmo.setSpotlights(pool.local.light, pool.ir);
 atmo.setFixtures(fixtures);
@@ -274,6 +339,32 @@ scene.add(survivor);
 pool.remote(0).attachTo(survivor, { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 });
 pool.remote(0).setOn(hunter);
 
+// Hunt mode noise rings (only the hunter camera renders LAYER.HUNTER_ONLY): one in the corridor, one behind each side
+// wall, loud / normal / quiet; staggered births so one frame shows three ages.
+const rings = new NoiseRings();
+scene.add(rings.mesh);
+function addSandboxNoises(): void {
+  const t = rings.now;
+  rings.update(0, t - 0.9); rings.add({ x: 3.6, y: 0, z: -2.6 }, 20, 'door_slam'); // behind the right wall (pool room side)
+  rings.update(0, t - 0.5); rings.add({ x: 0.3, y: 0, z: -1.2 }, 5.5, 'step_walk'); // in the corridor
+  rings.update(0, t - 0.2); rings.add({ x: -3.2, y: 0, z: 0.2 }, 14, 'step_run'); // behind the left wall
+  rings.update(0, t);
+}
+if (view === 'rings') addSandboxNoises();
+
+// Wet footprints / drips (WORLD: everyone sees them) and an anomaly handprint pool (CAM_ONLY).
+const wet = new DecalPool('wet');
+const hands = new DecalPool('grime', { layer: LAYER.CAM_ONLY, capacity: 8 });
+scene.add(wet.mesh, hands.mesh);
+if (view === 'decals' || view === 'hands') {
+  for (let i = 0; i < 10; i++) wet.addStep('wet_foot', 0.15 + Math.sin(i * 0.7) * 0.08, 0, -0.6 - i * 0.62, Math.PI + Math.sin(i * 0.5) * 0.12, i % 2 === 0);
+  wet.add('wet_drip', { x: -0.55, y: 0, z: -2.3 }, { x: 0, y: 0, z: -1 });
+  wet.add('wet_smear', { x: 0.55, y: 0, z: -4.4 }, { x: 0.3, y: 0, z: -1 });
+  hands.add('hand', { x: HALF, y: 1.35, z: -3.7 }, { x: 0, y: 1, z: 0 }, { x: -1, y: 0, z: 0 });
+  hands.add('hand', { x: HALF, y: 1.5, z: -4.05 }, { x: 0, y: 1, z: 0.25 }, { x: -1, y: 0, z: 0 }, true);
+}
+
+const playback = flag('play', false);
 const state = {
   cam: flag('cam', false), nv: flag('nv', true), bat: num('bat', 1),
   prox: num('prox', 0), hunter, downed: flag('downed', false),
@@ -297,6 +388,7 @@ function applyState(): void {
 }
 applyState();
 post.settle();
+if (playback) { post.setPlayback(true); post.playbackCue(undefined, num('pt', 0)); }
 const flashKind = params.get('flash') as FlashKind | null;
 function fireFlash(): void {
   if (!flashKind) return;
@@ -304,6 +396,49 @@ function fireFlash(): void {
   post.flash(flashKind, dur, dur * (1 - num('ft', 1))); // ft = fraction of the flash still to come
 }
 fireFlash();
+
+// ── highlight-reel paths: a SECOND scene (another pool room with its own LightPool) through a SECOND camera.
+const reelMode = params.get('reel');
+const reelScene = new THREE.Scene();
+reelScene.background = new THREE.Color(0x000000);
+const reelRoom = buildPoolRoom(reelScene);
+const reelCam = new THREE.PerspectiveCamera(62, 1, 0.05, 60);
+reelCam.position.copy(poolView.pos).add(new THREE.Vector3(1.6, 0, 0.3));
+reelCam.lookAt(poolView.look);
+reelScene.add(reelCam);
+const reelPool = new LightPool(reelScene, rc.quality);
+reelPool.attachToCamera(reelCam);
+reelPool.setFixtures(reelRoom.fixtures);
+reelPool.setAmbient(0x1c2230, num('amb', 0.035), 0x080604);
+reelPool.local.setOn(true);
+reelPool.setIR(true);
+let reelPost: PostChain | null = null;
+let reelRc: ReturnType<typeof createRenderContext> | null = null;
+if (reelMode === 'chain') reelPost = new PostChain(rc, reelScene, reelCam);
+if (reelMode === 'canvas') {
+  const panel = document.createElement('div');
+  panel.id = 'reel';
+  Object.assign(panel.style, { position: 'fixed', right: '12px', top: '12px', width: '480px', height: '270px', border: '2px solid #333', zIndex: '5' });
+  document.body.appendChild(panel);
+  reelRc = createRenderContext(panel, rc.quality);
+  reelPost = new PostChain(reelRc, reelScene, reelCam);
+}
+for (const rp of reelPost ? [reelPost] : []) {
+  rp.setCamcorder({ on: true, battery: 0.9, nightVision: true });
+  rp.setPlayback(true);
+  rp.playbackCue(undefined, num('pt', 0));
+}
+let reelOnMain = reelMode === 'view' || reelMode === 'chain';
+function fitAspect(): void {
+  camera.aspect = rc.width / rc.height;
+  camera.updateProjectionMatrix();
+  const r = reelRc ?? rc;
+  reelCam.aspect = r.width / r.height;
+  reelCam.updateProjectionMatrix();
+}
+fitAspect();
+rc.onChange(fitAspect);
+reelRc?.onChange(fitAspect);
 
 const gpu = rendererName(rc.renderer);
 const qid = (): string => qualityIdOf(rc.quality) ?? `${qParam}*`;
@@ -345,8 +480,15 @@ function frame(): void {
   for (const t of tubes) t.mat.emissiveIntensity = 5.5 * fixtureFlicker(t.seed, t.f.mode, time);
   pool.update(dt, camera.position, time);
   atmo.update(dt, camera, state.fl, time);
-  if (frozen) post.setTime(time);
-  post.render(dt);
+  rings.update(dt, params.has('rt') ? num('rt', 0) : undefined);
+  wet.update(dt, params.has('da') ? num('da', 0) : undefined);
+  hands.update(dt, params.has('da') ? num('da', 0) : undefined);
+  if (frozen) setWaterTime(time); else updateWater(dt);
+  if (reelMode) reelPool.update(dt, reelCam.position, time);
+  if (frozen) { post.setTime(time); reelPost?.setTime(time); }
+  if (reelMode === 'chain' && reelOnMain) reelPost!.render(dt);
+  else post.render(dt);
+  if (reelMode === 'canvas') reelPost!.render(dt);
   if (sampler?.sync) {
     const gl = rc.renderer.getContext();
     gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
@@ -376,6 +518,16 @@ function frame(): void {
 }
 
 const prewarmPrograms = post.prewarm();
+// The reel paths compile their programs once, here: a second chain or a retargeted chain prewarms the reel scene too
+// (a second canvas is a second WebGL context with its own program cache).
+let reelPrewarm: number | null = reelPost ? reelPost.prewarm() : null;
+if (reelMode === 'view') {
+  post.setView(reelScene, reelCam);
+  post.setCamcorder({ on: true, battery: 0.9, nightVision: true });
+  reelPrewarm = post.prewarm();
+  post.setPlayback(true);
+  post.playbackCue(undefined, num('pt', 0));
+}
 rc.renderer.setAnimationLoop(frame);
 let detected: unknown = null;
 if (qParam === 'auto') {
@@ -388,11 +540,42 @@ window.__RS = {
   gpu,
   quality: qid,
   prewarmPrograms,
+  reelPrewarm,
+  reel: () => ({ mode: reelMode, onMain: reelOnMain, programs: reelRc ? reelRc.renderer.info.programs?.length ?? 0 : null, playback: (reelPost ?? post).isPlayback }),
+  /** reel=chain|view: switch the main canvas between the round view and the reel. */
+  showReel: (on: boolean) => {
+    reelOnMain = on;
+    if (reelMode === 'view') {
+      if (on) post.setView(reelScene, reelCam); else post.setView(scene, camera);
+      post.setCamcorder({ on: on || state.cam, battery: on ? 0.9 : state.bat, nightVision: on || state.nv });
+      post.setPlayback(on);
+    }
+  },
+  cue: () => (reelPost ?? post).playbackCue(),
+  rings: () => ({ live: rings.live, visible: rings.mesh.visible, layers: rings.mesh.layers.mask }),
+  addNoise: (x: number, z: number, r: number, kind?: string) => rings.add({ x, y: 0, z }, r, kind),
+  decals: () => ({ wet: wet.live, hands: hands.live, wetCount: wet.mesh.count }),
+  addStep: (x: number, z: number, yaw: number, left: boolean) => wet.addStep('wet_foot', x, 0, z, yaw, left),
   frames: () => frames,
   programs: () => rc.renderer.info.programs?.length ?? 0,
   info: () => ({ ...rc.renderer.info.render, programs: rc.renderer.info.programs?.length ?? 0, geometries: rc.renderer.info.memory.geometries, textures: rc.renderer.info.memory.textures }),
   drawingBuffer: () => { const v = new THREE.Vector2(); rc.renderer.getDrawingBufferSize(v); return { w: v.x, h: v.y, css: { w: rc.width, h: rc.height } }; },
   lights: () => pool.lights().length,
+  ambient: () => ({ intensity: pool.ambient.intensity, sky: pool.ambient.color.getHexString(), ground: pool.ambient.groundColor.getHexString() }),
+  minFloorY: () => {
+    // lowest vertex of the rings / decals in world space (nothing under the floor; the basin water is exempt)
+    const out: Record<string, number> = {};
+    const v = new THREE.Vector3();
+    const m = new THREE.Matrix4();
+    const pos = wet.mesh.geometry.attributes.position;
+    let minY = Infinity;
+    for (let i = 0; i < wet.mesh.count; i++) {
+      wet.mesh.getMatrixAt(i, m);
+      for (let k = 0; k < pos.count; k++) { v.fromBufferAttribute(pos, k).applyMatrix4(m); minY = Math.min(minY, v.y); }
+    }
+    out.wetDecals = minY;
+    return out;
+  },
   cookieStats: () => {
     const img = pool.local.light.map?.image as HTMLCanvasElement | undefined;
     if (!img || !(img instanceof HTMLCanvasElement)) return null;

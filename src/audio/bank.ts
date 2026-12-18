@@ -14,6 +14,10 @@ export interface VariantSpec { file: string; offset?: number; duration?: number;
 /** Build N new variants at load by summing random hits of the entry (e.g. a knock = 2..4 single wood hits). */
 export interface ComposeSpec { variants: number; count: [number, number]; gapS: [number, number]; gainJitterDb: number }
 
+/** Build N variants at load by layering other ids' processed buffers (e.g. power_down = a recorded breaker clunk + a
+ *  synthesized hum winding down). Layers must be plain entries (not mix entries themselves). */
+export interface MixSpec { variants: number; layers: Array<{ id: string; atS?: number; gainDb?: number }> }
+
 export interface SoundEntryRaw {
   files?: Array<string | VariantSpec>;
   synth?: string;
@@ -34,6 +38,7 @@ export interface SoundEntryRaw {
   noDuck?: boolean;
   normalize?: boolean;
   compose?: ComposeSpec;
+  mix?: MixSpec;
   note?: string;
 }
 
@@ -56,6 +61,7 @@ export interface SoundEntry {
   noDuck: boolean;
   normalize: boolean;
   compose: ComposeSpec | null;
+  mix: MixSpec | null;
 }
 
 export type SoundDefaults = Required<Pick<SoundEntryRaw, 'volume' | 'bus' | 'ref' | 'max' | 'rolloff' | 'rate' | 'model' | 'priority'>>;
@@ -97,6 +103,7 @@ export function resolveEntry(id: string, raw: SoundEntryRaw, d: SoundDefaults): 
     noDuck: raw.noDuck ?? false,
     normalize: raw.normalize ?? true,
     compose: raw.compose ?? null,
+    mix: raw.mix ?? null,
   };
 }
 
@@ -119,7 +126,19 @@ export function validateBank(json: BankJson, files?: Set<string>): string[] {
     if (id.startsWith('_')) continue;
     if (!/^[a-z0-9_]+$/.test(id)) errs.push(`${id}: id must be [a-z0-9_]`);
     const e = resolveEntry(id, raw, d);
-    if (e.variants.length === 0 && !e.synth && !e.bed) errs.push(`${id}: no files and no synth`);
+    if (e.variants.length === 0 && !e.synth && !e.bed && !e.mix) errs.push(`${id}: no files and no synth`);
+    if (e.mix) {
+      const m = e.mix;
+      if (e.variants.length > 0 || e.synth || e.bed) errs.push(`${id}: a mix entry is built from its layers only (no files, synth or bed)`);
+      if (!(m.variants >= 1) || !Array.isArray(m.layers) || m.layers.length === 0) errs.push(`${id}: mix needs variants >= 1 and at least one layer`);
+      for (const l of m.layers ?? []) {
+        const t = json.sounds[l.id];
+        if (!t) errs.push(`${id}: mix layer '${l.id}' is not in the bank`);
+        else if (t.mix) errs.push(`${id}: mix layer '${l.id}' is itself a mix`);
+        else if (t.loop) errs.push(`${id}: mix layer '${l.id}' loops`);
+        if ((l.atS ?? 0) < 0) errs.push(`${id}: mix layer '${l.id}' atS < 0`);
+      }
+    }
     if (e.bed !== null) {
       if (e.variants.length > 0 || e.synth) errs.push(`${id}: a bed is built by Ambience; only an override replaces it (no files, no synth)`);
       if (!e.loop) errs.push(`${id}: a bed must loop`);
@@ -175,6 +194,21 @@ export function resolveVariants(entry: SoundEntry, manifest: OverrideManifest | 
     }
   }
   return { variants: entry.variants, overridden: false, urls: entry.variants.map((v) => baseDir + v.file) };
+}
+
+/** After decoding: an override whose every file failed falls back to the entry's built-in variants (a typo in the
+ *  manifest or a broken file must not silence a sound; the failure stays visible in stats().failedFiles and a warning). */
+export function settleOverride(entry: SoundEntry, r: ResolvedVariants, decodedOk: (url: string) => boolean, baseDir: string, overrideDir: string): ResolvedVariants {
+  if (!r.overridden || r.urls.some(decodedOk)) return r;
+  return resolveVariants(entry, null, baseDir, overrideDir);
+}
+
+/** How the engine builds an entry at load. An override replaces the entry as it is: its files play whole (no compose
+ *  into multi-hit variants, no mix of layers); without an override, a mix entry is layered from other ids and a compose
+ *  entry assembles hits from its files. */
+export function buildRecipe(entry: SoundEntry, overridden: boolean): { fromFiles: boolean; compose: boolean; mix: boolean } {
+  const mix = entry.mix !== null && !overridden;
+  return { fromFiles: !mix, compose: entry.compose !== null && !overridden, mix };
 }
 
 /** Ids of the manifest that exist in the bank (sorted), and unknown ids (a typo in the manifest must be visible). */

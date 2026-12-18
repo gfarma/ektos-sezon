@@ -22,6 +22,10 @@ export interface LevelView {
   interactables(): Interactable[];
   playScare(kind: string, id?: EntityId, params?: Record<string, number | string>): void;
   dispose(): void;
+  /** real view only: compile every level program at load (all layers, shadow variants) */
+  compile?(renderer: THREE.WebGLRenderer, camera: THREE.Camera, scene?: THREE.Object3D): void;
+  /** real view only: the level's fixed ambient fill (LightPool.setAmbient adds it once per round) */
+  ambient?(): { color: number; intensity: number };
 }
 export type BuildLevelView = (layout: LevelLayout, ctx: { renderer: THREE.WebGLRenderer; quality: QualityPreset; onProgress?(f: number): void }) => Promise<LevelView>;
 

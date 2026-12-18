@@ -8,6 +8,8 @@ import { collect, es, sleep, waitReady } from './helpers';
 const Q = 'net=local&quality=low&nomonster=1';
 
 test('4-player co-op over local transport', async ({ context }, info) => {
+  // 4 pages each building and rendering the level on one iGPU: the harness budget, not a criterion (all numbers below are)
+  test.setTimeout(480_000);
   const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[coop] ${type}: ${description}`); };
   const host = await context.newPage();
   const logs = [collect(host, 'host ')];
@@ -23,7 +25,14 @@ test('4-player co-op over local transport', async ({ context }, info) => {
     await p.goto(`/?${Q}&autostart=join&code=${code}&name=Bot${i}`);
     pages.push(p);
   }
-  for (const p of pages) await waitReady(p);
+  // every page in the round; on a timeout, what each page shows (screen, lobby as it sees it) is printed
+  const ready = await Promise.all(pages.map((p) => waitReady(p, 120_000).then(() => true, () => false)));
+  if (!ready.every(Boolean)) {
+    const st = await Promise.all(pages.map((p) => es(p, `({ screen: ES.screen(), ui: window.__app.ui.screen, lastError: ES.lastError(), lobby: (ES.lobby()?.players ?? []).map((x) => x.id + (x.ready ? ':R' : ':-') + (x.connected ? '' : '(dc)')).join(',') })`).catch((e) => String(e))));
+    note('not ready', JSON.stringify(st));
+    for (const l of logs) for (const e of [...l.errors, ...l.warnings].slice(0, 10)) console.log('  ' + e);
+  }
+  expect(ready, 'every page reaches the round').toEqual(pages.map(() => true));
   await sleep(1500);
 
   // ── same level everywhere

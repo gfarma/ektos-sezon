@@ -8,9 +8,14 @@
 //    (perMonster -> one per monsters.json kind, roomVariant -> '.room' too, exits, obj.exit.open, obj.shot.done)
 //  - shot texts and params agree: every {placeholder} is a param the shot provides, and a rolled 'dist' is told to
 //    the player (the Sim refuses footage from farther away, so a text without {dist} hides the rule)
+//  - hunt mode: every ability a monster may use (monsters.json hunt.abilities + hunt.json alwaysAllowed/extraAbilities)
+//    has a hunt.json abilities entry (cooldownS > 0, announce all|hunter) and a function in src/sim/hunt.ts ABILITIES
+//  - objectives.json floors pools: floor ids exist in floors.json, pool exit/shot keys exist, exit item kinds are
+//    ItemKinds (src/sim/types.ts), a zone shot has a text per zone (zoneVariant), monsterFilter names real brains /
+//    visibleTo values
 import { readFileSync } from 'node:fs';
 
-export const name = 'sim config references (brains, director finders/effects, shot finders, objective strings)';
+export const name = 'sim config references (brains, director finders/effects, shot finders, objective strings, hunt abilities, floor pools)';
 const PHASES = ['build_up', 'peak', 'relax'];
 
 function tableKeys(src, constName) {
@@ -19,7 +24,12 @@ function tableKeys(src, constName) {
   return [...m[1].matchAll(/^\s{2}(\w+):/gm)].map((x) => x[1]);
 }
 
-export function check({ monsters, director, objectives, strings, brainsSrc, directorSrc, objectiveSrc }) {
+function unionMembers(src, typeName) {
+  const m = src.match(new RegExp(`export type ${typeName} =([^;]+);`));
+  return m ? [...m[1].matchAll(/'([a-z0-9_]+)'/g)].map((x) => x[1]) : null;
+}
+
+export function check({ monsters, director, objectives, strings, brainsSrc, directorSrc, objectiveSrc, hunt, huntSrc, floors, typesSrc }) {
   const v = [];
   let checked = 0;
   const brains = tableKeys(brainsSrc, 'BRAINS');
@@ -65,7 +75,64 @@ export function check({ monsters, director, objectives, strings, brainsSrc, dire
       }
     }
   }
+  // zone shots: one text per zone
+  for (const [k, s] of Object.entries(objectives.shots)) {
+    if (!s.zoneVariant) continue;
+    for (const z of s.zones ?? []) { checked++; need.add(`${s.textKey}.${z}`); if (typeof strings[`${s.textKey}.${z}`] !== 'string') v.push(`objectives.el.json: missing '${s.textKey}.${z}' (shot ${k} zone ${z})`); }
+    if (!(s.zones ?? []).length) v.push(`objectives.json shot ${k}: zoneVariant without zones`);
+  }
   for (const key of [...need].sort()) { checked++; if (typeof strings[key] !== 'string') v.push(`objectives.el.json: missing '${key}'`); }
+
+  // hunt mode abilities
+  if (hunt && huntSrc) {
+    const fns = tableKeys(huntSrc, 'ABILITIES');
+    if (!fns || !fns.length) v.push('could not read table ABILITIES from src/sim/hunt.ts');
+    else {
+      for (const kind of kinds) {
+        const ids = new Set([...(hunt.alwaysAllowed ?? []), ...(monsters[kind].hunt?.abilities ?? []), ...((hunt.extraAbilities ?? {})[kind] ?? [])]);
+        for (const id of [...ids].sort()) {
+          checked++;
+          const c = hunt.abilities[id];
+          if (!c) { v.push(`hunt: ${kind} ability '${id}' has no hunt.json abilities entry`); continue; }
+          if (!fns.includes(id)) v.push(`hunt: ${kind} ability '${id}' has no function in src/sim/hunt.ts ABILITIES`);
+          if (!(c.cooldownS > 0)) v.push(`hunt.json abilities.${id}.cooldownS must be > 0`);
+          if (c.announce !== 'all' && c.announce !== 'hunter') v.push(`hunt.json abilities.${id}.announce '${c.announce}'`);
+        }
+      }
+      for (const k of Object.keys(hunt.extraAbilities ?? {})) { checked++; if (!kinds.includes(k)) v.push(`hunt.json extraAbilities: unknown monster '${k}'`); }
+    }
+  }
+  // floor pools
+  if (objectives.floors && floors) {
+    const floorIds = Object.keys(floors.floors ?? {});
+    const itemKinds = typesSrc ? unionMembers(typesSrc, 'ItemKind') : null;
+    const exitKinds = typesSrc ? unionMembers(typesSrc, 'ExitKind') : null;
+    const shotKinds = typesSrc ? unionMembers(typesSrc, 'ShotKind') : null;
+    for (const [f, pool] of Object.entries(objectives.floors)) {
+      checked++;
+      if (!floorIds.includes(f)) v.push(`objectives.json floors.${f}: not a floor of floors.json`);
+      for (const k of Object.keys(pool.exits ?? {})) { checked++; if (!objectives.exits[k]) v.push(`objectives.json floors.${f}.exits: unknown exit '${k}'`); }
+      for (const k of Object.keys(pool.shots ?? {})) { checked++; if (!objectives.shots[k]) v.push(`objectives.json floors.${f}.shots: unknown shot '${k}'`); }
+      for (const k of Object.keys(pool.rooms ?? {})) { checked++; if (!objectives.shots[k]) v.push(`objectives.json floors.${f}.rooms: unknown shot '${k}'`); }
+      if (!Object.values(pool.exits ?? {}).some((w) => w > 0)) v.push(`objectives.json floors.${f}: no exit with weight > 0`);
+    }
+    for (const [k, e] of Object.entries(objectives.exits)) {
+      checked++;
+      if (exitKinds && !exitKinds.includes(k)) v.push(`objectives.json exits.${k}: not an ExitKind of types.ts`);
+      if (!Array.isArray(e.items) || !e.items.length) { v.push(`objectives.json exits.${k}: no items`); continue; }
+      for (const it of e.items) if (itemKinds && !itemKinds.includes(it.kind)) v.push(`objectives.json exits.${k}: item kind '${it.kind}' is not an ItemKind`);
+    }
+    for (const k of Object.keys(objectives.shots)) { checked++; if (shotKinds && !shotKinds.includes(k)) v.push(`objectives.json shots.${k}: not a ShotKind of types.ts`); }
+    const brainsOk = brains;
+    const vis = [...new Set(kinds.map((k) => monsters[k].visibleTo))];
+    for (const [k, s] of Object.entries(objectives.shots)) {
+      const f = s.monsterFilter;
+      if (!f) continue;
+      checked++;
+      for (const b of f.brain ?? []) if (!brainsOk.includes(b)) v.push(`objectives.json shots.${k}.monsterFilter.brain '${b}' is not a registered brain`);
+      for (const b of f.visibleTo ?? []) if (!vis.includes(b)) v.push(`objectives.json shots.${k}.monsterFilter.visibleTo '${b}' matches no monster`);
+    }
+  }
   return { checked, violations: v };
 }
 
@@ -76,6 +143,8 @@ function load() {
     strings: j('src/config/strings/objectives.el.json'),
     brainsSrc: readFileSync('src/sim/ai/brains.ts', 'utf8'), directorSrc: readFileSync('src/sim/director/director.ts', 'utf8'),
     objectiveSrc: readFileSync('src/sim/objective.ts', 'utf8'),
+    hunt: j('src/config/hunt.json'), huntSrc: readFileSync('src/sim/hunt.ts', 'utf8'),
+    floors: j('src/config/floors.json'), typesSrc: readFileSync('src/sim/types.ts', 'utf8'),
   };
 }
 
@@ -89,9 +158,16 @@ export function selftest() {
   delete strings['obj.shot.monster_close.clerk'];
   strings['obj.shot.anomaly'] = 'planted text without the distance';
   strings['obj.shot.bell_ringing'] = 'planted {nope}';
-  const r = check({ ...d, monsters, strings });
+  delete strings['obj.shot.zone_video.pool'];
+  monsters.pool_lady.hunt = { ...monsters.pool_lady.hunt, abilities: [...monsters.pool_lady.hunt.abilities, 'planted_ability'] };
+  const objectives = JSON.parse(JSON.stringify(d.objectives));
+  objectives.floors.lobby.shots.planted_shot = 1;
+  objectives.exits.fuses.items = [{ kind: 'planted_item', count: 1, spare: 0 }];
+  const r = check({ ...d, monsters, strings, objectives });
   // The planted violations must be the ones reported (not a parse failure that would hide them).
   const ok = r.violations.some((x) => x.includes('planted_brain')) && r.violations.some((x) => x.includes("missing 'obj.shot.monster_close.clerk'"))
-    && r.violations.some((x) => x.includes('obj.shot.anomaly:') && x.includes('{dist}')) && r.violations.some((x) => x.includes('{nope}'));
+    && r.violations.some((x) => x.includes('obj.shot.anomaly:') && x.includes('{dist}')) && r.violations.some((x) => x.includes('{nope}'))
+    && r.violations.some((x) => x.includes("'planted_ability' has no hunt.json")) && r.violations.some((x) => x.includes('obj.shot.zone_video.pool'))
+    && r.violations.some((x) => x.includes("unknown shot 'planted_shot'")) && r.violations.some((x) => x.includes("'planted_item' is not an ItemKind"));
   return ok ? r : { checked: r.checked, violations: [] };
 }

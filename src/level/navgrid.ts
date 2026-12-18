@@ -68,6 +68,8 @@ export class NavGrid implements INavGrid {
   private gen = 0;
   private readonly heap = new Heap();
   private walkList: Int32Array | null = null;
+  /** walkable cells reachable from the players' spawn with the current locks (randomPoint default), lazily rebuilt */
+  private openList: Int32Array | null = null;
   /** expansions of the last findPath (debug / budget) */
   lastExpanded = 0;
 
@@ -101,6 +103,7 @@ export class NavGrid implements INavGrid {
   setDoorState(id: EntityId, open: boolean, locked: boolean): void {
     const i = this.doorIdx.get(id);
     if (i === undefined) return;
+    if ((this.doorLocked[i] === 1) !== locked) this.openList = null;
     this.doorOpen[i] = open ? 1 : 0;
     this.doorLocked[i] = locked ? 1 : 0;
   }
@@ -154,13 +157,21 @@ export class NavGrid implements INavGrid {
     return { zone: c.zone, room: c.room };
   }
 
-  randomPoint(rng: Rng, filter?: (p: Vec3, zone: string, room: string) => boolean): Vec3 {
+  /** A random walkable point (not in a doorway). By default only where the players can walk from their spawn with the
+   *  doors as they are locked now (no point inside a locked room, nor outside the locked exit); includeLocked = any. */
+  randomPoint(rng: Rng, filter?: (p: Vec3, zone: string, room: string) => boolean, opts: { includeLocked?: boolean } = {}): Vec3 {
     if (!this.walkList) {
       const out: number[] = [];
       for (let i = 0; i < this.raster.block.length; i++) if (this.raster.isFree(i) && this.raster.gate[i] < 0) out.push(i);
       this.walkList = Int32Array.from(out);
     }
-    const list = this.walkList;
+    if (!opts.includeLocked && !this.openList) {
+      const sp = this.layout.spawn.players[0];
+      const seen = sp ? this.reachable(sp, false) : null;
+      const out = seen ? Array.from(this.walkList).filter((i) => seen[i] === 1) : [];
+      this.openList = out.length ? Int32Array.from(out) : this.walkList;
+    }
+    const list = opts.includeLocked ? this.walkList : this.openList!;
     const at = (i: number): { p: Vec3; zone: string; room: string } => {
       const c = this.raster.centre(i);
       const cell = this.layout.cells[this.raster.cellOf[i]];

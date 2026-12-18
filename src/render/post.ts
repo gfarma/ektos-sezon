@@ -11,8 +11,22 @@
 //   GradeEffect (downed, flashes, vignette, then in display space: brightness gamma → grain) → sRGB encode by the
 //   EffectMaterial
 //
-// Every state change (camcorder, proximity, hunter, downed, flash, brightness) is a UNIFORM: no recompiles while
-// playing. Only setQuality() rebuilds the EffectPass (bloom/AO on or off).
+// Every state change (camcorder, proximity, hunter, downed, flash, brightness, playback) is a UNIFORM: no recompiles
+// while playing. Only setQuality() rebuilds the EffectPass (bloom/AO on or off).
+//
+// Highlight reel (M4): PLAYBACK. The camcorder look as a tape played back: setCamcorder({ on: true, ... }) +
+// setPlayback(true), then playbackCue() at the start of every clip (tracking lines roll in and settle in
+// render.json post.playback.trackingS). PLAY text and the timestamp burn-in are the UI's. A PostChain renders ONE
+// scene through ONE camera to the canvas of its RenderContext; for the reel either
+//   - retarget the round's chain: post.setView(reelScene, reelCamera) (no new render targets, no post-effect
+//     compile: the merged pass is retargeted, not rebuilt; the reel scene's own materials compile unless prewarmed), or
+//   - build a second chain: new PostChain(rc, reelScene, reelCamera) on the same RenderContext (own targets, the
+//     same programs: nothing compiles if the reel scene has the round's light set; render only one chain per frame),
+//   - or, for a separate canvas, a second RenderContext (createRenderContext(panel, quality)) with its own chain:
+//     a second WebGL context, so the level's geometry and textures upload again (memory x2): avoid unless needed.
+// The reel scene needs the round's light set (its own LightPool) and fog (an Atmosphere): programs are keyed on both,
+// so a reel scene without them compiles every material again. Call prewarm() once per chain and per setView target
+// (measured in the sandbox: a retargeted chain prewarmed only for the reel scene compiled 5 programs on the way back).
 // The camera's layers follow the visual mode (eye / camcorder / hunter) — set here so they can never disagree.
 // PostChain OWNS the camera layers during a round: switch modes with setCamcorder() / setHunterVision(), not with
 // layers.setCameraMode(). render() checks the mask every frame: a layer change made elsewhere is reported once
@@ -54,8 +68,8 @@ function approach(cur: number, target: number, maxStep: number): number {
 export class PostChain {
   readonly composer: EffectComposer;
   private readonly rc: RenderContext;
-  private readonly scene: THREE.Scene;
-  private readonly camera: THREE.PerspectiveCamera;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
   private readonly renderPass: RenderPass;
   private effectPass: EffectPass | null = null;
 
@@ -85,6 +99,8 @@ export class PostChain {
     catch: { rem: 0, dur: 1 }, scare: { rem: 0, dur: 1 }, static: { rem: 0, dur: 1 },
   };
   private camToggle = { rem: 0, dur: 1 };
+  private playback = false;
+  private tracking = { rem: 0, dur: 1 };
   private time = 0;
   private appliedMode: CameraMode | null = null;
   private warnedLayers = false;
@@ -107,7 +123,7 @@ export class PostChain {
     const shared = { time: this.uTime, glitch: this.uGlitch, bandCfg: this.uBandCfg };
     this.signal = new SignalEffect(shared);
     this.hunterFx = new HunterVisionEffect();
-    this.camFx = new CamcorderEffect(this.uTime);
+    this.camFx = new CamcorderEffect(this.uTime, this.uBandCfg);
     this.proxFx = new MonsterProximityEffect(shared);
     this.grade = new GradeEffect(this.uTime);
     this.toneFx = new ToneMappingEffect({ mode: toneMappingMode() });
@@ -207,6 +223,45 @@ export class PostChain {
     this.downedTarget = on ? 1 : 0;
   }
 
+  /**
+   * Highlight-reel playback look (with the camcorder on): softer, washed, head-switching noise at the bottom.
+   * Turning it on also cues the tracking lines (see playbackCue).
+   */
+  setPlayback(on: boolean): void {
+    if (on && !this.playback) this.playbackCue();
+    this.playback = on;
+    if (!on) this.tracking.rem = 0;
+  }
+
+  get isPlayback(): boolean { return this.playback; }
+
+  /**
+   * Clip start during playback: tracking lines and tape tear that settle over `seconds` (default render.json
+   * post.playback.trackingS). `elapsedS` starts it part-way (deterministic captures).
+   */
+  playbackCue(seconds: number = P.playback.trackingS, elapsedS = 0): void {
+    const s = Math.max(1e-3, seconds);
+    this.tracking = { rem: Math.max(0, s - elapsedS), dur: s };
+  }
+
+  /**
+   * Render another scene / camera with this chain (e.g. the highlight reel on the round's chain). The new camera's
+   * layers are owned from now on (written for the current mode); the old camera is left as it is.
+   */
+  setView(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
+    if (scene === this.scene && camera === this.camera) return;
+    this.scene = scene;
+    this.camera = camera;
+    // setMainScene/setMainCamera reach every pass and effect (RenderPass, EffectPass: camera near/far uniforms,
+    // DepthAOEffect: its camera). Nothing is rebuilt: rebuilding the EffectPass disposed its programs and compiled
+    // them again (measured: 4 programs / 8 shaders per switch on Medium, a 41 ms frame).
+    this.composer.setMainScene(scene);
+    this.composer.setMainCamera(camera);
+    this.appliedMode = null;
+    this.warnedLayers = false;
+    this.applyCameraMode();
+  }
+
   /** Start a flash envelope of `seconds`. `elapsedS` (optional) starts it part-way (deterministic captures). */
   flash(kind: FlashKind, seconds: number, elapsedS = 0): void {
     const s = Math.max(1e-3, seconds);
@@ -228,18 +283,22 @@ export class PostChain {
   settle(): void { this.downed = this.downedTarget; }
 
   /**
-   * Compile every program the round can need (each camera mode with its layer set) so the first camcorder raise or
-   * mode change does not hitch. Returns renderer.info.programs.length afterwards.
+   * Compile every program the round can need so nothing compiles mid-round (SPEC acceptance: programs flat after the
+   * first seconds). Call once after everything that will ever be drawn is in the scene (level, avatars, monsters,
+   * viewmodel, rings, decals) and every light exists. Returns renderer.info.programs.length afterwards.
+   *   1. one frame per camera mode (eye / camcorder / hunter): the post programs and what each mode sees;
+   *   2. renderer.compile() WITH a linear render target bound: the game draws the scene into the composer's HalfFloat
+   *      target, and three keys programs on the output colour space, so compile() against the canvas built sRGB
+   *      variants the game never uses (measured: M_trousers and metal_rust compiled again mid-walk);
+   *   3. one offscreen 1x1 frame with every object visible, unculled and on every layer, and every shadow map
+   *      refreshed: shadow-depth programs (skinned / double-sided / batched / instanced casters) only compile when a
+   *      caster is actually drawn into a shadow map (measured: a skinned depth program compiled when a character first
+   *      entered the flashlight's shadow frustum).
    */
   prewarm(): number {
     const cam = this.cam;
     const hunter = this.hunter;
-    // Shadow depth materials compile on the first shadow-map render; dark lights skip theirs (autoUpdate off), so
-    // ask every shadow-casting light for one update now.
-    this.scene.traverse((o) => {
-      const l = o as THREE.Light & { shadow?: THREE.LightShadow };
-      if (l.isLight && l.castShadow && l.shadow) l.shadow.needsUpdate = true;
-    });
+    this.refreshShadows();
     for (const m of ['eye', 'camcorder', 'hunter'] as const) {
       this.hunter = m === 'hunter';
       this.cam = { ...cam, on: m === 'camcorder' };
@@ -250,10 +309,53 @@ export class PostChain {
     this.cam = cam;
     this.camToggle.rem = 0;
     this.applyCameraMode();
-    // compile() also covers objects that are hidden right now (traverse, not traverseVisible), e.g. a dark
-    // flashlight's cone or items not spawned yet.
-    this.rc.renderer.compile(this.scene, this.camera);
+    this.compileOffscreen();
     return this.rc.renderer.info.programs?.length ?? 0;
+  }
+
+  /** Every shadow-casting light renders its map on the next frame (dark lights skip theirs: autoUpdate is off). */
+  private refreshShadows(): void {
+    this.scene.traverse((o) => {
+      const l = o as THREE.Light & { shadow?: THREE.LightShadow };
+      if (l.isLight && l.castShadow && l.shadow) l.shadow.needsUpdate = true;
+    });
+  }
+
+  /** Steps 2 and 3 of prewarm(); restores every flag it touches. */
+  private compileOffscreen(): void {
+    const r = this.rc.renderer;
+    const prevTarget = r.getRenderTarget();
+    const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
+    const mask = this.camera.layers.mask;
+    interface Saved { o: THREE.Object3D; visible: boolean; culled: boolean; perObject: boolean | null }
+    const saved: Saved[] = [];
+    this.scene.traverse((o) => {
+      if ((o as THREE.Light).isLight) return; // lights are never hidden or shown (SPEC "Lights")
+      const bm = o as THREE.BatchedMesh;
+      saved.push({ o, visible: o.visible, culled: o.frustumCulled, perObject: bm.isBatchedMesh ? bm.perObjectFrustumCulled : null });
+    });
+    try {
+      r.setRenderTarget(rt);
+      r.compile(this.scene, this.camera);
+      for (const s of saved) {
+        s.o.visible = true;
+        s.o.frustumCulled = false;
+        if (s.perObject !== null) (s.o as THREE.BatchedMesh).perObjectFrustumCulled = false;
+      }
+      this.camera.layers.enableAll();
+      this.refreshShadows();
+      r.render(this.scene, this.camera);
+    } finally {
+      for (const s of saved) {
+        s.o.visible = s.visible;
+        s.o.frustumCulled = s.culled;
+        if (s.perObject !== null) (s.o as THREE.BatchedMesh).perObjectFrustumCulled = s.perObject;
+      }
+      this.camera.layers.mask = mask;
+      r.setRenderTarget(prevTarget);
+      rt.dispose();
+      this.refreshShadows(); // the maps now hold the 1x1 frame's casters: redraw them on the first real frame
+    }
   }
 
   /** Sets the camera layers when the derived mode changes (not every call: the client calls setCamcorder per frame). */
@@ -272,6 +374,7 @@ export class PostChain {
     const q = this.quality;
     for (const k of FLASH_KINDS) this.flashes[k].rem = Math.max(0, this.flashes[k].rem - dt);
     this.camToggle.rem = Math.max(0, this.camToggle.rem - dt);
+    this.tracking.rem = Math.max(0, this.tracking.rem - dt);
     this.downed = approach(this.downed, this.downedTarget, P.downed.fadePerS * dt);
     this.uTime.value = this.time;
 
@@ -281,8 +384,11 @@ export class PostChain {
     const eScare = this.envelope(this.flashes.scare, F.scareShape);
     const eToggle = this.envelope(this.camToggle, 1);
 
+    const PB = P.playback;
+    const play = this.playback && !this.hunter;
+    const eTrack = play ? this.envelope(this.tracking, PB.trackingShape) : 0;
     const prox = Math.pow(this.proximity, P.proximity.curve);
-    const glitch = Math.min(1, Math.pow(this.proximity, P.tape.curve) + eCatch * F.catchGlitch);
+    const glitch = Math.min(1, Math.max(Math.pow(this.proximity, P.tape.curve) + eCatch * F.catchGlitch, eTrack * PB.trackingGlitch));
     this.uGlitch.value = glitch;
     // Tracking bands are thin when the monster is far and widen as it closes in (shared by Signal + Proximity).
     this.uBandCfg.value.y = P.tape.bandHeight * (P.tape.bandMinScale + (1 - P.tape.bandMinScale) * glitch);
@@ -310,6 +416,8 @@ export class PostChain {
       level = 1 - depth * (hash01(0x5eed, k) < C.flickerDuty ? 1 : C.flickerPartial);
     }
     this.camFx.a.set(camOn ? 1 : 0, nv ? 1 : 0, level, 0);
+    this.camFx.play.set(eTrack, play ? PB.lift : 0, play ? PB.desaturate : 0, PB.streakDensity);
+    this.signal.play.set(play ? PB.softPx : 0, play ? PB.headSwitchH : 0, PB.headSwitchShift, 0);
 
     this.proxFx.prox.set(prox, P.proximity.desaturate, P.proximity.darken, P.proximity.bandNoise);
 

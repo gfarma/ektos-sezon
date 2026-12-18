@@ -5,12 +5,13 @@ author: Lennart Demes (ambientCG)
 licence: CC0 1.0 Universal (public domain)
 date: 2026-12-13
 materials: ceiling_tiles
-process: {"stains":{"seed":5,"cells":6,"coverage":0.14,"strength":0.32,"color":"#8a6a3a","rim":0.35}}
+maps: color, normal, orm
+process: {"crop":[0,0,0.666667,0.666667],"stains":{"seed":5,"cells":4,"coverage":0.14,"strength":0.32,"color":"#8a6a3a","rim":0.35}}
 orm_sources: ao=map roughness=map metalness=map
-hash: d01cac3df6281585
-file: color.ktx2 91039
-file: normal.ktx2 1206610
-file: orm.ktx2 218729
-file: color_512.ktx2 32944
-file: normal_512.ktx2 281502
-file: orm_512.ktx2 71030
+hash: 753ac3fa57639a58
+file: color.ktx2 77801
+file: normal.ktx2 1101555
+file: orm.ktx2 211681
+file: color_512.ktx2 28117
+file: normal_512.ktx2 260904
+file: orm_512.ktx2 69736

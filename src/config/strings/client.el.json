@@ -8,7 +8,7 @@
   "client.prompt.hide": "[{key}] Κρύψου",
   "client.prompt.unhide": "[{key}] Βγες",
   "client.prompt.panel": "Πίνακας ρεύματος: λείπουν ασφάλειες",
-  "client.prompt.panel_insert": "[{key}] Βάλε την ασφάλεια",
+  "client.prompt.panel_insert": "[{key}] Βάλε: {item}",
   "client.prompt.exit_open": "[{key}] Φύγε από το ξενοδοχείο",
   "client.prompt.exit_locked": "Η έξοδος είναι κλειστή",
   "client.prompt.elevator": "[{key}] Πάτα το κουμπί",
@@ -35,6 +35,15 @@
   "client.toast.escaped_me": "Βγήκες έξω.",
   "client.toast.escaped": "Βγήκε: {name}",
   "client.toast.note": "Βρήκες ένα σημείωμα. Θα το βρεις στο Αρχείο.",
-  "client.toast.ability": "Κάτι άλλαξε στον διάδρομο.",
-  "client.debug.title": "Αποσφαλμάτωση (F3)"
+  "client.debug.title": "Αποσφαλμάτωση (F3)",
+  "client.toast.exit_open_hunter": "Η έξοδος άνοιξε. Πρόλαβέ τους.",
+  "client.toast.phase_play_hunter": "Ξύπνησες. Βρες τους.",
+  "client.hunt.exit_closed": "Η έξοδος είναι κλειστή ({inserted}/{required})",
+  "client.hunt.exit_open": "Η έξοδος είναι ανοιχτή!",
+  "client.prompt.panel.fuse_panel": "Πίνακας ρεύματος: λείπουν ασφάλειες",
+  "client.prompt.panel.card_reader": "Η πόρτα θέλει κάρτες δωματίου",
+  "client.prompt.panel.generator": "Γεννήτρια: θέλει το κλειδί και βενζίνη",
+  "client.item.room_key": "Κλειδί δωματίου",
+  "client.notice.broker_lost": "Χάθηκε η σύνδεση με τον διακομιστή. Όσοι είστε μέσα συνεχίζετε· νέοι φίλοι δεν μπορούν να μπουν ακόμα.",
+  "client.notice.broker_back": "Η σύνδεση επανήλθε. Μπορούν να μπουν κι άλλοι."
 }

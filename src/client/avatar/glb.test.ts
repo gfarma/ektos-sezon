@@ -26,7 +26,7 @@ describe('characters.glb read back with gltf-transform', () => {
         `restY=[${x.restMinY.toFixed(4)}, ${x.restMaxY.toFixed(4)}] meshes=${x.meshes.join(',')} mats=${x.mats.join(',')}`);
     }
     console.log(`[glb] checked=${r.checked} violations=${r.violations.length}`);
-    expect(r.checked).toBeGreaterThan(20);
+    expect(r.checked).toBeGreaterThan(60);
     expect(r.violations).toEqual([]);
   });
   it('planted violations are caught (a check that cannot fail is not a check)', async () => {
@@ -39,5 +39,10 @@ describe('characters.glb read back with gltf-transform', () => {
     expect(r.violations.some((v) => v.startsWith('CHR_survivor: rest lowest vertex'))).toBe(true);
     expect(r.violations.some((v) => v.startsWith('CHR_clerk: skinned mesh node transform'))).toBe(true);
     expect(r.violations.some((v) => v.includes('Blender suffix'))).toBe(true);
+    // wave 2 plants
+    expect(r.violations.some((v) => v.startsWith('CHR_survivor: CHR_survivor_face_wrong missing'))).toBe(true);
+    expect(r.violations.some((v) => v.startsWith('CHR_pool_lady: skeleton height'))).toBe(true);
+    expect(r.violations.some((v) => v.includes('no ANCHOR_fp_hand_L child'))).toBe(true);
+    expect(r.violations.some((v) => v.includes('pool_lady.model') && v.includes('no such node'))).toBe(true);
   });
 });

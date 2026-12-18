@@ -26,6 +26,22 @@ export interface PeerTransportOptions {
 
 type AnyPeerError = PeerError<string>;
 
+/** The host's farewell (Transport.farewell) as a broker message: a well-formed ICE CANDIDATE (an empty end-of-candidates
+ *  line) for a connection id no PeerJS connection has, plus our marker. Measured on the public broker: such a CANDIDATE is
+ *  relayed to `dst` with every field intact, and the player's PeerJS only files it under that unknown id (no ICE side
+ *  effect). Everything else tried made the broker drop the HOST ('Lost connection to server') and relay nothing: LEAVE
+ *  (taken as the sender leaving), and CANDIDATE / ANSWER / OFFER / EXPIRE whose payload is not a well-formed candidate. */
+export const FAREWELL_CONN_ID = 'ektos-farewell';
+export const FAREWELL_MSG = {
+  type: 'CANDIDATE',
+  payload: { candidate: { candidate: '', sdpMid: '0', sdpMLineIndex: 0 }, type: 'data', connectionId: FAREWELL_CONN_ID, ektosFarewell: 1 },
+} as const;
+/** A broker message is the farewell of `hostPeerId` (the PeerServer sets src to the real sender, so nobody else can fake it). */
+export function isFarewell(m: unknown, hostPeerId: string): boolean {
+  const o = m as { type?: unknown; src?: unknown; payload?: { ektosFarewell?: unknown; connectionId?: unknown } | null } | null;
+  return !!o && o.type === FAREWELL_MSG.type && o.src === hostPeerId && o.payload?.ektosFarewell === 1 && o.payload.connectionId === FAREWELL_CONN_ID;
+}
+
 function mapPeerError(e: AnyPeerError): NetError {
   switch (e.type) {
     case 'peer-unavailable': return new NetError('room_not_found', e.message);
@@ -54,6 +70,8 @@ export class PeerLink extends BaseLink {
   private onGone: (() => void) | null;
   /** chunk frames refused (too many parts, too many messages in reassembly, malformed) */
   chunkDrops = 0;
+  /** 'rel' messages NOT sent because they need more than net.json relMaxChunks parts (the receiver would drop them) */
+  oversizeDrops = 0;
   readonly openedAt = performance.now();
   unrelOpenedAt: number | null = null;
 
@@ -105,6 +123,12 @@ export class PeerLink extends BaseLink {
       parts.push(data.slice(i, j));
       i = j;
     }
+    // the far end refuses a message of more than relMaxChunks parts (onRel): sending it would only cost bandwidth
+    if (parts.length > NET.relMaxChunks) {
+      this.oversizeDrops++;
+      console.error(`[net] 'rel' message of ${data.length} chars needs ${parts.length} chunks (limit ${NET.relMaxChunks}); not sent`);
+      return;
+    }
     const id = (++this.chunkSeq).toString(36);
     parts.forEach((p, i) => this.conn.send(`~${id},${i},${parts.length}|${p}`));
   }
@@ -131,6 +155,10 @@ export class PeerLink extends BaseLink {
     }
   }
 
+  /** The host's farewell arrived through the broker: the host is gone, whatever this connection still says. */
+  remoteFarewell(): void { this.farewellsReceived++; this.lost('closed'); }
+  farewellsReceived = 0;
+
   private lost(reason: 'closed' | 'failed'): void {
     if (!this.isOpen) return;
     this.remoteClosed(reason);
@@ -153,6 +181,9 @@ export class PeerLink extends BaseLink {
     this.dispose();
   }
 
+  /** chunked 'rel' messages part-way in (the session asks when the host goes away: a roundEnd + reel cut off?) */
+  pendingRel(): number { return this.chunks.size; }
+
   /** What the browser actually created (read back, not what we asked for). */
   describe(): Record<string, unknown> {
     const rel = this.conn.dataChannel;
@@ -165,6 +196,8 @@ export class PeerLink extends BaseLink {
       iceState: pc?.iceConnectionState ?? null,
       chunksPending: this.chunks.size,
       chunkDrops: this.chunkDrops,
+      oversizeDrops: this.oversizeDrops,
+      farewellsReceived: this.farewellsReceived,
     };
   }
 
@@ -192,6 +225,8 @@ export class PeerTransport implements Transport {
   private reconnectTry = 0;
   /** host only: called when the broker connection drops (no new joins until it is back) and when it returns */
   onBroker: ((up: boolean) => void) | null = null;
+  /** host only: farewell messages handed to the broker by farewell() */
+  farewellsSent = 0;
 
   constructor(private opts: PeerTransportOptions = {}) {}
 
@@ -207,7 +242,7 @@ export class PeerTransport implements Transport {
       const onErr = (e: AnyPeerError) => {
         done();
         peer.destroy();
-        reject(e.type === 'unavailable-id' && id ? new RoomTakenError(id) : mapPeerError(e));
+        reject(e.type === 'unavailable-id' && id ? new RoomTakenError(id.slice(NET.peerIdPrefix.length)) : mapPeerError(e));
       };
       const timer = setTimeout(() => { done(); peer.destroy(); reject(new NetError('broker_unreachable', `no broker answer in ${NET.brokerTimeoutS} s`)); }, NET.brokerTimeoutS * 1000);
       peer.on('open', onOpen);
@@ -255,6 +290,9 @@ export class PeerTransport implements Transport {
         if (err) { try { conn.close(); } catch { /* not open */ } if (!peer.destroyed) peer.destroy(); reject(err); return; }
         const link: PeerLink = new PeerLink(conn, peer, { onGone: () => this.links.delete(link) });
         this.links.add(link);
+        // the host's farewell through the broker (see FAREWELL_MSG); this Peer and its socket die with the link
+        const hostPeerId = NET.peerIdPrefix + roomId;
+        peer.socket.on('message', (m: unknown) => { if (isFarewell(m, hostPeerId)) link.remoteFarewell(); });
         resolve(link);
       };
       const onPeerErr = (e: AnyPeerError) => finish(mapPeerError(e));
@@ -266,6 +304,22 @@ export class PeerTransport implements Transport {
       conn.on('iceStateChanged', (s) => { ice = s; if (s === 'failed') finish(new NetError('ice_failed', 'ice=failed')); });
       conn.on('error', (e) => finish(new NetError('ice_failed', `${e.type}: ${e.message}`)));
     });
+  }
+
+  /** Host leaving on purpose (Transport.farewell): FAREWELL_MSG through the broker WebSocket (TCP) to each open link's
+   *  player; the PeerServer relays it, and the player's PeerTransport (connect) closes its link to this host, so it
+   *  learns at once even if the RTCPeerConnection close never reaches it. Measured: a host's pc.close() under load
+   *  (1 MB of reel queued) reached 2 of 3 players in ~0.1 s; the third learned it only at the 7.9 s heartbeat.
+   *  Not part of close(): a crash sends nothing. Returns the number of farewells handed to the socket. */
+  farewell(): number {
+    const peer = this.peer;
+    if (!peer || peer.destroyed || peer.disconnected) return 0; // no broker: only the connections' own close is left
+    let n = 0;
+    for (const l of this.links) {
+      try { peer.socket.send({ ...FAREWELL_MSG, dst: l.remote }); n++; } catch (e) { console.warn('[net] farewell to', l.remote, 'failed', e); }
+    }
+    this.farewellsSent += n;
+    return n;
   }
 
   close(): void {

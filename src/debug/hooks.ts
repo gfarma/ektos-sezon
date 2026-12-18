@@ -30,6 +30,14 @@ export interface EsHooks {
   missingStrings(): string[];
   lastError(): string | null;
   result(): unknown;
+  /** hunt mode, the monster player's side: body, abilities (seconds left), rings showing, grab hint */
+  hunter(): unknown;
+  /** the debrief reel: playing clip, frames drawn, data source; or why none plays */
+  reel(): unknown;
+  /** effects implementation in this build (render or client fallback) and their counts */
+  fx(): unknown;
+  /** hold the monster-proximity distortion at v (0..1), null = the game's own; returns the value in force */
+  proximity(v?: number | null): number | null;
 }
 
 /**
@@ -78,6 +86,7 @@ export function installHooks(app: App): EsHooks {
         objectiveText: g.objectiveLines(r).map((l) => l.text),
         doors: r.model.doors.size, items: r.model.items.size,
         rings: r.rings.states(), markers: r.markers.count(),
+        hunter: r.hunter ? { kind: r.hunter.kind, controlled: r.hunter.controlled, observed: r.hunter.observed } : null,
         timeLeft: r.latest?.timeLeft ?? null, simTime: r.latest?.time ?? null,
         stats: { ...r.stats },
         roundAgeS: app.roundAgeS(),
@@ -167,10 +176,11 @@ export function installHooks(app: App): EsHooks {
       return inNextStep(sim as unknown as { step(dt: number): void }, () => { toSpectator(p); return true; });
     },
     // Host/solo only, tests: move the LOCAL player on both sides (sim body + predicted body), e.g. next to a hide spot.
+    // The hunt-mode monster player moves the body it drives.
     debugMove: (x, z) => {
-      const sim = app.session?.debugSim() as unknown as { players?: Map<string, { pos: Vec3; moveBudget?: number }> } | null;
+      const sim = app.session?.debugSim() as unknown as { players?: Map<string, { pos: Vec3; moveBudget?: number }>; monsters?: Array<{ pos: Vec3; controlledBy: string | null }> } | null;
       const id = app.session?.localId;
-      const p = id ? sim?.players?.get(id) : undefined;
+      const p = id ? sim?.players?.get(id) ?? sim?.monsters?.find((m) => m.controlledBy === id) : undefined;
       if (!p) return false;
       p.pos = { x, y: 0, z };
       app.game?.teleport(x, z);
@@ -187,6 +197,37 @@ export function installHooks(app: App): EsHooks {
     missingStrings: () => missingStrings(),
     lastError: () => app.lastError,
     result: () => app.lastResult,
+    hunter: () => {
+      const r = app.game?.currentRound;
+      const h = r?.hunter;
+      if (!r || !h) return null;
+      const now = performance.now() / 1000;
+      const body = r.latest?.monsters.find((m) => m.id === h.controlled) ?? null;
+      return {
+        kind: h.kind, controlled: h.controlled, observed: h.observed, inRange: h.inRange,
+        abilities: ['grab', ...h.abilities].map((id) => ({ id, left: +h.clock.left(id, now).toFixed(2) })),
+        rings: h.rings?.count() ?? 0, ringsAdded: r.stats.noiseRings, reconciles: r.stats.reconciles, abilitiesSent: r.stats.abilitiesSent,
+        pos: v(r.controller.pos), hostPos: v(body?.pos), pose: body?.pose ?? null, eye: v({ x: app.game!.camera.position.x, y: app.game!.camera.position.y, z: app.game!.camera.position.z }),
+        camMode: r.camMode,
+      };
+    },
+    reel: () => {
+      const rl = app.reel;
+      return rl ? { playing: rl.playing, ...rl.stats } : { playing: false, note: app.reelNote };
+    },
+    fx: () => {
+      const r = app.game?.currentRound;
+      return {
+        decals: r?.decals?.count() ?? null, wetPrints: r?.stats.wetPrints ?? null, lastPrint: v(r?.lastPrint), printMinY: r?.decals?.lowestY() ?? null,
+        noiseRings: r?.hunter?.rings?.count() ?? null,
+      };
+    },
+    proximity: (val) => {
+      const g = app.game;
+      if (!g) return null;
+      if (val !== undefined) g.proximityOverride = val;
+      return g.proximityOverride;
+    },
   };
   (window as unknown as { __ES: EsHooks }).__ES = hooks;
   return hooks;

@@ -65,17 +65,20 @@ export class UnlocksScreen implements Screen {
   }
 
   private costCell(item: CatalogItem): HTMLElement {
+    // the finale is not bought: it opens with the notes (no price shown)
+    if (item.needsNotes) return el('div.es-price-cost');
     if (item.owned) return el('div.es-price-cost.is-owned', { text: item.cost === 0 ? t('ui.unlocks.free') : t('ui.unlocks.owned') });
     return el('div.es-price-cost', { text: points(item.cost) });
   }
 
   private actionCell(item: CatalogItem): HTMLElement {
     const box = el('div.es-price-act');
-    if (!item.available) {
+    if (item.needsNotes) {
+      // the player's own progress first: the notes count shows even while the floor is not in this build
+      box.append(el('div.es-price-note', { text: t('ui.unlocks.notes_needed', { n: this.progress.notes.length, total: TOTAL_NOTES }) }));
+    } else if (!item.available) {
       // not in this build (floors.json available, unlocks.json availability): visible, not for sale
       box.append(el('div.es-price-note.is-soon', { text: t('ui.unlocks.soon') }));
-    } else if (item.needsNotes) {
-      box.append(el('div.es-price-note', { text: t('ui.unlocks.notes_needed', { n: this.progress.notes.length, total: TOTAL_NOTES }) }));
     } else if (!item.owned) {
       const b = button(t('ui.unlocks.buy'), () => this.buy(item));
       b.disabled = !item.affordable;
@@ -99,10 +102,13 @@ export class UnlocksScreen implements Screen {
     for (const it of items) {
       const fx = it.kind === 'gear' ? gearEffectLines(it.id).map((e) => `${e.label} ${multPercent(e.mult)}`).join('   ') : '';
       const taken = it.kind === 'gear' && this.profile.gear.includes(it.id);
-      ul.append(el('li', { class: `es-price${it.available ? '' : ' is-soon'}`, 'data-id': it.id },
+      // the finale keeps its name and story to itself until every note is found
+      const name = it.needsNotes ? t('ui.unlocks.secret') : it.name;
+      const desc = it.needsNotes ? t('ui.unlocks.secret.desc') : it.desc;
+      ul.append(el('li', { class: `es-price${it.available ? '' : ' is-soon'}${it.needsNotes ? ' is-secret' : ''}`, 'data-id': it.id },
         el('div', null,
-          el('div.es-price-name', null, el('span', { text: it.name }), taken ? el('span.es-small', { style: 'color:var(--brass)', text: t('ui.unlocks.taken') }) : null),
-          it.desc ? el('div.es-price-desc', { text: it.desc }) : null,
+          el('div.es-price-name', null, el('span', { text: name }), taken ? el('span.es-small', { style: 'color:var(--brass)', text: t('ui.unlocks.taken') }) : null),
+          desc ? el('div.es-price-desc', { text: desc }) : null,
           fx ? el('div.es-price-fx', { text: fx }) : null),
         this.costCell(it), this.actionCell(it)));
     }

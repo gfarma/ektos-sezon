@@ -2,15 +2,21 @@
 // ?net=peer (PeerJS public broker), and the page the Playwright network test drives through window.__netbox.
 // Uses FakeSim by default (?sim=real for src/sim/sim.ts). Once a round runs, the page walks its player in a circle
 // (intents at tuning.net.intentHz) and records its own positions and the interpolated view of every other player.
+// Reel test (?reelKB=N&endAfterS=S): the host's FakeSim ends after S s with a RoundResult.reel of N KB of plain JSON;
+// every page records when its roundEnd arrived and a hash of the reel it got (box.reel), the host the hash of what it
+// sent (box.reelSent) and when its round ended (box.endedAt). ?dieOnEnd=1: the host drops every connection without a
+// word in a microtask right after the tick that sent it (a crashed tab mid-reel; a timer could run after the transfer). ?busyAfterEndMs=N: the host's main thread is busy N ms right after
+// the roundEnd went out, in &busyChunkMs=C chunks (default 250) with a free moment between (what a tab closed then meets).
 
 import { TUNING } from '../core/config';
 import { SnapshotInterpolator, type InterpMode } from '../net/interp';
-import { NetError, PROTOCOL_VERSION } from '../net/protocol';
+import { packReel, unpackReel } from '../net/codec';
+import { NetError, PROTOCOL_VERSION, protocolFingerprint } from '../net/protocol';
 import { normalizeRoomCode, roomFromHash } from '../net/roomcode';
-import { createHostSession, createSoloSession, joinSession, memoryAIHost, type Session, type SessionOptions } from '../net/session';
-import { fakeSimFactory } from '../net/testing';
-import { LocalTransport, createLinkPair, type Link } from '../net/transport';
-import type { MonsterSnap, PlayerSnap } from '../sim/types';
+import { RoomTakenError, createHostSession, createSoloSession, joinSession, memoryAIHost, type Session, type SessionOptions } from '../net/session';
+import { fakeSimFactory, makeTestReel } from '../net/testing';
+import { LocalTransport, createLinkPair, type Link, type Transport } from '../net/transport';
+import type { MonsterSnap, PlayerSnap, ReelData } from '../sim/types';
 
 const q = new URLSearchParams(location.search);
 const NET_KIND: 'local' | 'peer' = q.get('net') === 'local' ? 'local' : 'peer';
@@ -20,6 +26,12 @@ const TICKER: 'worker' | 'interval' = q.get('ticker') === 'interval' ? 'interval
 const FULL_LIGHTS = Number(q.get('fullLights') ?? 1); // FakeSim: inflate the 'full' event (chunking test)
 const WALK_R = Number(q.get('walkR') ?? 2); // m
 const WALK_W = Number(q.get('walkW') ?? 1); // rad/s → speed = R·W
+const REEL_KB = Number(q.get('reelKB') ?? 0); // FakeSim: RoundResult.reel of this many KB of plain JSON
+const END_AFTER_S = q.get('endAfterS') === null ? undefined : Number(q.get('endAfterS'));
+const DIE_ON_END = q.get('dieOnEnd') === '1';
+const BUSY_AFTER_END_MS = Number(q.get('busyAfterEndMs') ?? 0); // host: main thread busy this long right after the roundEnd went out,
+const BUSY_CHUNK_MS = Number(q.get('busyChunkMs') ?? 250); // in chunks of this length with a free moment between (other tasks get in)
+const reelHash = (r: ReelData) => protocolFingerprint(r);
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const abs = () => performance.timeOrigin + performance.now();
 
@@ -33,7 +45,8 @@ const box = {
   transport: NET_KIND,
   events: [] as Array<{ at: number; e: string; n?: number }>,
   snaps: 0,
-  closed: null as { reason: string; at: number } | null,
+  /** at: performance.timeOrigin + now (page clock); wall: Date.now() (the clock the Node test runner reads) */
+  closed: null as { reason: string; at: number; wall: number } | null,
   errors: [] as Array<{ code: string; detail?: string }>,
   own: [] as Sample[],
   views: {} as Record<string, Sample[]>,
@@ -46,12 +59,38 @@ const box = {
   full: null as { lights: number; last: string } | null,
   intents: 0,
   log: [] as string[],
+  notices: [] as Array<{ code: string; at: number }>,
+  /** host: the reel its FakeSim will end with (built when the page loads, outside any timing) */
+  reelSent: null as { hash: string; plainChars: number; packedChars: number; frames: number; buildMs: number } | null,
+  /** host: wall time (ms) when the Sim step that ended the round ran (the roundEnd + reel go out right after it) */
+  endedAt: 0,
+  /** every page: its roundEnd */
+  reel: null as { at: number; hash: string | null; frames: number; plainChars: number } | null,
+  roundEndAt: 0,
+  /** what the page saw for closed (with code) */
+  closedCode: null as string | null,
+  died: false,
+  /** when die() ran (page clock, like endedAt) */
+  diedAt: 0,
 
   opts(): SessionOptions {
     const broker = BROKER ? { host: BROKER.split(':')[0], port: Number(BROKER.split(':')[1] ?? 9000), secure: false } : undefined;
-    return { transport: NET_KIND, broker, simHost: memoryAIHost(), ticker: TICKER, ...(SIM === 'fake' ? { simFactory: fakeSimFactory({ fullLights: FULL_LIGHTS }) } : {}) };
+    const fake = { fullLights: FULL_LIGHTS, endAfterS: END_AFTER_S, reel: testReel ?? undefined, onEnd: () => { box.endedAt = abs(); if (DIE_ON_END) queueMicrotask(() => box.die()); if (BUSY_AFTER_END_MS > 0) setTimeout(() => busyChunks(performance.now() + BUSY_AFTER_END_MS), 0); } };
+    return { transport: NET_KIND, broker, simHost: memoryAIHost(), ticker: TICKER, ...(SIM === 'fake' ? { simFactory: fakeSimFactory(fake) } : {}) };
   },
   async host(): Promise<string> { attach(await createHostSession(profile('Host'), box.opts())); return box.session!.netStats().roomId!; },
+  /** createHostSession with a fixed room code (SessionOptions.roomCode): the outcome instead of a throw */
+  async hostTry(roomCode: string): Promise<{ ok: true; id: string; display: string; ms: number } | { ok: false; name: string; code: string | null; message: string; ms: number }> {
+    const t0 = performance.now();
+    try {
+      const s = await createHostSession(profile('Host'), { ...box.opts(), roomCode });
+      attach(s);
+      return { ok: true, id: s.netStats().roomId!, display: s.lobby().code, ms: performance.now() - t0 };
+    } catch (e) {
+      const err = e as Error;
+      return { ok: false, name: e instanceof RoomTakenError ? 'RoomTakenError' : err.name, code: e instanceof NetError ? e.code : null, message: err.message, ms: performance.now() - t0 };
+    }
+  },
   solo(): string { attach(createSoloSession(profile('Solo'), box.opts())); return 'solo'; },
   async join(code: string, name = 'Guest'): Promise<{ ok: true; id: string; joinMs: number | null } | { ok: false; code: string; detail?: string; ms: number }> {
     const t0 = performance.now();
@@ -86,14 +125,40 @@ const box = {
     return { outcome, ms, afterAbortMs, errorsAfter: box.errors.length + box.log.length - before };
   },
   ready(on = true) { box.session?.setReady(on); },
-  start() { box.session?.hostStart(); },
+  start(opts?: { seed?: number; floor?: 'lobby' | 'rooms' | 'basement' | 'pool' | 'penthouse' | 'finale' }) { box.session?.hostStart(opts); },
+  /** host: a crashed tab: every connection dropped at once, no 'bye' (PeerJS: RTCPeerConnections closed under queued data) */
+  die() {
+    const core = (box.session as unknown as { core?: { transport?: Transport | null } } | null)?.core;
+    box.died = true;
+    box.diedAt = abs();
+    core?.transport?.close();
+  },
+  /** host: ONLY the broker farewell (Transport.farewell): no 'bye', every RTCPeerConnection left open, so the players
+   *  can learn it through no other path. Returns how many players were told (-1: the transport has no farewell). */
+  farewellOnly(): number {
+    const core = (box.session as unknown as { core?: { transport?: Transport | null } } | null)?.core;
+    return core?.transport?.farewell?.() ?? -1;
+  },
+  /** pack/unpack cost of a reel of kb KB of plain JSON in this browser (ms), and its sizes */
+  codecBench(kb = 400): Record<string, number> {
+    const t0 = performance.now();
+    const r = makeTestReel({ plainChars: kb * 1000 });
+    const t1 = performance.now();
+    const plain = JSON.stringify(r);
+    const t2 = performance.now();
+    const packed = JSON.stringify(packReel(r));
+    const t3 = performance.now();
+    const back = unpackReel(JSON.parse(packed));
+    const t4 = performance.now();
+    return { build: t1 - t0, stringifyPlain: t2 - t1, packAndStringify: t3 - t2, parseAndUnpack: t4 - t3, plainChars: plain.length, packedChars: packed.length, exact: back && JSON.stringify(back) === plain ? 1 : 0 };
+  },
   lobbyReturn() { box.session?.hostReturnToLobby(); },
   close() { box.session?.close(); },
   /** freeze this tab's main thread (a hung host): no messages, no close */
   hang(ms: number) { const end = performance.now() + ms; while (performance.now() < end) { /* busy */ } },
   stats() {
     const s = box.session;
-    return { localId: s?.localId ?? null, role: s?.role ?? null, lobby: s?.lobby() ?? null, net: s?.netStats() ?? null, snaps: box.snaps, frames: box.frames, intents: box.intents, modes: { ...box.modes }, modesPing: { ...box.modesPing }, full: box.full, closed: box.closed, errors: box.errors, events: box.events.length, ticker: s?.netStats().host?.ticker ?? null, visibility: document.visibilityState };
+    return { localId: s?.localId ?? null, role: s?.role ?? null, lobby: s?.lobby() ?? null, net: s?.netStats() ?? null, snaps: box.snaps, frames: box.frames, intents: box.intents, modes: { ...box.modes }, modesPing: { ...box.modesPing }, full: box.full, closed: box.closed, closedCode: box.closedCode, errors: box.errors, notices: box.notices, events: box.events.length, ticker: s?.netStats().host?.ticker ?? null, visibility: document.visibilityState, reel: box.reel, reelSent: box.reelSent, endedAt: box.endedAt, roundEndAt: box.roundEndAt, died: box.died, diedAt: box.diedAt };
   },
   async iceRtt(): Promise<number | null> {
     const s = box.session as (Session & { iceRtt?: () => Promise<number | null> }) | null;
@@ -172,6 +237,12 @@ const box = {
   },
 };
 
+function busyChunks(until: number) {
+  const left = until - performance.now();
+  if (left <= 0) return;
+  box.hang(Math.min(BUSY_CHUNK_MS, left));
+  setTimeout(() => busyChunks(until), 0);
+}
 function sleepMs(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
 function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   return new Promise<T>((res, rej) => {
@@ -181,6 +252,25 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
 }
 declare global { interface Window { __netbox: typeof box } }
 window.__netbox = box;
+
+// pagehide marks for the tab-close tests: did a closed tab run its pagehide, and when (wall-clock ms in localStorage,
+// read afterwards by the other pages of the same browser context). 'start' is registered here, before any session
+// exists, so it runs first; 'done' is registered in attach(), after the session's own pagehide handler, so it runs
+// after the session has closed its links and transport.
+function markPageHide(stage: 'start' | 'done') {
+  try { localStorage.setItem(`netbox.pagehide.${box.session?.localId || 'none'}.${stage}`, String(Date.now())); } catch { /* storage unavailable */ }
+}
+window.addEventListener('pagehide', () => markPageHide('start'));
+
+// the host's reel, built once at load (never inside a timed section)
+const testReel: ReelData | null = REEL_KB > 0 ? (() => {
+  const t0 = performance.now();
+  const r = makeTestReel({ plainChars: REEL_KB * 1000 });
+  const buildMs = performance.now() - t0;
+  const canonical = unpackReel(JSON.parse(JSON.stringify(packReel(r))));
+  box.reelSent = { hash: canonical ? reelHash(canonical) : 'unpackable', plainChars: JSON.stringify(r).length, packedChars: JSON.stringify(packReel(r)).length, frames: r.frames.length, buildMs };
+  return r;
+})() : null;
 
 function profile(name: string) { return { name: q.get('name') ?? name, outfit: 'default', gear: [] as string[] }; }
 function say(s: string) { box.log.push(`${new Date().toISOString().slice(11, 23)} ${s}`); if (box.log.length > 200) box.log.shift(); $('log').textContent = box.log.slice(-40).join('\n'); }
@@ -194,6 +284,7 @@ let latestMonsters = new Map<string, MonsterSnap>();
 
 function attach(s: Session) {
   box.session = s;
+  window.addEventListener('pagehide', () => markPageHide('done'));
   say(`session ${s.role} as ${s.localId}`);
   s.on('lobby', () => render());
   s.on('event', (ev) => {
@@ -201,11 +292,18 @@ function attach(s: Session) {
     if (ev.e === 'roundStart') { interp = new SnapshotInterpolator(); interpPing = new SnapshotInterpolator({ clock: pingClock }); startWalking(); say(`roundStart seed ${ev.start.seed}, roster ${ev.start.roster.map((r) => `${r.id}:${r.role}`).join(' ')}`); }
     if (ev.e === 'roundEnd' || (ev.e === 'phase' && ev.phase === 'lobby')) stopWalking();
     if (ev.e === 'full') box.full = { lights: ev.state.lights.length, last: ev.state.lights[ev.state.lights.length - 1]?.id ?? '' };
+    if (ev.e === 'roundEnd') {
+      const at = abs();
+      box.roundEndAt = at;
+      const r = ev.result.reel;
+      box.reel = { at, hash: r ? reelHash(r) : null, frames: r?.frames.length ?? 0, plainChars: r ? JSON.stringify(r).length : 0 };
+    }
     if (ev.e !== 'noise') say(`event ${ev.e}`);
   });
   s.on('snapshot', (snap) => { box.snaps++; interp.push(snap, performance.now()); interpPing.push(snap, performance.now()); });
   s.on('error', (e) => { box.errors.push(e); say(`error ${e.code} ${e.detail ?? ''}`); });
-  s.on('closed', (c) => { box.closed = { reason: c.reason, at: abs() }; stopWalking(); say(`closed: ${c.reason}`); render(); });
+  s.on('notice', (n) => { box.notices.push({ code: n.code, at: abs() }); say(`notice ${n.code} ${n.detail ?? ''}`); });
+  s.on('closed', (c) => { box.closed = { reason: c.reason, at: abs(), wall: Date.now() }; box.closedCode = c.code ?? null; stopWalking(); say(`closed: ${c.reason}${c.code ? ' (' + c.code + ')' : ''}`); render(); });
   render();
 }
 

@@ -22,22 +22,30 @@ test('solo round: boot, light, HUD, walk, camcorder, F3', async ({ page }, info)
     await expect(page.getByText(line, { exact: false }).first()).toBeVisible();
   }
 
-  // ── flashlight: look a bit down at the floor in front; centre lit vs flashlight off
+  // ── flashlight: look a bit down at the floor in front; centre lit vs flashlight off. The director dims and kills
+  //    the room's fixtures on its own (light_flicker / light_die, measured: centre 79 -> 31 for ~1 s with the flashlight
+  //    on): three on/off pairs taken back to back, the MEDIAN difference is judged (one pair caught in a light event
+  //    does not decide it), every pair printed.
   await es(page, `ES.setLook(ES.state().yaw, -0.35)`);
   await sleep(300);
-  const lit = await shot(page);
-  const litC = meanLuma(lit, 0.38, 0.38, 0.62, 0.62);
-  await page.screenshot({ path: info.outputPath('flashlight-on.png') });
-  await page.keyboard.press('KeyF');
-  await sleep(500);
-  const off = await shot(page);
-  const offC = meanLuma(off, 0.38, 0.38, 0.62, 0.62);
-  await page.screenshot({ path: info.outputPath('flashlight-off.png') });
-  await page.keyboard.press('KeyF');
-  await sleep(200);
-  note('flashlight', `centre luma on ${litC.toFixed(2)} off ${offC.toFixed(2)} (flashOn after toggle back: ${(await es(page, 'ES.state().flashOn'))})`);
-  expect(litC).toBeGreaterThan(6);
-  expect(litC - offC).toBeGreaterThan(2);
+  const pairs: Array<[number, number]> = [];
+  for (let k = 0; k < 3; k++) {
+    const lit = await shot(page);
+    if (k === 0) await page.screenshot({ path: info.outputPath('flashlight-on.png') });
+    await page.keyboard.press('KeyF');
+    await sleep(350);
+    const off = await shot(page);
+    if (k === 0) await page.screenshot({ path: info.outputPath('flashlight-off.png') });
+    await page.keyboard.press('KeyF');
+    await sleep(350);
+    pairs.push([meanLuma(lit, 0.38, 0.38, 0.62, 0.62), meanLuma(off, 0.38, 0.38, 0.62, 0.62)]);
+  }
+  const diffs = pairs.map(([a, b]) => a - b).sort((a, b) => a - b);
+  const litMed = pairs.map((p) => p[0]).sort((a, b) => a - b)[1];
+  note('flashlight', `centre luma on/off pairs ${pairs.map(([a, b]) => `${a.toFixed(1)}/${b.toFixed(1)}`).join(' ')}; median on ${litMed.toFixed(2)}, median diff ${diffs[1].toFixed(2)} (flashOn after toggles: ${(await es(page, 'ES.state().flashOn'))})`);
+  expect(await es(page, 'ES.state().flashOn')).toBe(true);
+  expect(litMed).toBeGreaterThan(6);
+  expect(diffs[1]).toBeGreaterThan(2);
 
   // ── walking with real key events: try the four directions, keep the largest displacement (spawn may face a wall)
   await es(page, `ES.setLook(ES.state().yaw, 0)`);

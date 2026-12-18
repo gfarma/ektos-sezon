@@ -1,26 +1,95 @@
 {
-  "_doc": "Round objectives (BRIEF §5): an exit kind (find N items, insert at the panel, the exit opens) and a shot kind (film something). Both are chosen from these pools with the round seed. Exit 'spare' = extra real items spawned beyond 'required' (all candidates the layout offers up to required+spare are real, the rest are hidden as used). Shot 'target' selects a finder in sim/objective.ts (monster | room | elevator | bell | anomaly | zone). Shot 'params' are [min,max] ranges rolled per round. 'camcorder' is the frame used for shots and clip scoring: its vertical FOV is NOT here, it is client.json camera.fovCamcorder (the one value the client renders with), the aspect is fixed (the client should letterbox the camcorder view to it). shotEval: paramStep rounds rolled params (whole metres read naturally), film* = a reachable filming point with line of sight must exist for elevator/bell/anomaly targets, anomalyMinSpawnPathM keeps anomaly shots away from the spawn. 'rules' are round-rule numbers tuning.json does not carry yet (contract request: move to tuning.json). Units: metres, seconds.",
+  "_doc": "Round objectives (BRIEF §5): an exit kind (find the listed items, bring them to the exit's target, the exit opens) and a shot kind (film something). Both are chosen with the round seed from the pool of the round's floor (floors.<floor>: exits/shots weights; a kind missing from a floor's pool is not offered there; a floor without an entry uses the base 'weight's). Only kinds the layout can support are eligible: an exit needs its panelKind at layout.panel (or, with targetProp, a prop of that kind: the finale's reception bell) and at least 'count' items of every listed kind; a shot needs an achievable target and its monsterFilter to match the round's monster (brain / visibleTo from monsters.json). Exit items: count = needed, spare = extra real items spawned beyond count (all candidates up to count+spare are real, the rest are hidden as used); the exit state's itemKind is the first listed kind, required = the sum of counts. finale = completing this exit ends the round with outcome finale_complete (no escape needed); relentlessAfterPickup = once its item is picked up the monster hunts relentlessly (full knowledge, like closing). Shot 'target' selects a finder in sim/objective.ts (monster | monster_moving | room | elevator | bell | anomaly | zone). 'zones' limits a zone shot to rooms of those zones, zoneVariant = the text key gets the zone suffix. floors.<floor>.rooms.<shot> = preferred room numbers for a room shot (used when one of them is achievable). Shot 'params' are [min,max] ranges rolled per round. 'camcorder' is the frame used for shots and clip scoring: its vertical FOV is NOT here, it is client.json camera.fovCamcorder (the one value the client renders with), the aspect is fixed (the client should letterbox the camcorder view to it). shotEval: paramStep rounds rolled params (whole metres read naturally), film* = a reachable filming point with line of sight must exist for elevator/bell/anomaly targets (interactFineSampleM: the finer grid tried when no point to pick an item up from is found on the filmSampleM grid), anomalyMinSpawnPathM keeps anomaly shots away from the spawn, movingMinSpeed = a monster counts as moving above this speed (m/s) for monster_moving. scoring: teamShare of the objective and shot points goes to every survivor, the rest to who delivered the items (by share) / filmed the shot; finaleComplete = points per survivor still in the round when the finale completes (contract request: move to tuning.json scoring). reel: the Sim's replay recorder (hz, padding around each clip, decimals kept for positions and angles). rules.itemLosLiftM: picking up an item needs line of sight to this far above it (items lie on beds and shelves); 'rules' are round-rule numbers tuning.json does not carry yet (contract request: move to tuning.json). Units: metres, seconds.",
   "exits": {
-    "fuses":         { "weight": 1, "itemKind": "fuse",        "required": 3, "spare": 1, "panelKind": "fuse_panel",  "textKey": "obj.exit.fuses" },
-    "keycards":      { "weight": 1, "itemKind": "keycard",     "required": 2, "spare": 1, "panelKind": "card_reader", "textKey": "obj.exit.keycards" },
-    "key_generator": { "weight": 1, "itemKind": "manager_key", "required": 1, "spare": 0, "panelKind": "generator",   "textKey": "obj.exit.key_generator" }
+    "fuses": { "weight": 1, "items": [{ "kind": "fuse", "count": 3, "spare": 1 }], "panelKind": "fuse_panel", "textKey": "obj.exit.fuses" },
+    "keycards": { "weight": 1, "items": [{ "kind": "keycard", "count": 2, "spare": 1 }], "panelKind": "card_reader", "textKey": "obj.exit.keycards" },
+    "key_generator": { "weight": 1, "items": [{ "kind": "manager_key", "count": 1, "spare": 0 }, { "kind": "fuel_can", "count": 1, "spare": 1 }], "panelKind": "generator", "textKey": "obj.exit.key_generator" },
+    "checkout": {
+      "weight": 0,
+      "items": [{ "kind": "room_key", "count": 1, "spare": 0 }],
+      "panelKind": "bell",
+      "targetProp": "bell",
+      "finale": true,
+      "relentlessAfterPickup": true,
+      "textKey": "obj.exit.checkout"
+    }
   },
   "shots": {
-    "monster_close":   { "weight": 3, "target": "monster",  "params": { "seconds": [1.5, 2.0], "dist": [3, 4] }, "textKey": "obj.shot.monster_close",   "perMonster": true },
-    "monster_in_room": { "weight": 2, "target": "room",     "params": { "seconds": [1.5, 2.0] },                "textKey": "obj.shot.monster_in_room", "perMonster": true },
+    "monster_close": { "weight": 3, "target": "monster",  "params": { "seconds": [1.5, 2.0], "dist": [3, 4] }, "textKey": "obj.shot.monster_close",   "perMonster": true },
+    "monster_in_room": { "weight": 2, "target": "room", "params": { "seconds": [1.5, 2] }, "textKey": "obj.shot.monster_in_room", "perMonster": true, "monsterFilter": { "brain": ["hunter", "mimic"] } },
     "elevator_moving": { "weight": 2, "target": "elevator", "params": { "seconds": [2.0, 2.5] },                "textKey": "obj.shot.elevator_moving", "perMonster": false },
-    "anomaly":         { "weight": 2, "target": "anomaly",  "params": { "seconds": [1.5, 2.5], "dist": [7, 8] }, "textKey": "obj.shot.anomaly",         "perMonster": false, "roomVariant": true },
-    "bell_ringing":    { "weight": 2, "target": "bell",     "params": { "seconds": [1.5, 2.0] },                "textKey": "obj.shot.bell_ringing",    "perMonster": false },
-    "zone_video":      { "weight": 0, "target": "zone",     "params": { "seconds": [5, 5] },                    "textKey": "obj.shot.zone_video",      "perMonster": false }
+    "anomaly": { "weight": 2, "target": "anomaly",  "params": { "seconds": [1.5, 2.5], "dist": [7, 8] }, "textKey": "obj.shot.anomaly",         "perMonster": false, "roomVariant": true },
+    "bell_ringing": { "weight": 2, "target": "bell",     "params": { "seconds": [1.5, 2.0] },                "textKey": "obj.shot.bell_ringing",    "perMonster": false },
+    "zone_video": { "weight": 0, "target": "zone", "params": { "seconds": [5, 5] }, "textKey": "obj.shot.zone_video", "perMonster": false, "zones": ["pool"], "zoneVariant": true },
+    "mannequin_moved": {
+      "weight": 0,
+      "target": "monster_moving",
+      "params": { "seconds": [1, 1.5] },
+      "textKey": "obj.shot.mannequin_moved",
+      "perMonster": false,
+      "monsterFilter": { "brain": ["statue"] }
+    },
+    "lady_seen": {
+      "weight": 0,
+      "target": "monster",
+      "params": { "seconds": [2.5, 3] },
+      "textKey": "obj.shot.lady_seen",
+      "perMonster": false,
+      "monsterFilter": { "visibleTo": ["camcorder"] }
+    }
+  },
+  "floors": {
+    "lobby": {
+      "exits": { "fuses": 2, "keycards": 1, "key_generator": 1 },
+      "shots": {
+        "monster_close": 3,
+        "monster_in_room": 2,
+        "elevator_moving": 2,
+        "anomaly": 2,
+        "bell_ringing": 2,
+        "mannequin_moved": 3,
+        "lady_seen": 3
+      }
+    },
+    "rooms": {
+      "exits": { "keycards": 2, "fuses": 1, "key_generator": 1 },
+      "shots": { "monster_in_room": 4, "monster_close": 2, "anomaly": 2, "elevator_moving": 1, "mannequin_moved": 3, "lady_seen": 3 },
+      "rooms": { "monster_in_room": ["214"] }
+    },
+    "basement": {
+      "exits": { "key_generator": 3, "fuses": 1 },
+      "shots": { "monster_close": 3, "anomaly": 2, "elevator_moving": 1, "mannequin_moved": 3, "lady_seen": 3 }
+    },
+    "pool": {
+      "exits": { "fuses": 1, "keycards": 1, "key_generator": 1 },
+      "shots": { "zone_video": 4, "monster_close": 2, "anomaly": 1, "mannequin_moved": 2, "lady_seen": 4 }
+    },
+    "penthouse": {
+      "exits": { "keycards": 2, "fuses": 1, "key_generator": 1 },
+      "shots": { "monster_close": 2, "monster_in_room": 2, "anomaly": 2, "elevator_moving": 2, "mannequin_moved": 3, "lady_seen": 3 }
+    },
+    "finale": { "exits": { "checkout": 1 }, "shots": { "monster_close": 2, "anomaly": 2, "monster_in_room": 1 } }
   },
   "shotEval": {
-    "hz": 10, "holdDecayPerS": 0.6, "monsterPointsFrac": [0.9, 0.6], "targetRangeM": 14, "progressStep": 0.1,
+    "hz": 10,
+    "holdDecayPerS": 0.6,
+    "monsterPointsFrac": [0.9, 0.6],
+    "targetRangeM": 14,
+    "progressStep": 0.1,
     "targetMinY": { "elevator": 1.2, "bell": 1.0, "anomaly": 0.6 },
-    "paramStep": { "default": 0.5, "seconds": 0.5, "dist": 1 }, "defaultSeconds": 2,
-    "filmSampleM": 0.5, "filmMinM": 1.5, "filmPathTries": 24, "anomalyMinSpawnPathM": 15
+    "paramStep": { "default": 0.5, "seconds": 0.5, "dist": 1 },
+    "defaultSeconds": 2,
+    "filmSampleM": 0.5,
+    "interactFineSampleM": 0.25,
+    "filmMinM": 1.5,
+    "filmPathTries": 24,
+    "anomalyMinSpawnPathM": 15,
+    "movingMinSpeed": 0.25
   },
   "camcorder": { "aspect": 1.7778, "rangeM": 18, "losSlackM": 0.45, "nearM": 0.05 },
   "text": { "decimalSeparator": "," },
+  "scoring": { "teamShare": 0.5, "finaleComplete": 600 },
+  "reel": { "hz": 10, "padS": 1, "posDecimals": 2, "angleDecimals": 2 },
   "rules": {
     "validateRadiusFactor": 0.9,
     "moveBudgetStartS": 0.25,
@@ -31,6 +100,7 @@
     "interactSlackM": 0.6,
     "interactLosSlackM": 0.25,
     "interactTargetMinY": 0.4,
+    "itemLosLiftM": 0.15,
     "hideViewPortFrac": 0.8,
     "breathIntervalS": 2.2,
     "reviveDrainDelayS": 0.6,

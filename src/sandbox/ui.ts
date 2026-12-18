@@ -1,13 +1,13 @@
 // UI sandbox: every screen with mock models. /sandbox/ui.html?screen=<id>[&bg=dark|lit|nv][&fresh=1]
 // Greek mock text comes from the JSON block in sandbox/ui.html. window.__ui / window.__sandbox for Playwright.
 import { UI } from '../ui/ui';
-import type { DebriefModel, HudModel, LobbyModel, ObjectiveLine, ScoreboardModel, SettingsTab } from '../ui/models';
+import type { AbilityModel, DebriefModel, HudModel, HunterHudModel, LobbyModel, ObjectiveLine, ScoreboardModel, SettingsTab } from '../ui/models';
 import {
   defaultProgress, loadProfile, loadProgress, loadSettings, resetAll, saveProfile, saveProgress, setStorage,
   type Progress,
 } from '../persist/store';
-import type { LobbyState, PlayerRoundStats } from '../sim/types';
-import { NOTES } from '../ui/catalog';
+import type { LobbyState, MonsterKind, PlayerRoundStats } from '../sim/types';
+import { NOTES, monsterAbilities } from '../ui/catalog';
 import * as store from '../persist/store';
 import { loadLicences, type LicenceRow } from '../ui/licenses';
 
@@ -35,7 +35,7 @@ else if (!q.has('keep')) {
   saveProfile({ name: MOCK.names[0], outfit: 'bomber', gear: ['big_battery'] });
   const p: Progress = { ...defaultProgress(), points: 2450, rounds: 9,
     unlocked: { floors: ['rooms'], monsters: ['mannequins'], outfits: ['tracksuit', 'fisherman'], gear: ['big_battery', 'quiet_shoes'] },
-    notes: NOTES.slice(0, 12).map((n) => n.id) };
+    notes: NOTES.slice(0, Number(q.get('notes') ?? 12)).map((n) => n.id) };
   saveProgress(p);
 }
 
@@ -52,6 +52,13 @@ function players(n: number): LobbyState['players'] {
 
 function lobbyModel(role: LobbyModel['role'], n: number, mode: 'coop' | 'hunt' = 'coop'): LobbyModel {
   const lobby: LobbyState = { code: MOCK.code, players: players(n), mode, floor: 'lobby', monster: 'clerk', monsterPlayer: 'random', hostId: 'p1' };
+  // &inround=1: a round is running; the local client joined late (not ready), everyone else is in it
+  if (q.has('inround')) {
+    lobby.inRound = true;
+    for (const p of lobby.players) { p.connected = true; p.ready = role === 'client' ? p.id !== 'p2' : true; }
+  }
+  if (q.get('floor')) lobby.floor = q.get('floor') as LobbyState['floor'];
+  if (q.get('monster')) lobby.monster = q.get('monster') as MonsterKind;
   // like main.ts: clients get no join link (session.joinLink() is host-only); &avail=list passes explicit lists
   const m: LobbyModel = {
     lobby, localId: role === 'client' ? 'p2' : 'p1', role, joinLink: role === 'client' ? null : `${location.origin}/#join=KRV482`,
@@ -66,6 +73,17 @@ function hudModel(over: Partial<HudModel> = {}): HudModel {
     phase: 'play', life: 'alive', role: 'survivor', objective: MOCK.objective, timeLeft: 252.4, stamina: 0.62,
     flashBattery: 0.71, flashlightOn: true, carrying: MOCK.items, fps: null, ...over,
   };
+}
+
+/** Hunt HUD of the monster player for a kind: its abilities on 1..4 at mixed cooldowns, grab, survivors left. */
+function hunterAbilities(kind: MonsterKind): AbilityModel[] {
+  const cds = [0, 0.62, 0.15, 1];
+  const secs = [0, 18.4, 1.3, 45];
+  return monsterAbilities(kind).slice(0, 4).map((id, i) => ({ id, key: ui.key(`ability${i + 1}`), cooldown01: cds[i], seconds: secs[i] }));
+}
+function hunterHud(kind: MonsterKind, over: Partial<HunterHudModel> = {}): HudModel {
+  const hunter: HunterHudModel = { monster: kind, grab: { key: ui.key('hit'), cooldown01: 0, inRange: false }, survivors: { left: 3, total: 4 }, ...over };
+  return hudModel({ role: 'monster', carrying: [], objective: [], abilities: hunterAbilities(kind), hunter });
 }
 
 function scoreModel(): ScoreboardModel {
@@ -119,7 +137,9 @@ function show(id: string): void {
       if (arg === 'bad') requestAnimationFrame(() => (document.querySelector('.es-dialog .es-btn.is-primary') as HTMLButtonElement)?.click());
       break;
     case 'lobby': {
-      const m = arg === 'solo' ? lobbyModel('solo', 1) : arg === 'client' ? lobbyModel('client', 3) : arg === 'hunt' ? lobbyModel('host', 4, 'hunt') : arg === 'ready' ? (() => { const x = lobbyModel('host', 3); x.lobby.players.forEach((p) => { p.ready = true; p.connected = true; }); return x; })() : lobbyModel('host', 3);
+      const m = arg === 'solo' ? lobbyModel('solo', 1) : arg === 'client' ? lobbyModel('client', 3) : arg === 'hunt' ? lobbyModel('host', 4, 'hunt')
+        : arg === 'huntclient' ? lobbyModel('client', 3, 'hunt')
+        : arg === 'ready' ? (() => { const x = lobbyModel('host', 3); x.lobby.players.forEach((p) => { p.ready = true; p.connected = true; }); return x; })() : lobbyModel('host', 3);
       ui.lobby(m, lobbyHandlers);
       break;
     }
@@ -142,7 +162,16 @@ function show(id: string): void {
         camlow: () => { ui.hud(hudModel({ objective: MOCK.objectiveDone })); ui.camHud({ rec: true, recSeconds: 2741, roundSeconds: 300, battery: 0.09, nightVision: true }); },
         downed: () => { ui.hud(hudModel({ life: 'downed', downed: { progress: 0.34, needed: 6, bleedout: 0.72 } })); },
         spectator: () => { ui.hud(hudModel({ life: 'spectator', spectating: MOCK.names[1] })); },
-        hunter: () => { ui.hud(hudModel({ role: 'monster', carrying: [], abilities: MOCK.abilities.map((label, i) => ({ label, key: String(i + 1), cooldown01: [0, 0.6, 0.15, 1][i] })) })); },
+        hunter: () => { ui.hud(hunterHud('clerk')); },
+        'hunter-mannequins': () => { ui.hud(hunterHud('mannequins', { observed: true })); },
+        'hunter-lady': () => { ui.hud(hunterHud('pool_lady', { grab: { key: ui.key('hit'), cooldown01: 0, inRange: true } })); },
+        'hunter-legacy': () => { ui.hud(hudModel({ role: 'monster', carrying: [], abilities: MOCK.abilities.map((label, i) => ({ label, key: String(i + 1), cooldown01: [0, 0.6, 0.15, 1][i] })) })); },
+        // &ability=id, &dist=metres from the event position (default 3); &dist=none passes no positions
+        strike: () => {
+          ui.hud(hudModel());
+          const d = q.get('dist');
+          ui.abilityHit(q.get('ability') ?? 'cut_lights', d === 'none' ? undefined : { pos: { x: Number(d ?? 3), z: 0 }, listener: { x: 0, z: 0 } });
+        },
         closing: () => { ui.hud(hudModel({ phase: 'closing', timeLeft: 0, flashBattery: 0.08, stamina: 0.1, objective: MOCK.objectiveDone, reviving: { name: MOCK.names[2], progress: 0.5 } })); },
         escaped: () => { ui.hud(hudModel({ life: 'escaped', carrying: [] })); },
         toasts: () => { ui.hud(hudModel({ fps: 58.6 })); MOCK.toasts.forEach(([text, kind]) => ui.toast(text, kind)); },
@@ -163,9 +192,28 @@ function show(id: string): void {
       ui.pause({ resume: () => note('resume'), settings: () => note('settings'), leave: () => note('leave') }, { solo: arg === 'solo', host: arg === 'host' });
       break;
     case 'debrief': {
-      const reel = ui.debrief(debriefModel(), arg === 'client' ? { menu: () => note('menu') } : { again: () => note('again'), lobby: () => note('lobby'), menu: () => note('menu') });
+      const skip = () => note('skip');
+      const reel = ui.debrief(debriefModel(), arg === 'client' ? { menu: () => note('menu'), skip } : { again: () => note('again'), lobby: () => note('lobby'), menu: () => note('menu'), skip });
       reel.append(Object.assign(document.createElement('div'), { id: 'reelstub' }));
-      ui.debriefClip(0);
+      // &tape=0,2: the clips the reel really plays (UI.debriefPlaylist)
+      if (q.get('tape') !== null) ui.debriefPlaylist(q.get('tape') ? q.get('tape')!.split(',').map(Number) : []);
+      if (arg === 'loading') ui.debriefClip(-1);
+      else if (arg === 'done') ui.debriefReelDone();
+      else ui.debriefClip(Number(q.get('clip') ?? 1), Number(q.get('p') ?? 0.4));
+      break;
+    }
+    case 'note': {
+      // note-<n>: the n-th note (1-based) picked up in the round; &notes=29 with note-30 completes the Archive
+      ui.hud(hudModel());
+      const n = NOTES[Math.max(0, Math.min(NOTES.length - 1, Number(arg ?? 1) - 1))];
+      ui.readNote(n.id, { closed: () => note('note-closed') });
+      break;
+    }
+    case 'ending': {
+      // ending: the real timing (&scale=0.2 for a quicker look); ending-title / ending-credits jump ahead
+      const scale = Number(q.get('scale') ?? 1);
+      ui.ending({ done: () => note('ending-done') }, arg === 'title' ? { lines: [], timeScale: scale } : { timeScale: scale });
+      if (arg === 'credits') (document.querySelector('.es-ending') as HTMLElement | null)?.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', bubbles: true }));
       break;
     }
     case 'unlocks':
@@ -194,6 +242,8 @@ interface SandboxApi {
   log: string[];
   show(id: string): void;
   hudModel(over?: Partial<HudModel>): HudModel;
+  /** ability ids on keys 1..4 for a monster kind (catalog monsterAbilities: what the lobby lists and the client sends) */
+  abilities(kind: string): string[];
   /** runs hud(model) n times; returns DOM mutation records observed (0 expected for an unchanged model) */
   hudMutations(n: number, scenario?: 'same' | 'timer' | 'stamina'): Promise<{ calls: number; records: number; ms: number }>;
 }
@@ -201,6 +251,7 @@ const api: SandboxApi = {
   log,
   show,
   hudModel,
+  abilities: (kind) => monsterAbilities(kind),
   async hudMutations(n, scenario = 'same') {
     const change = (mm: HudModel, i: number) => {
       if (scenario === 'timer') mm.timeLeft -= i / 60;

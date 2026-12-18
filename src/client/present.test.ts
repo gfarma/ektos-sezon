@@ -42,4 +42,17 @@ describe('url params', () => {
     expect(parseParams('?seed=abc', '').seed).toBeNull();
     expect(parseParams('?players=9', '').players).toBe(4);
   });
+
+  it('parses the lobby-choice params (floor, monster, mode, hunter) and rejects unknown ids', () => {
+    const p = parseParams('?autostart=host&floor=pool&monster=pool_lady&mode=hunt&hunter=p2', '');
+    expect(p).toMatchObject({ floor: 'pool', monster: 'pool_lady', mode: 'hunt', hunter: 'p2' });
+    const bad = parseParams('?floor=attic&monster=ghost&mode=pvp&hunter=p9', '');
+    expect(bad).toMatchObject({ floor: null, monster: null, mode: null, hunter: null });
+    expect(parseParams('?hunter=random', '').hunter).toBe('random');
+  });
+
+  it('parses the Sim test flags (nodirector, nocatch); absent or 0 = off', () => {
+    expect(parseParams('?nodirector=1&nocatch=1', '')).toMatchObject({ nodirector: true, nocatch: true });
+    expect(parseParams('?nodirector=0', '')).toMatchObject({ nodirector: false, nocatch: false });
+  });
 });

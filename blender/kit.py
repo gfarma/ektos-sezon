@@ -26,6 +26,15 @@ Frames (three-space, node local, metres; GLB node frame == this frame):
   ANCHOR_call = centre of the call-button panel (x = elevatorW/2 + 0.20, y = 1.10, on its front face).
 - KIT_wall_exit carries ANCHOR_sign = the FINAL pose of PROP_exit_sign's origin (y already = props.json
   exit_sign.mount): parent the sign to it with an identity transform and do NOT add the mount again.
+- KIT_wall_stairs (wave 2): doorway opening in a heavy steel fire door frame; ANCHOR_hinge_L/R_stairs like the doorway,
+  ANCHOR_sign_stairs like the exit's ANCHOR_sign. Its leaf is KIT_door_fire_leaf (same frame as KIT_door_leaf; push
+  plates on both faces, so it may swing either way).
+- KIT_pool_basin (wave 2): water quad at kit.json poolWaterY over the basin floor at -poolDepth, x, z in
+  [-cell/2, cell/2], placed at the cell centre like KIT_floor (the pool cell gets no KIT_floor).
+- KIT_pool_side (wave 2): placed like a half-wall on an edge between a pool cell (+Z side) and a non-pool cell:
+  coping z in [0, poolCoping] with its top at y = 0 on the edge line, tiled wall face down to -poolDepth. Straight
+  runs and inner (concave) pool corners close; an OUTER (convex) pool corner would leave a poolCoping-square gap.
+- Triangle budget (wave 2): every wall piece <= 600 triangles with its children (window <= 700).
 AO is baked IN CONTEXT (floor and ceiling tiles, neighbour walls, the matching half-wall behind) into one atlas.
 Floor and ceiling tiles bake to 1 (instanced in every cell, open or walled, so they cannot carry wall contact
 shadows); hidden contact faces (wall backs on the edge line, slab ends) are filled with the median AO
@@ -145,6 +154,23 @@ def casing(p, x0, x1, y1, mat="trim", w=CAS_W, pr=CAS_P, y0=0.0):
     p.box((x0 - w, y1, T), (x1 + w, y1 + w, T + pr), mat, bevel=0.003)
 
 
+def chbar(p, axis, a0, a1, c0, c1, z0, z1, mat, ch=0.004):
+    """Bar along 'X' or 'Y' from a0 to a1, cross-section c0..c1 (x for a Y bar, y for an X bar) by z0..z1, its two
+    +Z (room side) long edges chamfered by ch: 20 triangles where a bevelled box costs 44."""
+    if axis == "Y":
+        poly = [(c0, z0), (c1, z0), (c1, z1 - ch), (c1 - ch, z1), (c0 + ch, z1), (c0, z1 - ch)]
+    else:
+        poly = [(z0, c0), (z1 - ch, c0), (z1, c0 + ch), (z1, c1 - ch), (z1 - ch, c1), (z0, c1)]
+    p.extrude(poly, a0, a1, mat, axis=axis)
+
+
+def casing_lite(p, x0, x1, y1, y0, mat="trim", w=CAS_W, pr=CAS_P):
+    """casing() from chamfered extrusions (60 triangles instead of 132), for pieces repeated many times per level."""
+    chbar(p, "Y", y0, y1, x0 - w, x0, T, T + pr, mat)
+    chbar(p, "Y", y0, y1, x1, x1 + w, T, T + pr, mat)
+    chbar(p, "X", x0 - w, x1 + w, y1, y1 + w, T, T + pr, mat)
+
+
 # ------------------------------------------------------------------------------------------------ pieces
 
 def piece_floor():
@@ -201,49 +227,67 @@ def piece_exit():
 
 
 def piece_window():
+    """Window half-wall, built lean because a level holds about 60 of them (wave 1: 3,028 triangles, 2,080 of them in
+    two 28 x 8 cloth sheets): one mitred frame sweep, two crossing glazing bars, panes without edge faces (the frame
+    hides them; only the broken pane's jagged edge gets faces), chamfered extrusions instead of bevelled boxes, and two
+    pleated curtain strips (folds sampled at four phases, ragged hem) inside the reveal."""
     p = C.Part()
     x0, x1, y0, y1 = -WW / 2, WW / 2, WSILL, WSILL + WH
     wall_slab(p, [(x0, x1, y0, y1)])
     fw = 0.05
     fz0, fz1 = 0.012, 0.058
-    # frame: jambs, head, sill, mullion, transom
-    p.box((x0, y0, fz0), (x0 + fw, y1, fz1), "frame", bevel=0.004)
-    p.box((x1 - fw, y0, fz0), (x1, y1, fz1), "frame", bevel=0.004)
-    p.box((x0 + fw, y1 - fw, fz0), (x1 - fw, y1, fz1), "frame", bevel=0.004)
-    p.box((x0 + fw, y0, fz0), (x1 - fw, y0 + fw, fz1), "frame", bevel=0.004)
+    # frame: a closed (inset, z) loop swept around the opening, chamfered on its room-side inner edge
+    p.frame(0.0, (y0 + y1) / 2, WW / 2, WH / 2, [(0.0, fz0), (fw, fz0), (fw, fz1 - 0.008), (fw - 0.008, fz1), (0.0, fz1)],
+            "frame")
     ty0, ty1 = 1.82, 1.86
-    p.box((-0.025, y0 + fw, fz0), (0.025, y1 - fw, fz1), "frame", bevel=0.004)
-    p.box((x0 + fw, ty0, fz0), (-0.025, ty1, fz1), "frame", bevel=0.004)
-    p.box((0.025, ty0, fz0), (x1 - fw, ty1, fz1), "frame", bevel=0.004)
+    chbar(p, "Y", y0 + fw, y1 - fw, -0.025, 0.025, fz0, fz1, "frame")  # mullion
+    chbar(p, "X", x0 + fw, x1 - fw, ty0, ty1, fz0, fz1, "frame")  # transom
     gz0, gz1 = 0.033, 0.037
-    p.box((x0 + fw, y0 + fw, gz0), (-0.025, ty0, gz1), "glass")
-    p.box((x0 + fw, ty1, gz0), (-0.025, y1 - fw, gz1), "glass")
-    p.box((0.025, ty1, gz0), (x1 - fw, y1 - fw, gz1), "glass")
-    # lower right pane broken: jagged missing corner
+    panes = [[(x0 + fw, y0 + fw), (-0.025, y0 + fw), (-0.025, ty0), (x0 + fw, ty0)],
+             [(x0 + fw, ty1), (-0.025, ty1), (-0.025, y1 - fw), (x0 + fw, y1 - fw)],
+             [(0.025, ty1), (x1 - fw, ty1), (x1 - fw, y1 - fw), (0.025, y1 - fw)]]
+    p.slab(panes, gz0, gz1, "glass", "glass", lambda a, b: None)
+    # lower right pane broken: jagged missing corner (edge faces only along the break)
     xa, xb, ya, yb = 0.025, x1 - fw, y0 + fw, ty0
     pane = [(xa, ya), (xb, ya), (xb, 1.30), (0.58, 1.37), (0.63, 1.46), (0.50, 1.53), (0.56, 1.62), (0.44, 1.70),
             (0.50, yb), (xa, yb)]
-    p.extrude(pane, gz0, gz1, "glass", axis="Z")
-    # inside: stool, apron, casing
-    p.box((x0 - 0.10, y0, 0.058), (x1 + 0.10, y0 + 0.025, T + 0.018), "trim", bevel=0.004)
-    p.box((x0 - 0.07, y0 - 0.07, T), (x1 + 0.07, y0, T + 0.012), "trim", bevel=0.002)
-    casing(p, x0, x1, y1, y0=y0 + 0.025)
-    # curtain rod + ragged curtain inside the reveal
-    p.tube([(x0, y1 - 0.03, 0.086), (x1, y1 - 0.03, 0.086)], 0.007, "brass", segs=8)
 
-    def curtain(xl, xr, top, length, rag, seed):
-        def f(u, v):
-            ln = length + rag * (math.sin(u * 23.1 + seed) * 0.5 + (C.hash01(round(u * 40), seed) - 0.5))
-            x = xl + (xr - xl) * u + 0.01 * math.sin(v * 3 + u * 5)
-            y = top - v * ln
-            z = 0.079 + 0.011 * math.sin(u * math.pi * 9 + seed) * (1.0 - 0.35 * v)
-            return (x, y, z)
-        p.sheet(f, 28, 8, "curtain", thick=0.003)
-    curtain(x0 + 0.03, -0.12, y1 - 0.035, 1.02, 0.22, 1.0)
-    curtain(0.42, x1 - 0.03, y1 - 0.035, 0.55, 0.18, 4.0)
-    for k in range(7):  # curtain ring sleeves on the rod
-        x = x0 + 0.05 + k * 0.095
-        p.cyl((x - 0.006, y1 - 0.03, 0.086), 0.011, 0.012, "brass", segs=8, axis="X")
+    def on_frame(q):
+        return abs(q[0] - xa) < 1e-6 or abs(q[0] - xb) < 1e-6 or abs(q[1] - ya) < 1e-6 or abs(q[1] - yb) < 1e-6
+    p.slab([pane], gz0, gz1, "glass", "glass", lambda a, b: None if (on_frame(a) and on_frame(b)) else "glass")
+    # inside: bullnosed stool, apron, casing
+    zs0, zs1 = 0.058, T + 0.018
+    p.extrude([(zs0, y0), (zs1 - 0.004, y0), (zs1, y0 + 0.006), (zs1, y0 + 0.019), (zs1 - 0.004, y0 + 0.025), (zs0, y0 + 0.025)],
+              x0 - 0.10, x1 + 0.10, "trim", axis="X")
+    p.box((x0 - 0.07, y0 - 0.07, T), (x1 + 0.07, y0, T + 0.012), "trim")
+    casing_lite(p, x0, x1, y1, y0 + 0.025)
+    # curtain rod + ring sleeves + two pleated curtains inside the reveal
+    ry, rz = y1 - 0.03, 0.086
+    p.tube([(x0, ry, rz), (x1, ry, rz)], 0.007, "brass", segs=6)
+    for k in range(7):
+        p.cyl((x0 + 0.05 + k * 0.095 - 0.006, ry, rz), 0.011, 0.012, "brass", segs=6, axis="X", caps=False)
+
+    def curtain(xl, xr, top, length, rag, seed, n):
+        """Pleated strip: n columns sampling each fold at four phases (0, +amp, 0, -amp about z = 0.079; 11 mm, the
+        wave-1 sheet's fold depth), each column hanging to its own ragged hem height; front and back skins 3 mm apart,
+        closed by hem, top and side faces. Four phases, not a zigzag: smooth normals (common.SOFT_MATS) on a zigzag
+        average to +Z at EVERY vertex, and the folds vanished from the lighting (seen in game, 13 columns)."""
+        zc, amp, th = 0.079, 0.011, 0.003
+        verts, faces = [], []
+        for i in range(n):
+            u = i / (n - 1)
+            ln = length + rag * (math.sin(u * 23.1 + seed) * 0.5 + (C.hash01(i, seed) - 0.5))
+            s = (0.0, 1.0, 0.0, -1.0)[i % 4] * amp
+            x = xl + (xr - xl) * u
+            verts += [(x, top, zc + s), (x, top - ln, zc + 0.65 * s), (x, top, zc + s - th), (x, top - ln, zc + 0.65 * s - th)]
+        for i in range(n - 1):
+            a, b = 4 * i, 4 * (i + 1)
+            faces += [[a, a + 1, b + 1, b], [a + 2, b + 2, b + 3, a + 3], [a + 1, a + 3, b + 3, b + 1], [a, b, b + 2, a + 2]]
+        e = 4 * (n - 1)
+        faces += [[0, 2, 3, 1], [e, e + 1, e + 3, e + 2]]
+        p.poly_faces(verts, faces, "curtain")
+    curtain(x0 + 0.03, -0.12, y1 - 0.035, 1.02, 0.22, 1.0, 19)
+    curtain(0.42, x1 - 0.03, y1 - 0.035, 0.55, 0.18, 4.0, 10)
     cut = (x0 - 0.10, x1 + 0.10)
     trims(p, chair_cut=[cut])
     return p
@@ -253,30 +297,33 @@ CALL_X, CALL_Y = ELEV_W / 2 + 0.20, 1.10  # call-button panel centre (where leve
 
 
 def piece_elevator():
+    """Lean since wave 2 (890 -> under 600 triangles with its children): chamfered extrusions for the marble
+    surround, a 12-step dial, single-quad ticks, plain boxes where a 2 mm bevel was invisible."""
     p = C.Part()
     x0, x1 = -ELEV_W / 2, ELEV_W / 2
     wall_slab(p, [(x0, x1, 0.0, DH)], opening_mat="marble_top")
     # marble surround
     sw = 0.10
-    p.box((x0 - sw, 0.0, T), (x0, DH + sw, T + 0.016), "marble_top", bevel=0.004)
-    p.box((x1, 0.0, T), (x1 + sw, DH + sw, T + 0.016), "marble_top", bevel=0.004)
-    p.box((x0, DH, T), (x1, DH + sw, T + 0.016), "marble_top", bevel=0.004)
+    chbar(p, "Y", 0.0, DH + sw, x0 - sw, x0, T, T + 0.016, "marble_top")
+    chbar(p, "Y", 0.0, DH + sw, x1, x1 + sw, T, T + 0.016, "marble_top")
+    chbar(p, "X", x0, x1, DH, DH + sw, T, T + 0.016, "marble_top")
     # shaft back plate and threshold
     p.box((x0, 0.0, 0.0), (x1, DH, 0.004), "metal_painted")
-    p.box((x0, 0.0, 0.004), (x1, 0.006, T + 0.012), "metal_chrome", bevel=0.002)
+    p.box((x0, 0.0, 0.004), (x1, 0.006, T + 0.012), "metal_chrome")
     # floor indicator: brass half-dial
     cy = DH + sw + 0.07
-    arc = [(0.15 * math.cos(math.pi * i / 16), cy + 0.15 * math.sin(math.pi * i / 16)) for i in range(17)]
+    arc = [(0.15 * math.cos(math.pi * i / 12), cy + 0.15 * math.sin(math.pi * i / 12)) for i in range(13)]
     p.extrude(arc, T, T + 0.008, "brass", axis="Z")
-    p.box((-0.16, cy - 0.012, T), (0.16, cy, T + 0.010), "brass", bevel=0.002)
-    for i in range(7):  # floor ticks
+    p.box((-0.16, cy - 0.012, T), (0.16, cy, T + 0.010), "brass")
+    for i in range(7):  # floor ticks: single quads 1 mm proud of the dial face
         a = math.pi * (0.12 + 0.76 * i / 6)
-        cx, cyy = 0.125 * math.cos(a), cy + 0.125 * math.sin(a)
-        p.boxc((cx, cyy, T + 0.009), (0.012, 0.012, 0.002), "metal_painted", xf=C.rot("Z", math.degrees(a), (cx, cyy, T + 0.009)))
+        r_, t_ = C.Vector((math.cos(a), math.sin(a), 0.0)) * 0.006, C.Vector((-math.sin(a), math.cos(a), 0.0)) * 0.006
+        c_ = C.Vector((0.125 * math.cos(a), cy + 0.125 * math.sin(a), T + 0.009))
+        p.poly_faces([c_ - r_ - t_, c_ + r_ - t_, c_ + r_ + t_, c_ - r_ + t_], [[0, 1, 2, 3]], "metal_painted", recalc=False)
     # call panel
-    p.box((CALL_X - 0.04, CALL_Y - 0.10, T), (CALL_X + 0.04, CALL_Y + 0.10, T + 0.006), "brass", bevel=0.002)
-    p.cyl((CALL_X, CALL_Y - 0.04, T + 0.006), 0.012, 0.006, "plastic_white", segs=12, axis="Z")
-    p.cyl((CALL_X, CALL_Y + 0.04, T + 0.006), 0.012, 0.006, "plastic_white", segs=12, axis="Z")
+    p.box((CALL_X - 0.04, CALL_Y - 0.10, T), (CALL_X + 0.04, CALL_Y + 0.10, T + 0.006), "brass")
+    p.cyl((CALL_X, CALL_Y - 0.04, T + 0.006), 0.012, 0.006, "plastic_white", segs=8, axis="Z")
+    p.cyl((CALL_X, CALL_Y + 0.04, T + 0.006), 0.012, 0.006, "plastic_white", segs=8, axis="Z")
     cut = (x0 - sw, x1 + sw)
     trims(p, base_cut=[cut], chair_cut=[cut], pic_cut=[(-0.2, 0.2), cut])
     return p, cy
@@ -285,7 +332,9 @@ def piece_elevator():
 def elevator_leaf(side):
     p = C.Part()
     w = ELEV_W / 2
-    p.box((-w / 2, 0.004, -0.015), (w / 2, DH - 0.004, 0.015), "metal_chrome", bevel=0.002)
+    c_ = 0.002  # octagonal section (all four long edges chamfered) extruded up: 28 triangles
+    p.extrude([(-w / 2 + c_, -0.015), (w / 2 - c_, -0.015), (w / 2, -0.015 + c_), (w / 2, 0.015 - c_), (w / 2 - c_, 0.015),
+               (-w / 2 + c_, 0.015), (-w / 2, 0.015 - c_), (-w / 2, -0.015 + c_)], 0.004, DH - 0.004, "metal_chrome", axis="Y")
     # brushed panel lines (shallow grooves read in AO) on both faces
     for y in (0.75, 1.5):
         p.box((-w / 2 + 0.03, y - 0.004, 0.015), (w / 2 - 0.03, y + 0.004, 0.017), "metal_chrome")
@@ -296,7 +345,100 @@ def elevator_leaf(side):
 def elevator_needle():
     p = C.Part()
     p.box((-0.004, 0.0, 0.0), (0.004, 0.115, 0.003), "metal_painted")
-    p.cyl((0.0, 0.0, 0.0), 0.012, 0.006, "brass", segs=12, axis="Z")
+    p.cyl((0.0, 0.0, 0.0), 0.012, 0.006, "brass", segs=8, axis="Z")
+    return p
+
+
+# ------------------------------------------------------------------------------------------------ wave 2 pieces
+
+POOL_D = K.get("poolDepth", 1.6)
+POOL_WATER_Y = K.get("poolWaterY", -0.35)
+POOL_COPING = K.get("poolCoping", 0.3)  # contract request: kit.json poolCoping (kit.json text says "0.3 m")
+FIRE_FW = 0.11  # fire door frame face width (the exit casing is 0.06, wood casings 0.07)
+
+
+def piece_stairs():
+    """Stairwell door: the doorway opening (doorW x doorH) in a heavy pressed-steel fire door frame (8.5 cm face with a
+    raised stop bead along the opening, 1.8 cm proud at most like every trim), steel lining in the reveal, a sign
+    plate + conduit above for the sign on ANCHOR_sign, hinge anchors like the doorway. Its leaf is KIT_door_fire_leaf."""
+    p = C.Part()
+    x0, x1 = -DW / 2, DW / 2
+    wall_slab(p, [(x0, x1, 0.0, DH)], opening_mat="metal_painted")
+    f = FIRE_FW
+
+    def section(e, s):
+        """(across, z) section of the frame face, stepped 1.0 / 1.4 / 1.8 cm proud toward the opening; e = the opening
+        edge, s = +1 when the face grows toward +across."""
+        return [(e, T), (e + s * f, T), (e + s * f, T + 0.006), (e + s * (f - 0.006), T + 0.010), (e + s * 0.055, T + 0.010),
+                (e + s * 0.050, T + 0.014), (e + s * 0.032, T + 0.014), (e + s * 0.027, T + 0.018), (e, T + 0.018)]
+    for e, s in ((x0, -1), (x1, 1)):  # legs to the top of the head (the head butts in between them)
+        poly = section(e, s)
+        p.extrude(poly if s < 0 else poly[::-1], 0.0, DH + f, "metal_painted", axis="Y")
+    p.extrude([(z, y) for (y, z) in section(DH, 1)], x0, x1, "metal_painted", axis="X")
+    # sign plate + surface conduit to the ceiling (like the exit piece)
+    p.box((-0.23, 2.32, T), (0.23, 2.58, T + 0.010), "metal_painted")
+    p.tube([(0.19, 2.58, T + 0.008), (0.19, H, T + 0.008)], 0.008, "metal_painted", segs=6, caps=False)
+    p.box((0.17, 2.70, T), (0.21, 2.74, T + 0.017), "metal_painted")
+    cut = (x0 - f, x1 + f)
+    trims(p, base_cut=[cut], chair_cut=[cut], pic_cut=[(-0.25, 0.25)])
+    return p
+
+
+def fire_leaf():
+    """Stairwell fire door leaf, same frame as KIT_door_leaf (hinge axis at the origin, x in [0, w], 1 cm floor gap):
+    pressed-steel slab with a wired-glass vision panel in glazing beads, push plates and kick plates on BOTH faces (it
+    may swing either way), three hinge knuckles on the hinge edge and an overhead closer on the +Z head."""
+    p = C.Part()
+    w = DW - LEAF_GAP_W
+    h0 = LEAF_GAP_H / 2
+    h1 = h0 + DH - LEAF_GAP_H
+    t = LEAF_T / 2
+    vx0, vx1, vy0, vy1 = w / 2 - 0.09, w / 2 + 0.09, 1.22, 1.82
+    polys = C.grid_polys([0.0, vx0, vx1, w], [h0, vy0, vy1, h1], lambda cx, cy: not (vx0 < cx < vx1 and vy0 < cy < vy1))
+    p.slab(polys, -t, t, "metal_painted", "metal_painted", lambda a, b: "metal_painted")
+    p.slab([[(vx0, vy0), (vx1, vy0), (vx1, vy1), (vx0, vy1)]], -0.003, 0.003, "glass", "glass", lambda a, b: None)
+    hw, hh, cy = (vx1 - vx0) / 2 + 0.014, (vy1 - vy0) / 2 + 0.014, (vy0 + vy1) / 2
+    for sg in (1, -1):  # glazing beads, overlapping the glass edge by 4 mm
+        p.frame(w / 2, cy, hw, hh, [(0.0, sg * t), (0.018, sg * t), (0.018, sg * (t + 0.004)), (0.006, sg * (t + 0.008)),
+                                    (0.0, sg * (t + 0.006))], "metal_painted")
+        za, zb = sorted((sg * t, sg * (t + 0.002)))
+        p.box((w - 0.17, 1.00, za), (w - 0.07, 1.32, zb), "metal_chrome")  # push plate
+        p.box((0.03, h0 + 0.02, za), (w - 0.03, 0.27, zb), "metal_chrome")  # kick plate
+    for y in (0.22, 1.05, 1.88):  # hinge knuckles on the hinge edge
+        p.cyl((0.0, y, 0.0), 0.007, 0.09, "metal_chrome", segs=8)
+    p.box((0.08, 1.95, t), (0.36, 2.02, t + 0.045), "metal_painted", bevel=0.006)  # closer
+    return p
+
+
+def piece_pool_basin():
+    """One pool cell: water surface quad at poolWaterY (M_pool_water) over the basin floor quad at -poolDepth
+    (M_pool_tile), both facing up, x, z in [-cell/2, cell/2], no side walls (KIT_pool_side makes the edges)."""
+    p = C.Part()
+    for y, m in ((POOL_WATER_Y, "pool_water"), (-POOL_D, "pool_tile")):
+        p.poly_faces([(-HX, y, HX), (HX, y, HX), (HX, y, -HX), (-HX, y, -HX)], [[0, 1, 2, 3]], m, recalc=False)
+    return p
+
+
+def piece_pool_side():
+    """Edge of a pool cell, placed like a half-wall (edge line z = 0, +Z into the pool cell): a bullnosed stone coping
+    over z in [0, poolCoping] whose top is at y = 0 on the edge line (flush with the walkable floor) and falls 8 mm
+    toward the water, then the tiled wall face 5 cm under the coping's nose down to -poolDepth with a small cove into
+    the basin floor. The coping top FALLS (not flat) so two pieces meeting at an inner corner intersect along the
+    diagonal instead of z-fighting over their 0.3 x 0.3 m overlap. The wall face is one-sided (behind it is earth
+    under the neighbour's floor); at an inner corner each face's end is hidden behind the other one."""
+    p = C.Part()
+    cw, th = POOL_COPING, 0.05
+    k = 0.008 / cw
+
+    def ytop(z):
+        return -k * z
+    p.extrude([(0.0, -th), (cw - 0.015, -th), (cw - 0.004, -th + 0.006), (cw, -th + 0.018), (cw, ytop(cw) - 0.012),
+               (cw - 0.004, ytop(cw) - 0.003), (cw - 0.012, ytop(cw - 0.012)), (0.0, 0.0)], -HX, HX, "marble_top", axis="X")
+    zf, cove = cw - 0.05, 0.05
+    p.poly_faces([(-HX, -POOL_D + cove, zf), (HX, -POOL_D + cove, zf), (HX, -th, zf), (-HX, -th, zf)], [[0, 1, 2, 3]],
+                 "pool_tile", recalc=False)
+    p.poly_faces([(-HX, -POOL_D, zf + cove), (HX, -POOL_D, zf + cove), (HX, -POOL_D + cove, zf), (-HX, -POOL_D + cove, zf)],
+                 [[0, 1, 2, 3]], "pool_tile", recalc=False)
     return p
 
 
@@ -504,16 +646,21 @@ def build():
     leaf = add("KIT_door_leaf", door_leaf())
     add("KIT_door_double_leaf", double_leaf())
     add("KIT_door_exit_leaf", exit_leaf())
+    st = add("KIT_wall_stairs", piece_stairs())
+    add("KIT_door_fire_leaf", fire_leaf())
+    add("KIT_pool_basin", piece_pool_basin())
+    add("KIT_pool_side", piece_pool_side())
     C.make_object("KIT_elevator_leaf_L", elevator_leaf("L"), parent=el, loc=(-ELEV_W / 4, 0.0, 0.05))
     C.make_object("KIT_elevator_leaf_R", elevator_leaf("R"), parent=el, loc=(ELEV_W / 4, 0.0, 0.05))
     C.make_object("KIT_elevator_needle", elevator_needle(), parent=el, loc=(0.0, dial_y, T + 0.008))
     # Node names are unique per GLB (Blender object names), so anchors carry the piece as a suffix:
     # the runtime finds them by PREFIX inside the piece (ANCHOR_hinge_L*, ANCHOR_hinge_R*).
-    for ob, ow, tag in ((dw, DW, "doorway"), (ex, DW, "exit"), (db, DDW, "double")):
+    for ob, ow, tag in ((dw, DW, "doorway"), (ex, DW, "exit"), (db, DDW, "double"), (st, DW, "stairs")):
         C.make_empty("ANCHOR_hinge_L_" + tag, ob, (-ow / 2 + LEAF_GAP_W / 2, 0.0, 0.0))
         C.make_empty("ANCHOR_hinge_R_" + tag, ob, (ow / 2 - LEAF_GAP_W / 2, 0.0, 0.0), rot_three=("Y", 180))
     sign_mount = C.PROPS["props"]["exit_sign"].get("mount", 2.35)
     C.make_empty("ANCHOR_sign", ex, (0.0, sign_mount, T + 0.010))
+    C.make_empty("ANCHOR_sign_stairs", st, (0.0, sign_mount, T + 0.010))
     C.make_empty("ANCHOR_call", el, (CALL_X, CALL_Y, T + 0.006))
     C.make_empty("ANCHOR_plaque", leaf, ((DW - LEAF_GAP_W) / 2, 1.57, LEAF_T / 2 + 0.001))
     return roots
@@ -523,8 +670,17 @@ def context_for(name, ob, coll):
     """Occluders around a piece placed at the origin of its bake slot (three-space, relative)."""
     ctx = []
     walls = name.startswith("KIT_wall")
-    if name in ("KIT_floor", "KIT_ceiling"):
+    if name in ("KIT_floor", "KIT_ceiling", "KIT_pool_basin"):
         pass  # coplanar neighbour tiles cannot occlude a plane; a coplanar occluder only adds self-hit noise
+    elif name == "KIT_pool_side":
+        # basin floor under the pool cell + the neighbouring pool sides along the run (coping and wall); the water is
+        # not an occluder for ambient light, and the walkable floor behind the edge line is level with the coping
+        cw, zf = POOL_COPING, POOL_COPING - 0.05
+        ctx.append(((-3 * HX, -POOL_D - 0.05, 0.0), (3 * HX, -POOL_D, CELL)))
+        for sx in (-1, 1):
+            xa, xb = sorted((sx * HX, sx * 3 * HX))
+            ctx.append(((xa, -0.05, 0.0), (xb, 0.0, cw)))
+            ctx.append(((xa, -POOL_D, 0.0), (xb, -0.05, zf)))
     elif name.startswith("KIT_door"):
         ctx.append(((-1.5, -0.05, -1.5), (2.5, 0.0, 1.5)))
     else:
@@ -542,6 +698,7 @@ def back_half(name):
         "KIT_wall": [], "KIT_wall_damaged": [],
         "KIT_wall_doorway": [(-DW / 2, DW / 2, 0.0, DH)],
         "KIT_wall_double": [(-DDW / 2, DDW / 2, 0.0, DH)],
+        "KIT_wall_stairs": [(-DW / 2, DW / 2, 0.0, DH)],
     }.get(name)
 
 
@@ -557,12 +714,19 @@ def main():
             expected[n] = ((-PIL / 2, 0, -PIL / 2), (PIL / 2, H, PIL / 2))
         elif n.startswith("KIT_wall"):
             expected[n] = ((-HX, 0, 0), (HX, H, T))
+        elif n == "KIT_pool_basin":
+            expected[n] = ((-HX, -POOL_D, -HX), (HX, POOL_WATER_Y, HX))
+        elif n == "KIT_pool_side":
+            expected[n] = ((-HX, -POOL_D, 0), (HX, 0, POOL_COPING))
     C.report_nodes(list(roots.values()), expected)
 
     meshes = [o for r in roots.values() for o in C.descendants(r) if o.type == "MESH"]
     def hidden(ob, c, n):
         # a half-wall's back on the edge line is covered by the neighbour's half-wall (or faces the void), its slab
-        # ends by the next piece or the pillar: small islands, filled with the median AO after the bake
+        # ends by the next piece or the pillar: small islands, filled with the median AO after the bake.
+        # The pool coping's back (under the neighbour's floor) and its ends (against the next pool side) likewise.
+        if ob.name == "KIT_pool_side":
+            return (abs(c.z) < 0.003 and n.z < -0.9) or (abs(abs(c.x) - HX) < 0.003 and abs(n.x) > 0.9)
         if not ob.name.startswith("KIT_wall") or ob.parent is not None:
             return False
         return (abs(c.z) < 0.003 and n.z < -0.9) or (abs(abs(c.x) - HX) < 0.003 and abs(n.x) > 0.9 and c.z < T + 1e-3)

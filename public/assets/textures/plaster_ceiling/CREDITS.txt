@@ -5,12 +5,13 @@ author: Lennart Demes (ambientCG)
 licence: CC0 1.0 Universal (public domain)
 date: 2026-12-13
 materials: plaster_ceiling
-process: {"stains":{"seed":71,"cells":5,"coverage":0.13,"strength":0.28,"color":"#8a7048","rim":0.3}}
+maps: color, normal, orm
+process: {"stains":{"seed":71,"cells":6,"coverage":0.13,"strength":0.28,"color":"#8a7048","rim":0.3}}
 orm_sources: ao=white roughness=map metalness=white(scalar decides)
-hash: 0b2feb7c0a51f68e
-file: color.ktx2 187891
+hash: bc5e8d3f111d354f
+file: color.ktx2 188314
 file: normal.ktx2 1314993
 file: orm.ktx2 110579
-file: color_512.ktx2 60499
+file: color_512.ktx2 60450
 file: normal_512.ktx2 314092
 file: orm_512.ktx2 39861

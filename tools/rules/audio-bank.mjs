@@ -14,7 +14,12 @@ export function check(bank, diskFiles, licenceDoc, manifestText) {
     if (id.startsWith('_')) continue;
     checked++;
     const files = (s.files ?? []).map((f) => (typeof f === 'string' ? f : f.file));
-    if (files.length === 0 && !s.synth && !s.bed) violations.push(`${id}: no files, no synth and not an ambience bed`);
+    if (files.length === 0 && !s.synth && !s.bed && !s.mix) violations.push(`${id}: no files, no synth, no mix and not an ambience bed`);
+    for (const l of s.mix?.layers ?? []) {
+      const t = (bank.sounds ?? {})[l.id];
+      if (!t) violations.push(`${id}: mix layer '${l.id}' is not in the bank`);
+      else if (t.mix || t.loop) violations.push(`${id}: mix layer '${l.id}' is a mix or a loop`);
+    }
     if (s.loopAs && !(bank.sounds ?? {})[s.loopAs]?.loop) violations.push(`${id}: loopAs '${s.loopAs}' is missing or does not loop`);
     if (s.synth && !(bank.synths ?? {})[s.synth]) violations.push(`${id}: synth '${s.synth}' has no params`);
     for (const f of files) {
@@ -49,7 +54,7 @@ export function run() {
 
 export function selftest() {
   const bank = {
-    sounds: { door_open: { files: ['door_open_1.ogg'] } },
+    sounds: { door_open: { files: ['door_open_1.ogg'] }, power_down: { mix: { variants: 1, layers: [{ id: 'nope' }] } } },
     assets: { 'door_open_1.ogg': { src: 's', path: 'x' }, 'stray.ogg': { src: 's', path: 'y' } },
     sources: { s: { license: 'CC-BY-NC 4.0' } },
     required: ['slap'],

@@ -26,7 +26,6 @@ export async function waitReady(page: Page, timeout = 90_000): Promise<void> {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function es<T = any>(page: Page, expr: string): Promise<T> {
   return page.evaluate((e) => {
-    // eslint-disable-next-line no-new-func
     return new Function('ES', `return (${e});`)((window as unknown as { __ES: unknown }).__ES);
   }, expr) as Promise<T>;
 }

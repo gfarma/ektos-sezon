@@ -7,6 +7,7 @@
 import * as THREE from 'three';
 import type { Gait, PlayerLife, Stance } from '../../sim/types';
 import { TUNING } from '../../core/config';
+import { LAYER, setLayer } from '../../render/layers';
 import { hashString } from '../../core/rng';
 import ANIM from './anim.json';
 import OUTFIT_FALLBACK from './outfits.json';
@@ -14,8 +15,8 @@ import RIG from './rig.json';
 import { cloneHeld, loadAvatarAssets } from './assets';
 import { AvatarBody, type BodyLimits } from './body';
 import {
-  alignQuat, approach, clamp, DEG, qX, qY, qZ, SIDES, sb, sideSign, slotName, smoothstep, solveArmToAnchor, vec,
-  type GaitParams, type Side,
+  alignQuat, approach, BONE_NAMES, clamp, DEG, qX, qY, qZ, SIDES, sb, sideSign, slotName, smoothstep, solveArmToAnchor, vec,
+  type BoneName, type GaitParams, type Side,
 } from './procedural';
 
 export interface HumanoidState {
@@ -69,6 +70,55 @@ export function resolveOutfit(id: string): OutfitDef {
   return t.get(id) ?? t.get('default') ?? [...t.values()][0];
 }
 
+/**
+ * Material slot colours (slot name without 'M_') for one outfit and per-player seed: the outfit's colours, skin and
+ * hair from the variety palettes when the outfit gives none, and the camcorder-face mask (skin_wrong) derived from
+ * the skin: desaturated toward its own luminance and darkened a little, ashen (anim.json survivor.wrongFace).
+ */
+export function outfitColours(o: OutfitDef, seed: number): Record<string, string | undefined> {
+  const skins = OUTFIT_FALLBACK.skins, hairs = OUTFIT_FALLBACK.hairs;
+  const skin = o.colours.skin ?? skins[seed % skins.length];
+  const c = new THREE.Color().setStyle(skin, THREE.SRGBColorSpace);
+  const l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+  const wf = A.wrongFace;
+  const g = (x: number): number => Math.min(1, (x + (l - x) * wf.desaturate) * wf.lighten);
+  const wrong = new THREE.Color(g(c.r), g(c.g), g(c.b));
+  return {
+    ...o.colours,
+    skin,
+    hair: o.colours.hair ?? hairs[(seed >>> 8) % hairs.length],
+    skin_wrong: `#${wrong.getHexString(THREE.SRGBColorSpace)}`,
+  };
+}
+
+/** Clone every material whose slot has a colour, recoloured; returns the clones (the caller owns and disposes them). */
+export function recolour(root: THREE.Object3D, colours: Record<string, string | undefined>): THREE.Material[] {
+  const owned: THREE.Material[] = [];
+  const cloned = new Map<THREE.Material, THREE.Material>();
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const next = mats.map((mat) => {
+      const hex = colours[slotName(mat).replace(/^M_/, '')];
+      if (!hex) return mat;
+      let c = cloned.get(mat);
+      if (!c) {
+        c = mat.clone();
+        (c as THREE.MeshStandardMaterial).color?.setStyle(hex, THREE.SRGBColorSpace);
+        cloned.set(mat, c);
+        owned.push(c);
+      }
+      return c;
+    });
+    mesh.material = Array.isArray(mesh.material) ? next : next[0];
+  });
+  return owned;
+}
+
+/** Who wears the face: a player (normal face for everyone) or the Guest in 214 (normal face to the eye, wrong to the lens). */
+export type FaceMode = 'player' | 'impostor';
+
 function wrap(a: number): number {
   a = (a + Math.PI) % (2 * Math.PI);
   if (a < 0) a += 2 * Math.PI;
@@ -81,6 +131,7 @@ const _lookF = new THREE.Vector3(), _lookU = new THREE.Vector3(), _lookL = new T
 const _pole = new THREE.Vector3(), _q = new THREE.Quaternion();
 const _qa = new THREE.Quaternion(), _qb = new THREE.Quaternion(), _qc = new THREE.Quaternion();
 const _armDir = new THREE.Vector3();
+const _qBlend = new THREE.Quaternion(), _vBlend = new THREE.Vector3();
 const POLE_REST_ARM = new THREE.Vector3(0, 0, -1);
 const AXIS_Y = new THREE.Vector3(0, 1, 0);
 const ANIM_ARM_DOWN = RIG.armDownDeg * DEG;
@@ -94,7 +145,11 @@ export class HumanoidView {
 
   readonly root: THREE.Group;
   readonly body: AvatarBody;
-  readonly outfit: OutfitDef;
+  /** the face meshes (CHR_survivor_face_normal / _wrong); layers follow setFaceMode() */
+  readonly faces: { normal: THREE.Object3D | null; wrong: THREE.Object3D | null };
+  private outfitDef: OutfitDef;
+  /** the outfit currently worn (setOutfit() changes it) */
+  get outfit(): OutfitDef { return this.outfitDef; }
   /** called on every footfall (side), from the same cycle that moves the feet: use it for remote footstep sounds */
   onFootstep: ((side: Side) => void) | null = null;
   /** gait style upgrade thresholds (anim.json styleBySpeed), per instance */
@@ -107,8 +162,11 @@ export class HumanoidView {
   private readonly flashItem: THREE.Object3D;
   private readonly camItem: THREE.Object3D;
   private readonly flashTip: THREE.Vector3;
-  private readonly ownedMaterials: THREE.Material[] = [];
-  private readonly partsKey: string;
+  private ownedMaterials: THREE.Material[] = [];
+  private partsKey: string;
+  /** the GLB materials of every mesh before any recolouring (setOutfit starts from these) */
+  private readonly baseMaterials = new Map<THREE.Mesh, THREE.Material | THREE.Material[]>();
+  private faceMode: FaceMode = 'player';
   private crouch = 0;
   private pitch = 0;
   /** body yaw (root); null until the first update. The look yaw minus this is the upper-body twist. */
@@ -116,15 +174,35 @@ export class HumanoidView {
   private turning = false;
   private downedHeadYaw = 0;
   private lastMode: 'alive' | 'downed' | 'hidden' | null = null;
+  /** life-mode transition (fall / get up): the pose it starts from and its progress */
+  private readonly blend = { from: {} as Record<BoneName, THREE.Quaternion>, off: new THREE.Vector3(), t: Infinity, dur: 0 };
+  private readonly lastPose = { D: {} as Record<BoneName, THREE.Quaternion>, off: new THREE.Vector3(), valid: false };
   private seed: number;
 
-  constructor(outfit: string, variant: string | number = outfit) {
-    this.body = new AvatarBody('CHR_survivor', 'survivor', GAITS.idle, LIMITS, MAX_LEGAL_SPEED);
+  /**
+   * @param outfit unlocks.json outfit id
+   * @param variant per-player seed (skin and hair when the outfit gives none)
+   * @param opts.maxLegalSpeed the fastest this body really moves (m/s); faster root motion is a teleport. Default: a
+   *   survivor's run x the net speed tolerance (the Guest in 214 passes its monster speed).
+   */
+  constructor(outfit: string, variant: string | number = outfit, opts: { maxLegalSpeed?: number } = {}) {
+    this.body = new AvatarBody('CHR_survivor', 'survivor', GAITS.idle, LIMITS, opts.maxLegalSpeed ?? MAX_LEGAL_SPEED);
     this.root = this.body.root;
-    this.outfit = resolveOutfit(outfit);
+    this.outfitDef = resolveOutfit(outfit);
     this.seed = typeof variant === 'number' ? variant >>> 0 : hashString(variant);
-    this.partsKey = [...new Set(this.outfit.parts)].sort().join(',');
+    this.partsKey = [...new Set(this.outfitDef.parts)].sort().join(',');
+    let normal: THREE.Object3D | null = null, wrong: THREE.Object3D | null = null;
+    this.body.model.traverse((o) => {
+      const n = (o.userData as { name?: string }).name;
+      if (n === 'CHR_survivor_face_normal') normal = o;
+      if (n === 'CHR_survivor_face_wrong') wrong = o;
+      const m = o as THREE.Mesh;
+      if (m.isMesh) this.baseMaterials.set(m, m.material);
+    });
+    this.faces = { normal, wrong };
+    for (const f of [normal, wrong] as (THREE.Object3D | null)[]) f?.traverse((o) => { o.castShadow = false; });
     this.applyOutfit();
+    this.setFaceMode('player');
     const rig = this.body.rig;
     this.anchorObj = { L: new THREE.Object3D(), R: new THREE.Object3D() };
     for (const s of SIDES) {
@@ -146,40 +224,44 @@ export class HumanoidView {
   }
 
   private applyOutfit(): void {
-    const o = this.outfit;
-    const skins = OUTFIT_FALLBACK.skins, hairs = OUTFIT_FALLBACK.hairs;
-    const colours: Record<string, string | undefined> = {
-      ...o.colours,
-      skin: o.colours.skin ?? skins[this.seed % skins.length],
-      hair: o.colours.hair ?? hairs[(this.seed >>> 8) % hairs.length],
-    };
+    const o = this.outfitDef;
     const parts = new Set(o.parts);
-    const cloned = new Map<THREE.Material, THREE.Material>();
+    for (const [mesh, mat] of this.baseMaterials) mesh.material = mat;
+    for (const m of this.ownedMaterials) m.dispose();
+    // only GLB NODES carry userData.name; a multi-material part is a group whose primitive children are named
+    // '<node>_1', '_2' (GLTFLoader) and must inherit the group's visibility, not be matched themselves
     this.body.model.traverse((obj) => {
-      // only GLB NODES carry userData.name; a multi-material part is a group whose primitive children are named
-      // '<node>_1', '_2' (GLTFLoader) and must inherit the group's visibility, not be matched themselves
       const name = (obj.userData as { name?: string }).name;
       const m = name ? /^CHR_survivor_part_(\w+)$/.exec(name) : null;
       if (m) obj.visible = parts.has(m[1]);
-      const mesh = obj as THREE.Mesh;
-      if (!mesh.isMesh) return;
-      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      const next = mats.map((mat) => {
-        const slot = slotName(mat).replace(/^M_/, '');
-        const hex = colours[slot];
-        if (!hex) return mat;
-        let c = cloned.get(mat);
-        if (!c) {
-          c = mat.clone();
-          (c as THREE.MeshStandardMaterial).color?.setStyle(hex);
-          cloned.set(mat, c);
-          this.ownedMaterials.push(c);
-        }
-        return c;
-      });
-      mesh.material = Array.isArray(mesh.material) ? next : next[0];
     });
+    this.ownedMaterials = recolour(this.body.model, outfitColours(o, this.seed));
   }
+
+  /**
+   * Change the worn outfit in place (same root, bones and pose): the Guest in 214 takes another survivor's look.
+   * Parts and colours are rebuilt from the GLB materials; the previous clones are disposed.
+   */
+  setOutfit(outfit: string, variant: string | number = outfit): void {
+    this.outfitDef = resolveOutfit(outfit);
+    this.seed = typeof variant === 'number' ? variant >>> 0 : hashString(variant);
+    this.partsKey = [...new Set(this.outfitDef.parts)].sort().join(',');
+    this.applyOutfit();
+  }
+
+  /**
+   * 'player': the normal face on WORLD (everyone, eye and camcorder), the wrong face hidden.
+   * 'impostor' (the Guest in 214): the normal face on EYE_ONLY, the wrong face (black hollows, the too-wide smile) on
+   * CAM_ONLY, so only the camcorder shows what it is.
+   */
+  setFaceMode(mode: FaceMode): void {
+    this.faceMode = mode;
+    const { normal, wrong } = this.faces;
+    if (normal) { setLayer(normal, mode === 'impostor' ? LAYER.EYE_ONLY : LAYER.WORLD); normal.visible = true; }
+    if (wrong) { setLayer(wrong, LAYER.CAM_ONLY); wrong.visible = mode === 'impostor'; }
+  }
+
+  get faceModeNow(): FaceMode { return this.faceMode; }
 
   setState(s: HumanoidState): void {
     const d = this.state;
@@ -217,6 +299,15 @@ export class HumanoidView {
       b.resetFeet();
       if (this.lastMode === 'hidden' || this.bodyYaw === null) this.bodyYaw = s.yaw;
       this.turning = false;
+      // falling down / getting up: blend from the last drawn pose (downed.fallS / riseS), lowest point kept on the floor
+      const dur = mode === 'downed' ? A.downed.fallS : A.downed.riseS;
+      const visibleBoth = (this.lastMode === 'alive' || this.lastMode === 'downed') && mode !== 'hidden';
+      this.blend.t = visibleBoth && this.lastPose.valid && dur > 0 ? 0 : Infinity;
+      this.blend.dur = dur;
+      if (this.blend.t === 0) {
+        for (const bn of BONE_NAMES) this.blend.from[bn] = (this.blend.from[bn] ?? new THREE.Quaternion()).copy(this.lastPose.D[bn]);
+        this.blend.off.copy(this.lastPose.off);
+      }
       this.lastMode = mode;
     }
     if (hidden) {
@@ -231,6 +322,32 @@ export class HumanoidView {
     b.time += dt;
     if (mode === 'downed') this.poseDowned(dt);
     else this.poseAlive(dt);
+    this.applyBlend(dt);
+    const rig = b.rig;
+    for (const bn of BONE_NAMES) (this.lastPose.D[bn] ??= new THREE.Quaternion()).copy(rig.D[bn]);
+    this.lastPose.off.copy(rig.pelvisOffset);
+    this.lastPose.valid = true;
+  }
+
+  /** transition progress 0..1 into the current life mode (1 = settled); tests and debug read it */
+  get transition(): number { return Math.min(1, this.blend.t / Math.max(1e-6, this.blend.dur)); }
+
+  /**
+   * Blend from the pose drawn when the life mode changed to the pose computed this frame. Every bone slerps (model
+   * space), the pelvis offset lerps, then the whole body is moved vertically so its lowest point (skinned vertices and
+   * held items) sits at downed.clearance: a falling or rising body always touches the floor, never dips under it.
+   */
+  private applyBlend(dt: number): void {
+    const bl = this.blend;
+    if (!(bl.t < bl.dur)) return;
+    bl.t += dt;
+    const k = smoothstep(0, 1, Math.min(1, bl.t / bl.dur));
+    const b = this.body, rig = b.rig;
+    for (const bn of BONE_NAMES) rig.D[bn].slerpQuaternions(bl.from[bn], _qBlend.copy(rig.D[bn]), k);
+    rig.pelvisOffset.lerpVectors(bl.off, _vBlend.copy(rig.pelvisOffset), k);
+    b.commit();
+    rig.pelvisOffset.y += A.downed.clearance - b.lowestModelY();
+    b.commit();
   }
 
   /**

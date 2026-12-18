@@ -1,9 +1,9 @@
 // GLB kit/props/items/held vs src/config/kit.json + props.json, read with @gltf-transform/core (not Blender's report).
 // Per root node (KIT_/PROP_/ITEM_/HELD_): present; bbox incl. children in the node's own frame within TOL of the
-// config (size AND origin convention); floor-standing pieces have no vertex below -FLOOR_TOL; kit + big props carry
+// config (origin convention: every face of the box; and, for props/items/held, the size as an extent per axis); floor-standing pieces have no vertex below -FLOOR_TOL; kit + big props carry
 // TEXCOORD_1; every material has an occlusionTexture on texCoord 1; material names are known ids (and a prop uses
 // only its own props.json "mats"); config anchors (lightAnchor, lensAnchor) exist where the config puts them;
-// triangle budgets; root transforms are identity; the four GLBs together stay under the size budget.
+// triangle budgets (half-wall pieces: 600, the window 700, children included); root transforms are identity; the four GLBs together stay under the size budget.
 // Also: wall props standing on the floor (no mount) have no vertex under the floor either; every KIT_wall* slab
 // (its M_wall faces) is exactly [-cell/2, cell/2] x [0, wallH] x [0, wallT] and its trims stand proud by at most
 // TRIM_PROUD_MAX; the KIT_pillar body is 2..5 mm wider per side than wallT (a body flush with the walls' room face
@@ -15,13 +15,24 @@
 //   wall props: origin at the centre of the BACK face, at the BOTTOM: x centred, y in [0, h], z in [0, d].
 //   ceiling props: origin at the TOP centre (on the ceiling), hanging down: y in [-h, 0].
 //   handheld: centred on all axes, front +Z.
-//   kit: as kit.json "pieces"; door leaves: hinge axis at the origin on the leaf's -X edge, leaf x in [0, w],
-//        bottom 1 cm above the floor (y in [gapH/2, gapH/2 + h]); z is the leaf thickness plus handles (not checked).
+//   kit: as kit.json "pieces"; door leaves (incl. wave 2 KIT_door_fire_leaf): hinge axis at the origin on the leaf's -X
+//        edge, leaf x in [0, w], bottom 1 cm above the floor (y in [gapH/2, gapH/2 + h]); z is the leaf thickness plus
+//        handles (not checked). Doorway-type pieces (doorway, double, exit, stairs) carry ANCHOR_hinge_L*/R* at
+//        -/+(opening/2 - gapW/2) on the edge line; exit and stairs carry ANCHOR_sign* at (0, exit_sign.mount, wallT + 0.01).
+//   pool (wave 2, the only kit allowed below y = 0): KIT_pool_basin is x, z in [-cell/2, cell/2], y in
+//        [-poolDepth, poolWaterY] with a flat M_pool_water plane at poolWaterY and a flat M_pool_tile floor at
+//        -poolDepth; KIT_pool_side (half-wall frame) is x in [-cell/2, cell/2], y in [-poolDepth, 0], z in [0, coping]
+//        with its M_marble_top coping topping out at exactly y = 0 (the walkable floor) and nothing above it.
+//
+// AO atlases (wave 2): every texture is a KTX2 (KHR_texture_basisu, required) Basis UASTC image, power-of-two sides
+// with a full mip chain. tools/blender.mjs encodes them; three's KTX2Loader transcodes to BC7 on this iGPU. A
+// non-power-of-two BC7 chain has 6- and 3-texel levels that WebGL rejects (a black, incomplete AO texture).
 import { NodeIO, Document } from '@gltf-transform/core';
+import { KHRTextureBasisu } from '@gltf-transform/extensions';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-export const name = 'glb-props (GLB nodes vs kit.json/props.json: bbox 2 cm, floor, UV1, AO, mats, anchors, tris, wall slab, pillar z-fight, decal UV)';
+export const name = 'glb-props (GLB nodes vs kit.json/props.json: bbox 2 cm, floor, UV1, AO, mats, anchors, tris, wall slab, pillar z-fight, decal UV, pool heights, KTX2 AO)';
 
 const MODELS = 'public/assets/models';
 const GLBS = ['kit', 'props', 'items', 'held'];
@@ -30,6 +41,10 @@ const FLOOR_TOL = 0.005; // m, lowest allowed vertex under the floor (GAME.md 6)
 const ANCHOR_TOL = 0.01; // m
 const TRI_BUDGET = 3000; // per prop/item/held node
 const TRI_BUDGET_BIG = 6000; // per kit piece and big prop
+// Wave 2: half-wall pieces are placed on every solid cell edge (a level holds ~60 windows and ~300 plain walls), so
+// they carry their own budget, children included (the elevator leaves). Part of the level's 600k triangle budget.
+const TRI_BUDGET_WALL = 600;
+const TRI_BUDGET_WALL_PIECE = { KIT_wall_window: 700 };
 const BIG_VOLUME = 0.5; // m^3 of the props.json size box: "big" prop
 const EYE_CLEARANCE = 0.06; // m, free space around props.json hide.eye (camera near plane + head)
 const SIZE_BUDGET_BYTES = 25 * 1024 * 1024;
@@ -48,6 +63,12 @@ const DECAL_CORR = 0.95; // |corr| of u with "right" and of v with "up" over the
 const DECAL_SPAN = 0.9; // the image fit covers at least this much of 0..1 in u and v on the front
 // Door leaf geometry not in kit.json yet (contract request): prefer kit.json keys when they appear.
 const LEAF = (kit) => ({ gapW: kit.doorLeafGapW ?? 0.04, gapH: kit.doorLeafGapH ?? 0.02, t: kit.doorLeafT ?? 0.045 });
+// Pool coping width: kit.json says "0.3 m" in the KIT_pool_side text only (contract request: a poolCoping number).
+const POOL_COPING = (kit) => kit.poolCoping ?? 0.3;
+const POOL_TOL = 0.002; // m, water plane / basin floor / coping top heights
+// Doorway pieces and their opening width (hinge anchors at -/+(opening/2 - gapW/2) on the edge line).
+const HINGED = (kit) => ({ KIT_wall_doorway: kit.doorW, KIT_wall_exit: kit.doorW, KIT_wall_double: kit.doubleDoorW, KIT_wall_stairs: kit.doorW });
+const SIGNED = new Set(['KIT_wall_exit', 'KIT_wall_stairs']); // carry ANCHOR_sign* = the exit_sign's final pose
 
 // ------------------------------------------------------------------------------------------- math
 
@@ -143,7 +164,53 @@ export function inspectDoc(doc) {
     return { name: m.getName(), occlusion: !!occ, occTexCoord: occInfo ? occInfo.getTexCoord() : null };
   });
   const extensions = root.listExtensionsUsed().map((e) => e.extensionName);
-  return { nodes, materials, extensions };
+  const textures = root.listTextures().map((t) => {
+    const img = t.getImage();
+    return { name: t.getName(), mime: t.getMimeType(), bytes: img ? img.byteLength : 0, ktx2: t.getMimeType() === 'image/ktx2' && img ? ktx2Info(img) : null };
+  });
+  const required = root.listExtensionsRequired().map((e) => e.extensionName);
+  return { nodes, materials, extensions, textures, required };
+}
+
+/** KTX2 header: size, mip levels, vkFormat (0 = Basis), supercompression (1 = BasisLZ/ETC1S, 2 = zstd), and the bytes
+ * the chain takes once transcoded to BC7 (16 bytes per 4x4 block, every level). */
+export function ktx2Info(buf) {
+  const b = Buffer.from(buf.buffer ?? buf, buf.byteOffset ?? 0, buf.byteLength);
+  const id = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a];
+  if (b.length < 48 || id.some((v, i) => b[i] !== v)) return { valid: false };
+  const w = b.readUInt32LE(20), h = b.readUInt32LE(24), levels = b.readUInt32LE(40);
+  let bc7Bytes = 0;
+  for (let l = 0; l < levels; l++) bc7Bytes += Math.ceil(Math.max(1, w >> l) / 4) * Math.ceil(Math.max(1, h >> l) / 4) * 16;
+  return { valid: true, vkFormat: b.readUInt32LE(12), width: w, height: h, levels, supercompression: b.readUInt32LE(44), bc7Bytes };
+}
+
+const isPow2 = (n) => n > 0 && (n & (n - 1)) === 0;
+
+/** GLBs whose AO atlas is KTX2: the ones loaded through src/core/assets.ts loadGLB (GLTFLoader + KTX2Loader). held.glb
+ * keeps a JPEG AO: src/client/avatar/assets.ts loads it with a bare GLTFLoader and avatar/floor.test.ts reads it with
+ * a NodeIO without KHR_texture_basisu, so a REQUIRED basisu extension would fail both (fallback boxes in the hands). */
+export const KTX2_GLBS = ['kit', 'props', 'items'];
+
+/** AO image format checks for one inspected GLB (see the header): returns violation strings. */
+export function checkAOTextures(g, doc) {
+  const out = [];
+  if (!doc.textures.length) out.push(`${g}.glb: no AO texture`);
+  if (!KTX2_GLBS.includes(g)) {
+    for (const t of doc.textures) if (t.mime === 'image/ktx2') out.push(`${g}.glb AO texture ${t.name || '(unnamed)'}: KTX2, but ${g}.glb is read by loaders without KTX2 support: keep it JPEG/PNG`);
+    if (doc.required.includes('KHR_texture_basisu')) out.push(`${g}.glb: KHR_texture_basisu required, its loaders cannot decode it`);
+    return out;
+  }
+  for (const t of doc.textures) {
+    const tag = `${g}.glb AO texture ${t.name || '(unnamed)'}`;
+    if (t.mime !== 'image/ktx2' || !t.ktx2?.valid) { out.push(`${tag}: ${t.mime}, want KTX2 (KHR_texture_basisu; tools/blender.mjs encodes it)`); continue; }
+    const k = t.ktx2;
+    if (k.vkFormat !== 0) out.push(`${tag}: vkFormat ${k.vkFormat}, want 0 (Basis Universal)`);
+    if (!isPow2(k.width) || !isPow2(k.height)) out.push(`${tag}: ${k.width}x${k.height}, want power-of-two sides (BC7 mip levels must stay multiples of 4)`);
+    const full = Math.floor(Math.log2(Math.max(k.width, k.height))) + 1;
+    if (k.levels !== full) out.push(`${tag}: ${k.levels} mip levels, want the full chain of ${full}`);
+  }
+  if (doc.textures.some((t) => t.mime === 'image/ktx2') && !doc.required.includes('KHR_texture_basisu')) out.push(`${g}.glb: KHR_texture_basisu not in extensionsRequired`);
+  return out;
 }
 
 /** The JSON chunk of a GLB, as written (no extension filtering). */
@@ -154,7 +221,7 @@ export function glbJson(path) {
 }
 
 export async function inspectGlb(path) {
-  const io = new NodeIO();
+  const io = new NodeIO().registerExtensions([KHRTextureBasisu]);
   const doc = await io.read(path);
   const out = inspectDoc(doc);
   out.bytes = statSync(path).size;
@@ -235,24 +302,41 @@ function minDist(triPos, p) {
 export function expectations(kit, props) {
   const out = [];
   const c = kit.cell, H = kit.wallH, T = kit.wallT, P = kit.pillar;
-  const kitMats = new Set([...(kit.materialSlots.match(/M_[a-z_]+/g) ?? [])]);
+  // kit material slots, plus the material names the piece descriptions spell out (M_pool_water, M_pool_tile...)
+  const kitMats = new Set([...(kit.materialSlots.match(/M_[a-z_]+/g) ?? []), ...(Object.values(kit.pieces).join(' ').match(/M_[a-z_]+/g) ?? [])]);
   const allPropMats = new Set();
   for (const group of ['props', 'items', 'handheld']) for (const d of Object.values(props[group])) for (const m of d.mats) allPropMats.add('M_' + m);
   const kitAllowed = new Set([...kitMats, ...allPropMats]);
+  const L = LEAF(kit);
+  const hinged = HINGED(kit);
+  const signMount = props.props.exit_sign?.mount ?? 2.35;
   for (const piece of Object.keys(kit.pieces)) {
     if (piece === 'KIT_baseboard') continue; // "included inside every wall piece, not separate"
-    let min, max;
+    let min, max, pool = null, floor = true;
     if (piece === 'KIT_floor') { min = [-c / 2, 0, -c / 2]; max = [c / 2, 0, c / 2]; }
     else if (piece === 'KIT_ceiling') { min = [-c / 2, H, -c / 2]; max = [c / 2, H, c / 2]; }
     else if (piece === 'KIT_pillar') { min = [-P / 2, 0, -P / 2]; max = [P / 2, H, P / 2]; }
-    else { min = [-c / 2, 0, 0]; max = [c / 2, H, T]; }
+    else if (piece === 'KIT_pool_basin') {
+      // the basin is level geometry below y = 0 on purpose (nothing walks in it): no floor check, its own heights
+      min = [-c / 2, -kit.poolDepth, -c / 2]; max = [c / 2, kit.poolWaterY, c / 2]; floor = false;
+      pool = { water: kit.poolWaterY, depth: kit.poolDepth };
+    } else if (piece === 'KIT_pool_side') {
+      min = [-c / 2, -kit.poolDepth, 0]; max = [c / 2, 0, POOL_COPING(kit)]; floor = false;
+      pool = { coping: POOL_COPING(kit), depth: kit.poolDepth };
+    } else { min = [-c / 2, 0, 0]; max = [c / 2, H, T]; }
     const children = piece === 'KIT_wall_elevator' ? ['KIT_elevator_leaf_L', 'KIT_elevator_leaf_R'] : [];
+    const anchors = [];
+    if (hinged[piece] !== undefined) {
+      anchors.push(['ANCHOR_hinge_L', [-hinged[piece] / 2 + L.gapW / 2, 0, 0]], ['ANCHOR_hinge_R', [hinged[piece] / 2 - L.gapW / 2, 0, 0]]);
+    }
+    if (SIGNED.has(piece)) anchors.push(['ANCHOR_sign', [0, signMount, T + 0.01]]);
     const slab = piece.startsWith('KIT_wall') ? { min: [-c / 2, 0, 0], max: [c / 2, H, T] } : null;
     const pillarBody = piece === 'KIT_pillar' ? T : null;
-    out.push({ glb: 'kit', node: piece, min, max, cls: 'kit', big: true, floor: true, mats: kitAllowed, children, anchors: [], slab, pillarBody });
+    const triBudget = piece.startsWith('KIT_wall') ? TRI_BUDGET_WALL_PIECE[piece] ?? TRI_BUDGET_WALL : null;
+    out.push({ glb: 'kit', node: piece, min, max, cls: 'kit', big: true, floor, mats: kitAllowed, children, anchors, slab, pillarBody, pool, triBudget });
   }
-  const L = LEAF(kit);
-  for (const [node, w] of [['KIT_door_leaf', kit.doorW - L.gapW], ['KIT_door_double_leaf', (kit.doubleDoorW - L.gapW) / 2 - 0.005], ['KIT_door_exit_leaf', kit.doorW - L.gapW]]) {
+  for (const [node, w] of [['KIT_door_leaf', kit.doorW - L.gapW], ['KIT_door_double_leaf', (kit.doubleDoorW - L.gapW) / 2 - 0.005], ['KIT_door_exit_leaf', kit.doorW - L.gapW],
+    ['KIT_door_fire_leaf', kit.doorW - L.gapW]]) {
     out.push({
       glb: 'kit', node, min: [0, L.gapH / 2, -L.t / 2], max: [w, L.gapH / 2 + kit.doorH - L.gapH, L.t / 2], axes: [true, true, false],
       cls: 'kit', big: true, floor: true, mats: kitAllowed, children: node === 'KIT_door_leaf' ? ['ANCHOR_plaque'] : [], anchors: [],
@@ -274,6 +358,7 @@ export function expectations(kit, props) {
       const children = [];
       if (kind === 'fuse_panel') children.push('ANCHOR_fuse_0', 'ANCHOR_fuse_1', 'ANCHOR_fuse_2');
       if (kind === 'wardrobe') children.push('PROP_wardrobe_door');
+      if (kind === 'suite_wardrobe') children.push('PROP_suite_wardrobe_door');
       out.push({
         glb, node: d.node, kind, min, max, cls: placement, big: key === 'props' && w * h * dep >= BIG_VOLUME,
         // wall props without a mount stand on the floor against the wall (wardrobe, toilet, locker...)
@@ -303,16 +388,24 @@ export function check(expect, inspected, opts = {}) {
     if (!n) { violations.push(`${e.glb}.glb: node ${e.node} missing`); continue; }
     if (!isIdentity(n.matrix)) violations.push(`${e.glb}.glb ${e.node}: root transform is not identity`);
     if (!Number.isFinite(n.min[0])) { violations.push(`${e.glb}.glb ${e.node}: no geometry`); continue; }
-    let err = 0;
+    let err = 0, sizeErr = 0;
     const axes = e.axes ?? [true, true, true];
     for (let k = 0; k < 3; k++) {
       if (!axes[k]) continue;
       err = Math.max(err, Math.abs(n.min[k] - e.min[k]), Math.abs(n.max[k] - e.max[k]));
+      sizeErr = Math.max(sizeErr, Math.abs((n.max[k] - n.min[k]) - (e.max[k] - e.min[k])));
     }
     if (err > TOL) violations.push(`${e.glb}.glb ${e.node}: bbox ${f3(n.min)}..${f3(n.max)} vs config ${f3(e.min)}..${f3(e.max)} (err ${(err * 100).toFixed(1)} cm > ${TOL * 100} cm)`);
+    // the corner test above halves a centred error (a prop 3.9 cm too wide is 1.95 cm off per side): the props.json
+    // SIZE is also checked as an extent. Not for kit pieces, whose bbox includes trims on both faces by design (the
+    // pillar's mitred trims are 3.6 cm over its 0.2 m; the wall slab itself is checked exactly, below).
+    if (e.cls !== 'kit' && sizeErr > TOL) {
+      const ext = (a, b) => `(${a.map((x, k) => (b[k] - x).toFixed(3)).join(', ')})`;
+      violations.push(`${e.glb}.glb ${e.node}: size ${ext(n.min, n.max)} vs config ${ext(e.min, e.max)} (err ${(sizeErr * 100).toFixed(1)} cm > ${TOL * 100} cm)`);
+    }
     if (e.floor && n.min[1] < -FLOOR_TOL) violations.push(`${e.glb}.glb ${e.node}: lowest vertex y=${n.min[1].toFixed(4)} below the floor`);
     if ((e.cls === 'kit' || e.big) && n.primsUV1 < n.prims) violations.push(`${e.glb}.glb ${e.node}: ${n.prims - n.primsUV1} of ${n.prims} primitives lack TEXCOORD_1`);
-    const budget = e.cls === 'kit' || e.big ? TRI_BUDGET_BIG : TRI_BUDGET;
+    const budget = e.triBudget ?? (e.cls === 'kit' || e.big ? TRI_BUDGET_BIG : TRI_BUDGET);
     if (n.tris > budget) violations.push(`${e.glb}.glb ${e.node}: ${n.tris} triangles > budget ${budget}`);
     for (const m of n.mats) if (!e.mats.has(m)) violations.push(`${e.glb}.glb ${e.node}: material ${m} not in its config mats`);
     for (const c of e.children) if (!n.children.has(c)) violations.push(`${e.glb}.glb ${e.node}: child ${c} missing`);
@@ -344,6 +437,28 @@ export function check(expect, inspected, opts = {}) {
         if (d0 < PILLAR_PROUD[0] || d1 > PILLAR_PROUD[1]) violations.push(`${e.glb}.glb ${e.node}: pillar body half-extent ${half.toFixed(4)}..${halfMax.toFixed(4)} is ${(d0 * 1000).toFixed(1)}..${(d1 * 1000).toFixed(1)} mm beyond wallT ${e.pillarBody} (want ${PILLAR_PROUD[0] * 1000}..${PILLAR_PROUD[1] * 1000} mm: coplanar faces z-fight)`);
       }
     }
+    if (e.pool) {
+      const box = (m) => n.matBox.get(m);
+      const near = (a, b) => Math.abs(a - b) <= POOL_TOL;
+      const tile = box('M_pool_tile');
+      if (!tile) violations.push(`${e.glb}.glb ${e.node}: no M_pool_tile`);
+      else if (!near(tile.min[1], -e.pool.depth)) violations.push(`${e.glb}.glb ${e.node}: M_pool_tile reaches y=${tile.min[1].toFixed(4)}, want the basin floor at ${(-e.pool.depth).toFixed(3)}`);
+      if (e.pool.water !== undefined) {
+        const wat = box('M_pool_water');
+        if (!wat) violations.push(`${e.glb}.glb ${e.node}: no M_pool_water`);
+        else if (!near(wat.min[1], e.pool.water) || !near(wat.max[1], e.pool.water)) violations.push(`${e.glb}.glb ${e.node}: water plane y ${wat.min[1].toFixed(4)}..${wat.max[1].toFixed(4)}, want flat at ${e.pool.water}`);
+        if (tile && !near(tile.max[1], -e.pool.depth)) violations.push(`${e.glb}.glb ${e.node}: basin floor not flat (y up to ${tile.max[1].toFixed(4)})`);
+      }
+      if (e.pool.coping !== undefined) {
+        const cop = box('M_marble_top');
+        if (!cop) violations.push(`${e.glb}.glb ${e.node}: no M_marble_top coping`);
+        else {
+          if (!near(cop.max[1], 0)) violations.push(`${e.glb}.glb ${e.node}: coping top at y=${cop.max[1].toFixed(4)}, want the walkable floor level 0`);
+          if (!near(cop.min[2], 0) || !near(cop.max[2], e.pool.coping)) violations.push(`${e.glb}.glb ${e.node}: coping spans z ${cop.min[2].toFixed(3)}..${cop.max[2].toFixed(3)}, want 0..${e.pool.coping}`);
+        }
+        if (n.max[1] > POOL_TOL) violations.push(`${e.glb}.glb ${e.node}: geometry ${n.max[1].toFixed(4)} m above the floor beside the pool`);
+      }
+    }
     const decalStat = {};
     for (const [mname, tris] of n.decals ?? []) {
       const d = DECALS[mname];
@@ -359,7 +474,7 @@ export function check(expect, inspected, opts = {}) {
       eyeClear = minDist(n.triPos, e.eye);
       if (eyeClear < EYE_CLEARANCE) violations.push(`${e.glb}.glb ${e.node}: hide eye ${f3(e.eye)} only ${(eyeClear * 100).toFixed(1)} cm from geometry (< ${EYE_CLEARANCE * 100} cm)`);
     }
-    stats.push({ glb: e.glb, node: e.node, err, minY: n.min[1], tris: n.tris, uv1: `${n.primsUV1}/${n.prims}`, eyeClear, decals: decalStat,
+    stats.push({ glb: e.glb, node: e.node, err, sizeErr: e.cls !== 'kit' ? sizeErr : null, minY: n.min[1], tris: n.tris, uv1: `${n.primsUV1}/${n.prims}`, eyeClear, decals: decalStat,
       slab: e.slab ? n.matBox.get('M_wall') ?? null : null, proud: e.slab ? n.max[2] - e.slab.max[2] : null,
       pillar: e.pillarBody != null && n.matBox.get('M_wall') ? n.matBox.get('M_wall').max[0] - e.pillarBody : null });
   }
@@ -373,6 +488,7 @@ export function check(expect, inspected, opts = {}) {
       if (!m.occlusion) violations.push(`${g}.glb material ${m.name}: no occlusionTexture`);
       else if (m.occTexCoord !== 1) violations.push(`${g}.glb material ${m.name}: occlusion on TEXCOORD_${m.occTexCoord}, want 1`);
     }
+    if (doc.textures) { checked++; violations.push(...checkAOTextures(g, doc)); }
   }
   if (bytes > SIZE_BUDGET_BYTES) violations.push(`GLBs total ${(bytes / 1048576).toFixed(2)} MB > ${SIZE_BUDGET_BYTES / 1048576} MB`);
   return { checked, violations, stats, bytes };
@@ -430,13 +546,17 @@ function plantDoc(nodes) {
   }
   const ins = inspectDoc(doc);
   ins.bytes = 0;
+  ins.textures = null; // planted documents carry no AO image: the AO format kinds are planted separately
   return ins;
 }
 
 /** Planted violations in in-memory GLBs, one per check kind: a bed 10 cm too wide and 3 cm under the floor without
  * TEXCOORD_1 or AO, a triangle 2 cm from its hide eye, a floor-standing wall prop 1.5 cm under the floor (inside the
  * 2 cm bbox tolerance), a wall slab 6 mm too thick, trims 1.9 cm proud, a pillar body flush with the walls' room face,
- * and a mirrored poster. Every kind must be caught or the self test reports nothing (INVALID). */
+ * a mirrored poster; wave 2: a boiler 5 cm too tall, a bar stool 3 cm too wide but centred (1.5 cm per side), a
+ * 708-triangle window half-wall (budget 700), pool water 5 cm too high, a pool coping 2 cm above the floor, a
+ * stairs hinge anchor 10 cm off, AO as JPEG, a 3072 KTX2 AO, a KTX2 AO without its last mips. Every kind must be caught
+ * and every correct control must pass, or the self test reports nothing (INVALID). */
 export async function selftest() {
   const kit = loadJson('src/config/kit.json');
   const props = loadJson('src/config/props.json');
@@ -475,16 +595,61 @@ export async function selftest() {
   const [pw, ph] = props.props.poster.size;
   const pos = plantDoc([{ name: 'PROP_poster', prims: [{ mat: 'M_paper_poster', quad: { z: 0.003, x0: -pw / 2, x1: pw / 2, y0: 0, y1: ph, mirror: true } }] }]);
   kinds.push(['decal', caughtBy(check([byNode('PROP_poster')], { props: pos }, { only: true }), /decal M_paper_poster not an upright/)]);
+  // 11 (wave 2): a new prop built 5 cm too tall (the boiler)
+  const [bw, bh, bd] = props.props.boiler.size;
+  const boil = plantDoc([{ name: 'PROP_boiler', prims: [{ mat: 'M_metal_rust', boxes: [[[-bw / 2, 0, -bd / 2], [bw / 2, bh + 0.05, bd / 2]]] }] }]);
+  kinds.push(['size-new', caughtBy(check([byNode('PROP_boiler')], { props: boil }, { only: true }), /PROP_boiler: bbox .*\(err /)]);
+  // 11b: a bar stool 3 cm too wide but centred: each side only 1.5 cm off (the corner test passes it), the size test not
+  const [sw, sh, sd] = props.props.bar_stool.size;
+  const stool = (dw) => plantDoc([{ name: 'PROP_bar_stool', prims: [{ mat: 'M_brass', boxes: [[[-sw / 2 - dw / 2, 0, -sd / 2], [sw / 2 + dw / 2, sh, sd / 2]]] }] }]);
+  const rStool = check([byNode('PROP_bar_stool')], { props: stool(0.03) }, { only: true });
+  kinds.push(['size-centred', rStool.violations.some((v) => /PROP_bar_stool: bbox/.test(v)) ? [] : caughtBy(rStool, /PROP_bar_stool: size .*\(err /)]);
+  // 11c: a window half-wall of 708 triangles (59 boxes), over its 700 budget; the control has 696 (58 boxes)
+  const winDoc = (nb) => plantDoc([{ name: 'KIT_wall_window', prims: [{ mat: 'M_wall', boxes: [[[-c / 2, 0, 0], [c / 2, H, T]]] },
+    { mat: 'M_trim', boxes: Array.from({ length: nb - 1 }, (_, i) => [[-1 + i * 0.03, 0, T], [-0.99 + i * 0.03, 0.1, T + 0.01]]) }] }]);
+  kinds.push(['wall-tris', caughtBy(check([byNode('KIT_wall_window')], { kit: winDoc(59) }, { only: true }), /KIT_wall_window: 708 triangles > budget 700/)]);
+  // 12-13: pool basin with its water 5 cm too high; pool side whose coping stands 2 cm above the walkable floor
+  const PD = kit.poolDepth, WY = kit.poolWaterY, CW = POOL_COPING(kit);
+  const basin = (wy) => plantDoc([{ name: 'KIT_pool_basin', prims: [{ mat: 'M_pool_water', boxes: [[[-c / 2, wy, -c / 2], [c / 2, wy, c / 2]]] },
+    { mat: 'M_pool_tile', boxes: [[[-c / 2, -PD, -c / 2], [c / 2, -PD, c / 2]]] }] }]);
+  const side = (top) => plantDoc([{ name: 'KIT_pool_side', prims: [{ mat: 'M_marble_top', boxes: [[[-c / 2, -0.05, 0], [c / 2, top, CW]]] },
+    { mat: 'M_pool_tile', boxes: [[[-c / 2, -PD, 0], [c / 2, -0.05, CW - 0.05]]] }] }]);
+  kinds.push(['pool-water', caughtBy(check([byNode('KIT_pool_basin')], { kit: basin(WY + 0.05) }, { only: true }), /water plane/)]);
+  kinds.push(['pool-coping', caughtBy(check([byNode('KIT_pool_side')], { kit: side(0.02) }, { only: true }), /coping top|above the floor beside the pool/)]);
+  // 14: the stairs door's left hinge anchor 10 cm off its doorway edge
+  const st = plantDoc([{ name: 'KIT_wall_stairs', prims: [{ mat: 'M_wall', boxes: [[[-c / 2, 0, 0], [c / 2, H, T]]] }] }]);
+  const L = LEAF(kit);
+  const hinges = (dx) => new Map([['ANCHOR_hinge_L_stairs', { pos: [-kit.doorW / 2 + L.gapW / 2 + dx, 0, 0] }], ['ANCHOR_hinge_R_stairs', { pos: [kit.doorW / 2 - L.gapW / 2, 0, 0] }],
+    ['ANCHOR_sign_stairs', { pos: [0, props.props.exit_sign?.mount ?? 2.35, T + 0.01] }]]);
+  const stNode = st.nodes.get('KIT_wall_stairs');
+  const stDoc = (dx) => ({ ...st, nodes: new Map([['KIT_wall_stairs', { ...stNode, children: hinges(dx) }]]) });
+  kinds.push(['hinge', caughtBy(check([byNode('KIT_wall_stairs')], { kit: stDoc(0.1) }, { only: true }), /ANCHOR_hinge_L at/)]);
+  // 15-17: AO stored as JPEG; a 3072 KTX2 (non-power-of-two BC7 chain); a 4096 KTX2 missing its last 3 mip levels
+  const tex = (t, req = ['KHR_texture_basisu']) => ({ textures: [t], required: req });
+  const ktx = (s, levels) => ({ name: 'AO', mime: 'image/ktx2', ktx2: { valid: true, vkFormat: 0, width: s, height: s, levels } });
+  kinds.push(['ao-jpeg', checkAOTextures('props', tex({ name: 'AO', mime: 'image/jpeg', ktx2: null })).filter((s) => /want KTX2/.test(s))]);
+  kinds.push(['ao-npot', checkAOTextures('props', tex(ktx(3072, 12))).filter((s) => /power-of-two/.test(s))]);
+  kinds.push(['ao-mips', checkAOTextures('props', tex(ktx(4096, 10))).filter((s) => /mip levels/.test(s))]);
+  kinds.push(['held-ktx2', checkAOTextures('held', tex(ktx(512, 10))).filter((s) => /keep it JPEG/.test(s))]);
   const missed = kinds.filter(([, v]) => !v.length).map(([k]) => k);
   // controls: the same plants done right must pass those checks (a check that always fires proves nothing)
   const okWall = plantDoc([{ name: 'KIT_wall', prims: [{ mat: 'M_wall', boxes: [[[-c / 2, 0, 0], [c / 2, H, T]]] },
     { mat: 'M_trim', boxes: [[[-c / 2, 0, T], [c / 2, 0.1, T + 0.014]]] }] }]);
   const okPil = plantDoc([{ name: 'KIT_pillar', prims: [{ mat: 'M_wall', boxes: [[[-P / 2 - 0.003, 0, -P / 2 - 0.003], [P / 2 + 0.003, H, P / 2 + 0.003]]] }] }]);
   const okPos = plantDoc([{ name: 'PROP_poster', prims: [{ mat: 'M_paper_poster', quad: { z: 0.003, x0: -pw / 2, x1: pw / 2, y0: 0, y1: ph, mirror: false } }] }]);
+  const okBoil = plantDoc([{ name: 'PROP_boiler', prims: [{ mat: 'M_metal_rust', boxes: [[[-bw / 2, 0, -bd / 2], [bw / 2, bh, bd / 2]]] }] }]);
   const falsePos = [
     ...caughtBy(check([byNode('KIT_wall')], { kit: okWall }, { only: true }), /wall slab|proud/),
     ...caughtBy(check([byNode('KIT_pillar')], { kit: okPil }, { only: true }), /pillar body/),
     ...caughtBy(check([byNode('PROP_poster')], { props: okPos }, { only: true }), /decal/),
+    ...caughtBy(check([byNode('PROP_boiler')], { props: okBoil }, { only: true }), /bbox|size|below the floor/),
+    ...caughtBy(check([byNode('PROP_bar_stool')], { props: stool(0.015) }, { only: true }), /bbox|size/),
+    ...caughtBy(check([byNode('KIT_wall_window')], { kit: winDoc(58) }, { only: true }), /triangles > budget/),
+    ...caughtBy(check([byNode('KIT_pool_basin')], { kit: basin(WY) }, { only: true }), /water plane|basin floor|M_pool_tile reaches|no M_pool|below the floor|bbox \(/),
+    ...caughtBy(check([byNode('KIT_pool_side')], { kit: side(0) }, { only: true }), /coping|above the floor beside|M_pool_tile reaches|no M_pool|below the floor|bbox \(/),
+    ...caughtBy(check([byNode('KIT_wall_stairs')], { kit: stDoc(0) }, { only: true }), /ANCHOR_/),
+    ...checkAOTextures('props', tex(ktx(4096, 13))),
+    ...checkAOTextures('held', tex({ name: 'AO', mime: 'image/jpeg', ktx2: null }, [])),
   ];
   if (missed.length || falsePos.length) {
     if (missed.length) console.log(`   glb-props selftest: planted kinds NOT caught: ${missed.join(', ')}`);

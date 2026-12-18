@@ -115,12 +115,40 @@ export interface ObjectiveLine {
   progress?: number;
 }
 
+/** Where a monster player's ability happened and where this survivor is (floor plane; y is ignored). */
+export interface AbilityHitAt {
+  /** GameEvent 'ability' pos (cut_lights: the aim point; slam_door: the door; bell: the bell) */
+  pos?: { x: number; z: number } | null;
+  /** where this player's view is: their body, or the followed player when spectating */
+  listener?: { x: number; z: number } | null;
+}
+
 export interface AbilityModel {
-  label: string;
+  /**
+   * monsters.json hunt.abilities id ('cut_lights', 'bell' ...): the name comes from strings ui.ability.<id> (the
+   * same name the lobby briefing uses; it wins over label)
+   */
+  id?: string;
+  /** shown name for an id without a ui.ability.<id> string (or no id); ignored when that string exists */
+  label?: string;
   /** display key, e.g. "1" (use keyLabel()) */
   key: string;
   /** 0 = ready, 1 = just used */
   cooldown01: number;
+  /** seconds until ready (drawn inside the ring while cooling); absent = only the ring */
+  seconds?: number;
+}
+
+/** Hunt mode, the monster player's own HUD (besides HudModel.abilities). */
+export interface HunterHudModel {
+  /** the monster being played (monsters.json key); its reminder lines derive from config fields (ui.json hunt.hints) */
+  monster: MonsterKind;
+  /** the catch: the 'hit' binding (left click). inRange = a survivor is within tuning catch.rangeM with line of sight */
+  grab: { key: string; cooldown01: number; inRange: boolean };
+  /** survivors still standing (alive, not escaped) out of all survivors this round */
+  survivors: { left: number; total: number };
+  /** the controlled body is being looked at right now (statue brains: it cannot move) */
+  observed?: boolean;
 }
 
 export interface HudModel {
@@ -141,8 +169,10 @@ export interface HudModel {
   reviving?: { name: string; progress: number } | null;
   /** life === 'spectator': whose camera we follow */
   spectating?: string | null;
-  /** hunt mode monster player */
+  /** hunt mode monster player: abilities 1..4 with cooldown rings */
   abilities?: AbilityModel[] | null;
+  /** hunt mode monster player: grab hint, survivors left, observed / visibility reminders */
+  hunter?: HunterHudModel | null;
   /** settings.showFps */
   fps?: number | null;
 }
@@ -198,7 +228,7 @@ export interface PauseHandlers {
 }
 
 export interface PauseModel {
-  /** solo: the sim pauses; otherwise the round goes on */
+  /** solo: the game is paused (the client calls session.setPaused); otherwise the round goes on */
   solo: boolean;
   /** host leaving ends the round for everyone */
   host: boolean;
@@ -231,6 +261,11 @@ export interface DebriefModel {
 }
 
 export interface DebriefHandlers {
+  /**
+   * skip the clip that is playing: the reel moves on (after the last clip a looping reel starts over, a
+   * non-looping one ends and the client calls UI.debriefReelDone). Absent = no skip button.
+   */
+  skip?(): void;
   /** host/solo only; absent = button hidden */
   again?(): void;
   /** host/solo only; absent = button hidden */
@@ -248,6 +283,18 @@ export interface UnlocksHandlers {
   back(): void;
   /** after a purchase/equip that the UI saved through persist/store */
   changed?(state: { progress: Progress; profile: StoredProfile }): void;
+}
+
+/** A story note picked up in the round, shown over the game (the round keeps running). */
+export interface NoteReaderHandlers {
+  /** the reader closed (use key, Esc, click, pause, a non-alive HUD, readNote(null), or another readNote() replaced it) */
+  closed?(): void;
+}
+
+/** The true ending: finale.ending lines one by one, then the credits. */
+export interface EndingHandlers {
+  /** after the credits (their back button / Esc) */
+  done(): void;
 }
 
 export interface ArchiveModel {
@@ -268,6 +315,6 @@ export interface ErrorHandlers {
 
 export type ScreenId =
   | 'menu' | 'profile' | 'join' | 'lobby' | 'settings' | 'brightness' | 'loading' | 'pause' | 'debrief'
-  | 'unlocks' | 'archive' | 'credits' | 'error';
+  | 'unlocks' | 'archive' | 'credits' | 'error' | 'ending';
 
 export type { PingKind };

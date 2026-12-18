@@ -1,7 +1,10 @@
 {
-  "_doc": "PBR materials. Read by src/render/materials.ts (getMaterial) and tools/fetch_textures.mjs (downloads + encodes). Kit and props are UV-mapped in METRES (1 UV unit = 1 m), so 'tiling' is the real-world size in metres of one texture repeat (number = square, [u, v] = width, height); DECAL materials (portrait_canvas, paper_poster, paper_note, crt_screen, exit_sign_emissive: UV 0..1 per face, blender/common.py DECAL_MATS) use tiling 1 = one repeat per face. 'maps' are paths under public/<root>; the 512 px variant adds <lowSuffix> before the extension (used when quality.textureSize is 512). Several materials may share one texture folder (same source); each keeps its own tiling/tint. 'color' = fallback albedo when maps are null or missing (approx. mean of colour map x tint). 'tint' multiplies the albedo map (ageing/dirt). With maps present 'roughness'/'metalness' MULTIPLY the ORM texture (three.js convention: AO in R, roughness in G, metalness in B). 'process' = colour-map operations applied by the fetch tool before encoding (modulate, contrast, stripes, stains). Licences: docs/licenses/textures.md and CREDITS.txt in each folder.",
+  "_doc": "PBR materials. Read by src/render/materials.ts (getMaterial), tools/fetch_textures.mjs (downloads + encodes) and tools/rules/materials-files.mjs. Kit and props are UV-mapped in METRES (1 UV unit = 1 m), so 'tiling' is the real-world size in metres of one texture repeat (number = square, [u, v] = width, height); DECAL materials (portrait_canvas, paper_poster, paper_note, crt_screen, exit_sign_emissive: UV 0..1 per face, blender/common.py DECAL_MATS) use tiling 1 = one repeat per face. SEAMS: kit pieces have piece-local UVs, so a material used on zone floors/walls/ceilings, trim or the pool basin must have kit.cell / tiling = an integer (walls: along the wall only); the rule checks it (a grid texture whose grout merely lines up is not enough: the boundary falls mid-tile; crop it to whole tiles instead). 'maps' are paths under public/<root>, any subset of color/normal/orm (e.g. water: normal only); the 512 px variant adds <lowSuffix> before the extension (used when quality.textureSize is 512). Several materials may share one texture folder (same source); each keeps its own tiling/tint. 'color' = fallback albedo when maps are null or missing (mean of colour map x tint, checked by the rule), and the albedo itself when there is no colour map. 'tint' multiplies the albedo map (ageing/dirt). With maps present 'roughness'/'metalness' MULTIPLY the ORM texture (three.js convention: AO in R, roughness in G, metalness in B). 'process' = operations applied by the fetch tool before encoding (crop = [u0, v0, u1, v1] window of the source, only along its own tile/period lines; modulate, contrast, duotone = recolour by luminance onto dark/mid/light, stripes, stains incl. stains.roughness = damp patches smoother); source.site 'generated' = a procedural map made by the tool (id 'ripples': process.ripples). 'scroll' = [u, v] metres per second, applied by updateMaterials(timeS). 'macro' = [periodM, albedoAmount, roughnessAmount(, patch)]: world-space low-frequency variation that hides texture repetition on large surfaces (with 'patch' = a 0..1 noise threshold it instead makes non-repeating patches, darker by albedoAmount and smoother by roughnessAmount, e.g. damp concrete); root 'macro.minTextureSize' = the smallest preset textureSize that compiles it (Low skips it). Licences: docs/licenses/textures.md and CREDITS.txt in each folder.",
   "root": "assets/textures/",
   "lowSuffix": "_512",
+  "macro": {
+    "minTextureSize": 512
+  },
   "materials": {
     "carpet_hotel": {
       "source": {
@@ -14,7 +17,7 @@
         "normal": "carpet_hotel/normal.ktx2",
         "orm": "carpet_hotel/orm.ktx2"
       },
-      "tiling": 1.0,
+      "tiling": 0.833333,
       "color": "#903a1c",
       "tint": "#9a4436",
       "roughness": 1.0,
@@ -22,7 +25,12 @@
       "normalScale": 1.0,
       "process": {
         "contrast": 2.2
-      }
+      },
+      "macro": [
+        4.0,
+        0.25,
+        0.0
+      ]
     },
     "fabric_carpet_red": {
       "source": {
@@ -56,7 +64,7 @@
         "normal": "terrazzo/normal.ktx2",
         "orm": "terrazzo/orm.ktx2"
       },
-      "tiling": 0.65,
+      "tiling": 0.625,
       "color": "#958266",
       "tint": "#f4f0e8",
       "roughness": 0.55,
@@ -71,7 +79,12 @@
           "color": "#6a5a48",
           "rim": 0.2
         }
-      }
+      },
+      "macro": [
+        5.0,
+        0.2,
+        0.3
+      ]
     },
     "marble_top": {
       "source": {
@@ -84,7 +97,7 @@
         "normal": "marble_top/normal.ktx2",
         "orm": "marble_top/orm.ktx2"
       },
-      "tiling": 1.2,
+      "tiling": 1.25,
       "color": "#979597",
       "tint": "#e0ddd4",
       "roughness": 1.0,
@@ -102,12 +115,17 @@
         "normal": "tile_bath_floor/normal.ktx2",
         "orm": "tile_bath_floor/orm.ktx2"
       },
-      "tiling": 2.4,
+      "tiling": 2.5,
       "color": "#685f55",
       "tint": "#ffffff",
       "roughness": 1.0,
       "metalness": 0.0,
-      "normalScale": 1.0
+      "normalScale": 1.0,
+      "macro": [
+        3.5,
+        0.2,
+        0.3
+      ]
     },
     "tile_bath_wall": {
       "source": {
@@ -120,12 +138,17 @@
         "normal": "tile_bath_wall/normal.ktx2",
         "orm": "tile_bath_wall/orm.ktx2"
       },
-      "tiling": 1.5,
+      "tiling": 1.25,
       "color": "#acada2",
       "tint": "#e8e4d8",
       "roughness": 1.0,
       "metalness": 0.0,
-      "normalScale": 1.0
+      "normalScale": 1.0,
+      "macro": [
+        3.0,
+        0.15,
+        0.3
+      ]
     },
     "concrete": {
       "source": {
@@ -138,12 +161,17 @@
         "normal": "concrete/normal.ktx2",
         "orm": "concrete/orm.ktx2"
       },
-      "tiling": 3.0,
+      "tiling": 2.5,
       "color": "#898377",
       "tint": "#ffffff",
       "roughness": 1.0,
       "metalness": 0.0,
-      "normalScale": 1.0
+      "normalScale": 1.0,
+      "macro": [
+        4.0,
+        0.3,
+        0.25
+      ]
     },
     "parquet": {
       "source": {
@@ -156,12 +184,17 @@
         "normal": "parquet/normal.ktx2",
         "orm": "parquet/orm.ktx2"
       },
-      "tiling": 3.4,
+      "tiling": 2.5,
       "color": "#6d4322",
       "tint": "#c0a080",
       "roughness": 1.0,
       "metalness": 0.0,
-      "normalScale": 1.0
+      "normalScale": 1.0,
+      "macro": [
+        4.0,
+        0.25,
+        0.3
+      ]
     },
     "wallpaper_stained": {
       "source": {
@@ -174,7 +207,7 @@
         "normal": "wallpaper_stained/normal.ktx2",
         "orm": "wallpaper_stained/orm.ktx2"
       },
-      "tiling": 1.6,
+      "tiling": 1.25,
       "color": "#beb494",
       "tint": "#e6d9b8",
       "roughness": 1.0,
@@ -185,7 +218,12 @@
           "count": 24,
           "contrast": 0.07
         }
-      }
+      },
+      "macro": [
+        3.5,
+        0.25,
+        0.0
+      ]
     },
     "plaster_damp": {
       "source": {
@@ -198,12 +236,17 @@
         "normal": "plaster_damp/normal.ktx2",
         "orm": "plaster_damp/orm.ktx2"
       },
-      "tiling": 1.8,
+      "tiling": 2.5,
       "color": "#847f73",
       "tint": "#ffffff",
       "roughness": 1.0,
       "metalness": 0.0,
-      "normalScale": 1.0
+      "normalScale": 1.0,
+      "macro": [
+        3.0,
+        0.3,
+        0.2
+      ]
     },
     "paint_service": {
       "source": {
@@ -216,7 +259,7 @@
         "normal": "paint_service/normal.ktx2",
         "orm": "paint_service/orm.ktx2"
       },
-      "tiling": 2.0,
+      "tiling": 2.5,
       "color": "#70786a",
       "tint": "#b4c4b0",
       "roughness": 1.0,
@@ -228,13 +271,18 @@
         },
         "stains": {
           "seed": 37,
-          "cells": 5,
+          "cells": 6,
           "coverage": 0.18,
           "strength": 0.14,
           "color": "#6e6450",
           "rim": 0.2
         }
-      }
+      },
+      "macro": [
+        3.5,
+        0.25,
+        0.15
+      ]
     },
     "wood_wainscot": {
       "source": {
@@ -247,13 +295,18 @@
         "normal": "wood_wainscot/normal.ktx2",
         "orm": "wood_wainscot/orm.ktx2"
       },
-      "tiling": 1.0,
+      "tiling": 0.833333,
       "rotation": 90,
       "color": "#42332c",
       "tint": "#ffffff",
       "roughness": 1.0,
       "metalness": 0.0,
-      "normalScale": 0.7
+      "normalScale": 0.7,
+      "macro": [
+        4.0,
+        0.15,
+        0.15
+      ]
     },
     "wood_panel": {
       "source": {
@@ -285,22 +338,33 @@
         "normal": "ceiling_tiles/normal.ktx2",
         "orm": "ceiling_tiles/orm.ktx2"
       },
-      "tiling": 3.6,
-      "color": "#c6bfae",
+      "tiling": 2.5,
+      "color": "#d2cdbf",
       "tint": "#e0dccf",
       "roughness": 1.0,
       "metalness": 0.0,
       "normalScale": 1.0,
       "process": {
+        "crop": [
+          0.0,
+          0.0,
+          0.666667,
+          0.666667
+        ],
         "stains": {
           "seed": 5,
-          "cells": 6,
+          "cells": 4,
           "coverage": 0.14,
           "strength": 0.32,
           "color": "#8a6a3a",
           "rim": 0.35
         }
-      }
+      },
+      "macro": [
+        4.0,
+        0.25,
+        0.0
+      ]
     },
     "plaster_ceiling": {
       "source": {
@@ -313,8 +377,8 @@
         "normal": "plaster_ceiling/normal.ktx2",
         "orm": "plaster_ceiling/orm.ktx2"
       },
-      "tiling": 2.0,
-      "color": "#b8b0a3",
+      "tiling": 2.5,
+      "color": "#c0b9ad",
       "tint": "#e8e4da",
       "roughness": 1.0,
       "metalness": 0.0,
@@ -322,13 +386,18 @@
       "process": {
         "stains": {
           "seed": 71,
-          "cells": 5,
+          "cells": 6,
           "coverage": 0.13,
           "strength": 0.28,
           "color": "#8a7048",
           "rim": 0.3
         }
-      }
+      },
+      "macro": [
+        4.0,
+        0.25,
+        0.0
+      ]
     },
     "trim_wood": {
       "source": {
@@ -341,7 +410,7 @@
         "normal": "wood_dark/normal.ktx2",
         "orm": "wood_dark/orm.ktx2"
       },
-      "tiling": 2.0,
+      "tiling": 2.5,
       "color": "#4d1f0f",
       "tint": "#d8c8bc",
       "roughness": 1.0,
@@ -410,8 +479,8 @@
         "orm": "brick/orm.ktx2"
       },
       "tiling": [
-        2.4,
-        1.2
+        2.5,
+        1.25
       ],
       "color": "#957563",
       "tint": "#ffffff",
@@ -923,6 +992,337 @@
       "roughness": 0.85,
       "metalness": 0.0,
       "normalScale": 1.0
+    },
+    "steel_kitchen": {
+      "source": {
+        "site": "ambientcg",
+        "id": "Metal011",
+        "url": "https://ambientcg.com/a/Metal011"
+      },
+      "maps": {
+        "color": "steel_kitchen/color.ktx2",
+        "normal": "steel_kitchen/normal.ktx2",
+        "orm": "steel_kitchen/orm.ktx2"
+      },
+      "tiling": 1.0,
+      "color": "#9ca0a5",
+      "tint": "#ffffff",
+      "roughness": 0.65,
+      "metalness": 0.8,
+      "normalScale": 1.0
+    },
+    "tile_kitchen": {
+      "source": {
+        "site": "ambientcg",
+        "id": "Tiles053",
+        "url": "https://ambientcg.com/a/Tiles053"
+      },
+      "maps": {
+        "color": "tile_kitchen/color.ktx2",
+        "normal": "tile_kitchen/normal.ktx2",
+        "orm": "tile_kitchen/orm.ktx2"
+      },
+      "tiling": 2.5,
+      "color": "#748a7f",
+      "tint": "#f4f4ee",
+      "roughness": 0.6,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "macro": [
+        3.0,
+        0.15,
+        0.3
+      ]
+    },
+    "sauna_wood": {
+      "source": {
+        "site": "ambientcg",
+        "id": "Planks021",
+        "url": "https://ambientcg.com/a/Planks021"
+      },
+      "maps": {
+        "color": "sauna_wood/color.ktx2",
+        "normal": "sauna_wood/normal.ktx2",
+        "orm": "sauna_wood/orm.ktx2"
+      },
+      "tiling": 1.25,
+      "color": "#b79a61",
+      "tint": "#f0e8d8",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "macro": [
+        3.0,
+        0.15,
+        0.15
+      ]
+    },
+    "wood_lacquer_black": {
+      "source": {
+        "site": "polyhaven",
+        "id": "dark_wood",
+        "url": "https://polyhaven.com/a/dark_wood"
+      },
+      "maps": {
+        "color": "wood_dark/color.ktx2",
+        "normal": "wood_dark/normal.ktx2",
+        "orm": "wood_dark/orm.ktx2"
+      },
+      "tiling": 2.0,
+      "color": "#110301",
+      "tint": "#403c3a",
+      "roughness": 0.3,
+      "metalness": 0.0,
+      "normalScale": 0.25
+    },
+    "ivory": {
+      "source": null,
+      "maps": null,
+      "tiling": 1.0,
+      "color": "#e6dcc2",
+      "roughness": 0.35,
+      "metalness": 0.0,
+      "normalScale": 1.0
+    },
+    "velvet": {
+      "source": {
+        "site": "polyhaven",
+        "id": "velour_velvet",
+        "url": "https://polyhaven.com/a/velour_velvet"
+      },
+      "maps": {
+        "color": "velvet/color.ktx2",
+        "normal": "velvet/normal.ktx2",
+        "orm": "velvet/orm.ktx2"
+      },
+      "tiling": [
+        0.284,
+        0.273
+      ],
+      "color": "#5e060d",
+      "tint": "#8c4848",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0
+    },
+    "pool_tile": {
+      "source": {
+        "site": "ambientcg",
+        "id": "Tiles020",
+        "url": "https://ambientcg.com/a/Tiles020"
+      },
+      "maps": {
+        "color": "pool_tile/color.ktx2",
+        "normal": "pool_tile/normal.ktx2",
+        "orm": "pool_tile/orm.ktx2"
+      },
+      "tiling": 0.833333,
+      "color": "#64919a",
+      "tint": "#ffffff",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "process": {
+        "modulate": {
+          "saturation": 0.72,
+          "brightness": 0.9
+        },
+        "stains": {
+          "seed": 5,
+          "cells": 4,
+          "coverage": 0.18,
+          "strength": 0.25,
+          "color": "#5a6a50",
+          "rim": 0.12
+        }
+      },
+      "macro": [
+        3.0,
+        0.25,
+        0.3
+      ]
+    },
+    "pool_water": {
+      "source": {
+        "site": "generated",
+        "id": "ripples",
+        "url": "tools/fetch_textures.mjs"
+      },
+      "maps": {
+        "normal": "pool_water/normal.ktx2"
+      },
+      "tiling": 1.25,
+      "color": "#123430",
+      "roughness": 0.06,
+      "metalness": 0.0,
+      "normalScale": 0.7,
+      "transparent": true,
+      "opacity": 0.86,
+      "process": {
+        "ripples": {
+          "seed": 7,
+          "waves": 40,
+          "kMin": 2,
+          "kMax": 16,
+          "power": 1.6,
+          "slope": 0.3
+        }
+      },
+      "scroll": [
+        0.035,
+        0.022
+      ]
+    },
+    "wet_tile": {
+      "source": {
+        "site": "polyhaven",
+        "id": "floor_tiles_08",
+        "url": "https://polyhaven.com/a/floor_tiles_08"
+      },
+      "maps": {
+        "color": "wet_tile/color.ktx2",
+        "normal": "wet_tile/normal.ktx2",
+        "orm": "wet_tile/orm.ktx2"
+      },
+      "tiling": 1.25,
+      "color": "#6a5d50",
+      "tint": "#d0ccc4",
+      "roughness": 0.35,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "process": {
+        "modulate": {
+          "saturation": 0.7
+        }
+      },
+      "macro": [
+        3.5,
+        0.2,
+        0.5
+      ]
+    },
+    "marble_lux": {
+      "source": {
+        "site": "ambientcg",
+        "id": "Marble020",
+        "url": "https://ambientcg.com/a/Marble020"
+      },
+      "maps": {
+        "color": "marble_lux/color.ktx2",
+        "normal": "marble_lux/normal.ktx2",
+        "orm": "marble_lux/orm.ktx2"
+      },
+      "tiling": 1.25,
+      "color": "#a79686",
+      "tint": "#f0ece4",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 0.4,
+      "macro": [
+        5.0,
+        0.15,
+        0.4
+      ]
+    },
+    "wallpaper_lux": {
+      "source": {
+        "site": "polyhaven",
+        "id": "floral_jacquard",
+        "url": "https://polyhaven.com/a/floral_jacquard"
+      },
+      "maps": {
+        "color": "wallpaper_lux/color.ktx2",
+        "normal": "wallpaper_lux/normal.ktx2",
+        "orm": "wallpaper_lux/orm.ktx2"
+      },
+      "tiling": [
+        0.833333,
+        1.264
+      ],
+      "color": "#8a7857",
+      "tint": "#ffffff",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 0.35,
+      "process": {
+        "duotone": {
+          "dark": "#5a4a32",
+          "light": "#c8b386",
+          "gamma": 1.4
+        },
+        "stains": {
+          "seed": 13,
+          "cells": 5,
+          "coverage": 0.1,
+          "strength": 0.15,
+          "color": "#8a7048",
+          "rim": 0.2
+        }
+      },
+      "macro": [
+        3.5,
+        0.25,
+        0.0
+      ]
+    },
+    "carpet_suite": {
+      "source": {
+        "site": "ambientcg",
+        "id": "Carpet008",
+        "url": "https://ambientcg.com/a/Carpet008"
+      },
+      "maps": {
+        "color": "carpet_suite/color.ktx2",
+        "normal": "carpet_suite/normal.ktx2",
+        "orm": "carpet_suite/orm.ktx2"
+      },
+      "tiling": 0.833333,
+      "color": "#384627",
+      "tint": "#ffffff",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "process": {
+        "duotone": {
+          "dark": "#0e2518",
+          "mid": "#1e3b26",
+          "light": "#b08a3c"
+        }
+      },
+      "macro": [
+        4.0,
+        0.25,
+        0.0
+      ]
+    },
+    "concrete_wet": {
+      "source": {
+        "site": "polyhaven",
+        "id": "garage_floor",
+        "url": "https://polyhaven.com/a/garage_floor"
+      },
+      "maps": {
+        "color": "concrete_wet/color.ktx2",
+        "normal": "concrete_wet/normal.ktx2",
+        "orm": "concrete_wet/orm.ktx2"
+      },
+      "tiling": 1.25,
+      "color": "#605b50",
+      "tint": "#d4d6d0",
+      "roughness": 1.0,
+      "metalness": 0.0,
+      "normalScale": 1.0,
+      "process": {
+        "modulate": {
+          "saturation": 0.45
+        }
+      },
+      "macro": [
+        3.0,
+        0.45,
+        0.6,
+        0.56
+      ]
     }
   }
 }

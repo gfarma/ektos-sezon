@@ -1,5 +1,5 @@
 // Network end-to-end test for sandbox/net.html (headless Chromium, Playwright). Run from the repo root:
-//   node src/net/tools/e2e.mjs [probe|order|notfound|local|peer|hang|all]
+//   node src/net/tools/e2e.mjs [probe|order|notfound|roomcode|local|peer|hang|reel|reellost|farewell|all]
 // Needs a dev server on 5197 with HMR off (a reload pushed by any file edit destroys a run):
 //   npx vite --config src/net/tools/vite.config.mjs --bypass-lock
 // Scenarios:
@@ -9,9 +9,18 @@
 //   local    1 host + 3 clients in ONE browser context over BroadcastChannel (?net=local)
 //   peer     1 host + 3 clients through the public PeerJS broker (real WebRTC, internet needed)
 //   hang     the host tab freezes (busy loop, no close): time until clients get closed{host_left}
+//   reel     RoundResult.reel of 400 KB and 1600 KB plain JSON (about 110 / 430 KB packed on the wire) to 3 clients,
+//            local and peer: time from the host's last Sim step to each client's roundEnd, and the reel hash
+//   reellost the host drops every connection right after sending a 4 MB-plain reel (crashed tab), and a real host tab
+//            closed the moment its round ends: clients must report closed.code 'reel_lost' exactly when no roundEnd came,
+//            and learn it from the closed connection (within TAB_CLOSE_MAX_MS), not from the heartbeat (~7.8 s)
+//   farewell the host sends ONLY its broker farewell (one relayed message per player; no 'bye', connections left open):
+//            every player must close{host_left} through that path alone, well before the heartbeat (peer only)
+//   roomcode createHostSession({ roomCode }) (local and peer): the host gets exactly that code from any spelling, a
+//            player joins with the Greek display form, a second host on it gets RoomTakenError, a non-code RangeError
 // Every scenario has its own time budget: one that hangs is reported as FAIL and the run goes on with the next.
 // Prints one JSON result per scenario and ends with NET_E2E=OK or NET_E2E=FAIL (missing token = failure).
-/* global process, console, setTimeout, clearTimeout, window, URL */
+/* global process, console, setTimeout, clearTimeout, window, URL, localStorage */
 import { chromium } from '@playwright/test';
 import { writeFileSync } from 'node:fs';
 
@@ -22,6 +31,11 @@ const EXTRA = process.env.NET_QUERY ? `&${process.env.NET_QUERY}` : ''; // e.g. 
 const SNAPS = Number(process.env.NET_SNAPS ?? 200);
 const FULL_LIGHTS = Number(process.env.NET_FULL_LIGHTS ?? 3000); // host FakeSim 'full' event size → chunked over PeerJS
 const PING_TIMEOUT_S = 8; // tuning.net.pingTimeoutS (checked against the page below)
+// A closed host tab must reach its players as a closed connection. The heartbeat fallback only fires after
+// pingTimeoutS - heartbeatCheckS (7.75 s), so anything under this bound proves the close itself got through.
+const TAB_CLOSE_MAX_MS = Number(process.env.NET_TAB_CLOSE_MAX_MS ?? 2000);
+// The broker farewell crosses the public PeerJS broker (two WebSocket hops); the heartbeat would take 7.75 s.
+const FAREWELL_MAX_MS = Number(process.env.NET_FAREWELL_MAX_MS ?? 2000);
 const results = {};
 const failures = [];
 const check = (scenario, name, ok, value) => {
@@ -47,8 +61,15 @@ async function open(context, query) {
   return p;
 }
 
-async function room(context, net, n) {
-  const host = await open(context, `net=${net}&name=Host&fullLights=${FULL_LIGHTS}`);
+/** The closed host tab's pagehide marks (sandbox markPageHide), read from a page of the same context: wall-clock ms
+ *  relative to `t0`, or null when that stage never ran (or its storage write never got out of the dying tab). */
+async function pagehideMarks(page, t0, id = 'p1') {
+  const m = await page.evaluate((pid) => ({ start: localStorage.getItem(`netbox.pagehide.${pid}.start`), done: localStorage.getItem(`netbox.pagehide.${pid}.done`) }), id);
+  return { startMs: m.start === null ? null : Number(m.start) - t0, doneMs: m.done === null ? null : Number(m.done) - t0 };
+}
+
+async function room(context, net, n, hostExtra = '') {
+  const host = await open(context, `net=${net}&name=Host&fullLights=${FULL_LIGHTS}${hostExtra}`);
   const t0 = Date.now();
   const id = await host.evaluate(() => window.__netbox.host());
   const hostMs = Date.now() - t0;
@@ -140,10 +161,12 @@ async function coop(browser, net) {
   results[key].p2SeenByP3 = await viewError(r.clients[0].page, r.clients[1].page, 'p2');
   results[key].p2SeenByP3_pingClock = await viewError(r.clients[0].page, r.clients[1].page, 'p2', 'viewsPing');
   const vb = results[key].p2SeenByP3.atBestLag;
-  check(key, 'p2 seen by p3 within 0.5 m of p2 own (max, at best lag)', vb && vb.max <= 0.5, results[key].p2SeenByP3);
+  // hostDroppedSteps > 0: the host page stalled longer than maxCatchUpSteps (nobody gets updates then; the error grows with it)
+  check(key, 'p2 seen by p3 within 0.5 m of p2 own (max, at best lag)', vb && vb.max <= 0.5, { ...results[key].p2SeenByP3, hostDroppedSteps: hs.net.host.droppedSteps, hostMaxCatchUp: hs.net.host.maxCatchUp });
   // host leaves: close the host tab
   const tClose = Date.now();
   await r.host.close({ runBeforeUnload: true });
+  const closeCallMs = Date.now() - tClose;
   const closedDeadline = Date.now() + (PING_TIMEOUT_S + 4) * 1000;
   let closed = [];
   while (Date.now() < closedDeadline) {
@@ -151,8 +174,9 @@ async function coop(browser, net) {
     if (closed.every((c) => c)) break;
     await sleep(50);
   }
-  results[key].hostLeft = closed.map((c) => (c ? { reason: c.reason, afterMs: Math.round(c.at - tClose) } : null));
-  check(key, `all clients closed{host_left} within pingTimeoutS (${PING_TIMEOUT_S} s) of the host tab closing`, closed.every((c) => c && c.reason === 'host_left' && c.at - tClose <= PING_TIMEOUT_S * 1000), results[key].hostLeft);
+  results[key].hostLeft = closed.map((c) => (c ? { reason: c.reason, afterMs: c.wall - tClose } : null));
+  results[key].hostTabClose = { closeCallMs, pagehide: await pagehideMarks(r.clients[0].page, tClose) };
+  check(key, `all clients closed{host_left} within ${TAB_CLOSE_MAX_MS} ms of the host tab closing (the heartbeat would take >= ${PING_TIMEOUT_S - 0.25} s)`, closed.every((c) => c && c.reason === 'host_left' && c.wall - tClose <= TAB_CLOSE_MAX_MS), results[key].hostLeft);
   await context.close();
 }
 
@@ -175,6 +199,137 @@ async function hang(browser, net) {
   results[key].closed = closed.map((c) => (c ? { reason: c.reason, afterMs: Math.round(c.at - tHang) } : null));
   check(key, `clients of a frozen host closed{host_left} within pingTimeoutS (${PING_TIMEOUT_S} s)`, closed.every((c) => c && c.reason === 'host_left' && c.at - tHang <= PING_TIMEOUT_S * 1000 + 300), results[key].closed);
   check(key, 'not before pingTimeoutS - 1 s (it is the heartbeat, not something else)', closed.every((c) => c && c.at - tHang >= (PING_TIMEOUT_S - 1) * 1000), results[key].closed);
+  await context.close();
+}
+
+/** One round that ends after endAfterS with a reel of kb KB plain JSON; per client: transfer ms and hash match. */
+async function reelRound(browser, net, kb, extra = '') {
+  const context = await newContext(browser);
+  const r = await room(context, net, 4, `&reelKB=${kb}&endAfterS=3${extra}`);
+  for (const c of r.clients) await c.page.evaluate(() => window.__netbox.ready(true));
+  await r.host.evaluate(() => window.__netbox.ready(true));
+  await sleep(300);
+  await r.host.evaluate(() => window.__netbox.start());
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    const all = await Promise.all(r.clients.map((c) => stats(c.page)));
+    if (all.every((x) => x.reel || x.closed)) break;
+    await sleep(20);
+  }
+  await sleep(300);
+  const cs = await Promise.all(r.clients.map((c) => stats(c.page)));
+  const hs = await stats(r.host);
+  return { context, r, hs, cs };
+}
+
+async function reel(browser, net) {
+  const key = `reel_${net}`;
+  results[key] = {};
+  for (const kb of [400, 1600]) {
+    const { context, r, hs, cs } = await reelRound(browser, net, kb);
+    const sent = hs.reelSent;
+    const per = cs.map((x) => ({ id: x.localId, ms: x.reel ? Math.round((x.reel.at - hs.endedAt) * 10) / 10 : null, hashOk: !!x.reel && x.reel.hash === sent.hash, frames: x.reel?.frames ?? 0, closed: x.closed, chunkDrops: x.net?.link?.chunkDrops ?? null }));
+    const hostOwn = hs.reel ? Math.round((hs.reel.at - hs.endedAt) * 10) / 10 : null;
+    results[key][`${kb}KB`] = { sent, evCharsMax: hs.net.host.evCharsMax, hostOwnMs: hostOwn, hostHashOk: hs.reel?.hash === sent.hash, clients: per, unordered: cs.map((x) => x.net.unordered) };
+    check(key, `${kb} KB reel: all 3 clients got it, hash = the host's canonical hash`, per.every((x) => x.hashOk) && hs.reel?.hash === sent.hash, per.map((x) => `${x.id}:${x.hashOk}`));
+    check(key, `${kb} KB reel: arrived within 5 s of the round's end on every client`, per.every((x) => x.ms !== null && x.ms <= 5000), per.map((x) => x.ms));
+    check(key, `${kb} KB reel: nobody closed`, per.every((x) => !x.closed), per.map((x) => x.closed));
+    await r.host.evaluate(() => window.__netbox.close());
+    await context.close();
+  }
+  const bench = await (async () => { const c = await newContext(browser); const pg = await open(c, 'net=local'); const b = { kb400: await pg.evaluate(() => window.__netbox.codecBench(400)), kb1600: await pg.evaluate(() => window.__netbox.codecBench(1600)) }; await c.close(); return b; })();
+  results[key].codecBench = bench;
+  check(key, 'codec bench: packed reel unpacks byte-exact in the browser', bench.kb400.exact === 1 && bench.kb1600.exact === 1, bench);
+}
+
+async function reellost(browser, net) {
+  const key = `reellost_${net}`;
+  results[key] = {};
+  // (a) in-page crash: every connection dropped right after the 4 MB-plain reel was handed to the transport
+  {
+    const { context, hs, cs } = await reelRound(browser, net, 4000, '&dieOnEnd=1');
+    const per = cs.map((x) => ({ id: x.localId, gotRoundEnd: !!x.reel, reelHashOk: !!x.reel && x.reel.hash === hs.reelSent.hash, closed: x.closed?.reason ?? null, code: x.closedCode, afterMs: x.closed ? Math.round(x.closed.at - hs.endedAt) : null }));
+    results[key].crash = { packedChars: hs.reelSent.packedChars, died: hs.died, diedAfterEndMs: hs.died ? Math.round((hs.diedAt - hs.endedAt) * 10) / 10 : null, clients: per };
+    check(key, "crash: closed.code is 'reel_lost' exactly when the roundEnd never came (and 'host_left' when it did)", per.every((x) => x.closed === 'host_left' && (x.gotRoundEnd ? x.code === 'host_left' && x.reelHashOk : x.code === 'reel_lost')), per);
+    if (net === 'peer') check(key, 'crash over PeerJS: the reel was cut off on at least one client (the scenario exercised reel_lost)', per.some((x) => x.code === 'reel_lost'), per.map((x) => x.code));
+    if (net === 'local') check(key, 'crash over BroadcastChannel: a posted message is whole, every client still got the reel', per.every((x) => x.gotRoundEnd && x.reelHashOk), per.map((x) => x.gotRoundEnd));
+    await context.close();
+  }
+  // (b) the real thing: Playwright closes the host tab as soon as its round has ended
+  {
+    const context = await newContext(browser);
+    const busy = process.env.NET_HOST_BUSY_MS ? `&busyAfterEndMs=${process.env.NET_HOST_BUSY_MS}&busyChunkMs=${process.env.NET_HOST_BUSY_CHUNK_MS ?? 250}` : ''; // experiment: a busy host main thread
+    const r = await room(context, net, 4, `&reelKB=4000&endAfterS=3${busy}`);
+    for (const c of r.clients) await c.page.evaluate(() => window.__netbox.ready(true));
+    await r.host.evaluate(() => window.__netbox.start());
+    const t0 = Date.now();
+    while (Date.now() - t0 < 15000 && !(await r.host.evaluate(() => window.__netbox.endedAt))) await sleep(5);
+    const endedAt = await r.host.evaluate(() => window.__netbox.endedAt);
+    const closedAt = Date.now(); // before the call: the bound includes however long closing the tab takes
+    await r.host.close({ runBeforeUnload: true });
+    const closeCallMs = Date.now() - closedAt;
+    const deadline = Date.now() + (PING_TIMEOUT_S + 4) * 1000;
+    let cs = [];
+    while (Date.now() < deadline) {
+      cs = await Promise.all(r.clients.map((c) => stats(c.page)));
+      if (cs.every((x) => x.closed)) break;
+      await sleep(50);
+    }
+    const per = cs.map((x) => ({ id: x.localId, gotRoundEnd: !!x.reel, closed: x.closed?.reason ?? null, code: x.closedCode, closedAfterTabCloseMs: x.closed ? x.closed.wall - closedAt : null }));
+    results[key].tabClose = { hostEndedAt: endedAt, closeCallMs, pagehide: await pagehideMarks(r.clients[0].page, closedAt), clients: per };
+    check(key, "tab close: every client closed; code 'reel_lost' exactly when its roundEnd never came", per.every((x) => x.closed === 'host_left' && (x.gotRoundEnd ? x.code === 'host_left' : x.code === 'reel_lost')), per);
+    check(key, `tab close: every client learned it within ${TAB_CLOSE_MAX_MS} ms (the closed connection, not the ${PING_TIMEOUT_S - 0.25} s heartbeat)`, per.every((x) => x.closedAfterTabCloseMs !== null && x.closedAfterTabCloseMs <= TAB_CLOSE_MAX_MS), per.map((x) => x.closedAfterTabCloseMs));
+    await context.close();
+  }
+}
+
+async function farewell(browser) {
+  const key = 'farewell_peer';
+  results[key] = {};
+  const context = await newContext(browser);
+  const r = await room(context, 'peer', 4);
+  for (const c of r.clients) await c.page.evaluate(() => window.__netbox.ready(true));
+  await r.host.evaluate(() => window.__netbox.start());
+  await sleep(2000);
+  const t0 = Date.now();
+  const told = await r.host.evaluate(() => window.__netbox.farewellOnly());
+  const deadline = Date.now() + (PING_TIMEOUT_S + 4) * 1000;
+  let closed = [];
+  while (Date.now() < deadline) {
+    closed = await Promise.all(r.clients.map((c) => c.page.evaluate(() => window.__netbox.closed)));
+    if (closed.every((c) => c)) break;
+    await sleep(25);
+  }
+  const codes = await Promise.all(r.clients.map((c) => c.page.evaluate(() => window.__netbox.closedCode)));
+  await sleep(500);
+  const hs = await stats(r.host);
+  results[key] = { told, clients: closed.map((c, i) => (c ? { reason: c.reason, code: codes[i], afterMs: c.wall - t0 } : null)), hostPlayersAfter: hs.net.host.players, hostClosed: hs.closed };
+  check(key, 'the host handed one farewell per player to the broker', told === 3, told);
+  check(key, `every player closed{host_left} within ${FAREWELL_MAX_MS} ms through the broker alone (no bye, connections open; the heartbeat would take ${PING_TIMEOUT_S - 0.25} s)`, closed.every((c, i) => c && c.reason === 'host_left' && codes[i] === 'host_left' && c.wall - t0 <= FAREWELL_MAX_MS), results[key].clients);
+  check(key, 'the players closed their connections: the host (still running) is alone in its room', hs.net.host.players === 1 && !hs.closed, { players: hs.net.host.players, closed: hs.closed });
+  await context.close();
+}
+
+async function roomcode(browser) {
+  results.roomcode = {};
+  const context = await newContext(browser);
+  for (const net of ['local', 'peer']) {
+    const digits = String(100 + Math.floor(Math.random() * 900)); // a fresh code per run: the public broker is shared
+    const want = `KMB${digits}`;
+    const a = await open(context, `net=${net}&name=A`);
+    const ra = await a.evaluate((c) => window.__netbox.hostTry(c), `kmb-${digits}`);
+    const c = await open(context, `net=${net}&name=C`);
+    const rc = ra.ok ? await c.evaluate((code) => window.__netbox.join(code), ra.display) : null; // what a player reads off the screen
+    const b = await open(context, `net=${net}&name=B`);
+    const rb = await b.evaluate((code) => window.__netbox.hostTry(code), `#join=${want}`);
+    const rn = await b.evaluate(() => window.__netbox.hostTry('nope'));
+    results.roomcode[net] = { want, host: ra, join: rc, second: rb, notACode: rn };
+    check('roomcode', `${net}: the host got exactly ${want} from 'kmb-${digits}'`, ra.ok && ra.id === want, ra);
+    check('roomcode', `${net}: a player joined with the displayed (Greek) code`, !!rc && rc.ok && rc.id === 'p2', rc);
+    check('roomcode', `${net}: a second host on the same code: RoomTakenError (no other code)`, !rb.ok && rb.name === 'RoomTakenError', rb);
+    check('roomcode', `${net}: a roomCode that is not a code: RangeError at once`, !rn.ok && rn.name === 'RangeError' && rn.ms < 50, rn);
+    await a.evaluate(() => window.__netbox.close());
+  }
   await context.close();
 }
 
@@ -228,7 +383,7 @@ async function order(browser) {
 // The global watchdog is only a last resort (e.g. the browser itself stops answering).
 // NET_BUDGET_SCALE shrinks or stretches every budget (e.g. 0.01 to see an overrun reported and the run go on).
 const BUDGET_SCALE = Number(process.env.NET_BUDGET_SCALE ?? 1);
-const BUDGET_S = Object.fromEntries(Object.entries({ probe: 60, order: 60, notfound: 60, local: 150, peer: 180, hang: 120 }).map(([k, v]) => [k, v * BUDGET_SCALE]));
+const BUDGET_S = Object.fromEntries(Object.entries({ probe: 60, order: 60, notfound: 60, roomcode: 90, local: 150, peer: 180, hang: 120, reel: 240, reellost: 240, farewell: 90 }).map(([k, v]) => [k, v * BUDGET_SCALE]));
 const WATCHDOG_S = Number(process.env.NET_WATCHDOG_S ?? 900);
 let current = 'start';
 setTimeout(() => {
@@ -239,9 +394,12 @@ setTimeout(() => {
 
 const browser = await chromium.launch({ headless: true });
 const steps = [
-  ['probe', () => probe(browser)], ['order', () => order(browser)], ['notfound', () => notfound(browser)],
+  ['probe', () => probe(browser)], ['order', () => order(browser)], ['notfound', () => notfound(browser)], ['roomcode', () => roomcode(browser)],
   ['local', () => coop(browser, 'local')], ['peer', () => coop(browser, 'peer')],
   ['hang', async () => { await hang(browser, 'local'); await hang(browser, 'peer'); }],
+  ['reel', async () => { await reel(browser, 'local'); await reel(browser, 'peer'); }],
+  ['reellost', async () => { await reellost(browser, 'local'); await reellost(browser, 'peer'); }],
+  ['farewell', () => farewell(browser)],
 ];
 results.scenarioSeconds = {};
 for (const [name, run] of steps) {

@@ -59,3 +59,43 @@ test('perf: Low preset 20 s walk', async ({ page }, info) => {
   }
   expect(c.errors).toEqual([]);
 });
+
+// Every floor: a shorter walk (10 s) on Low. Gated: programs do not grow, draw calls <= 250, triangles <= 600k.
+// The frame time is REPORTED per floor (the 16.7 ms acceptance gate is the 20 s lobby walk above).
+for (const floor of ['rooms', 'basement', 'pool', 'penthouse', 'finale']) {
+  test(`perf: Low preset 10 s walk on floor ${floor}`, async ({ page }, info) => {
+    const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[perf ${floor}] ${type}: ${description}`); };
+    const c = collect(page);
+    await page.goto(`/?autostart=solo&quality=low&seed=4242&nomonster=1&floor=${floor}`);
+    await waitReady(page);
+    await sleep(2000);
+    const programs0 = (await es(page, 'ES.frameStats(1)')).programsNow;
+    const t0 = Date.now();
+    const keys = ['KeyW', 'KeyA', 'KeyW', 'KeyD', 'KeyS'];
+    let k = 0, path = 0;
+    let last = await es(page, 'ES.state().pos');
+    while (Date.now() - t0 < 10_000) {
+      const key = keys[k++ % keys.length];
+      await page.keyboard.down(key);
+      for (let i = 0; i < 5; i++) {
+        await es(page, 'ES.look(0.15, 0)');
+        await sleep(200);
+        const p = await es(page, 'ES.state().pos');
+        path += Math.hypot(p.x - last.x, p.z - last.z);
+        last = p;
+      }
+      await page.keyboard.up(key);
+    }
+    const fs = await es(page, 'ES.frameStats(10)');
+    const w = fs.window;
+    expect(w, 'frame stats withheld: too few samples').not.toBeNull();
+    note('walk', `path ${path.toFixed(1)} m`);
+    note('frame ms', `mean ${w.meanMs.toFixed(2)} p95 ${w.p95Ms.toFixed(2)} max ${w.maxMs.toFixed(1)} over ${w.samples} frames / ${w.windowS} s (reported, not gated)`);
+    note('renderer.info', `draw calls ${w.calls.toFixed(1)} triangles ${Math.round(w.triangles)} programs max ${w.programsMax} (at start ${programs0})`);
+    expect(path).toBeGreaterThan(3);
+    expect(w.calls).toBeLessThanOrEqual(250);
+    expect(w.triangles).toBeLessThanOrEqual(600_000);
+    expect(w.programsMax, 'programs grew during the walk (material recompiles)').toBeLessThanOrEqual(programs0);
+    expect(c.errors).toEqual([]);
+  });
+}

@@ -5,12 +5,14 @@
 // y = 0. Moves are split into sub-steps no longer than half the radius, so no wall can be tunnelled.
 // Rays (raycast, lineOfSight, occluders) also stop at the floor plane y = 0 and the ceiling plane y = WALL_H, so a
 // ray aimed down or up never leaves the level.
+// Pool basins are barrier boxes: capsules stop at the basin's edge (exact 2D pass), the walk raster keeps clear of it,
+// but they are not in the ray BVHs: sight, rays and sound cross the water.
 import * as THREE from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
 import type { EntityId, Vec3 } from '../sim/types';
 import type { CapsuleMoveResult, ICollisionWorld, RayHit } from './api';
 import type { LevelLayout } from './layout';
-import { CELL, NAV, WALL_H, architectureBoxes, cellAt, doorSlab, pointBoxDistXZ, propBoxes, type SolidBox } from './catalog';
+import { CELL, NAV, WALL_H, architectureBoxes, basinBarrierBoxes, cellAt, doorSlab, pointBoxDistXZ, propBoxes, type SolidBox } from './catalog';
 
 interface DynDoor { id: EntityId; box: SolidBox; open: boolean }
 
@@ -78,6 +80,8 @@ export class CollisionWorld implements ICollisionWorld {
   floorAndCeiling = true;
   readonly archBoxes: SolidBox[];
   readonly propBoxes: SolidBox[];
+  /** pool basins: stop bodies, not rays */
+  readonly barrierBoxes: SolidBox[];
   private readonly archBvh: MeshBVH;
   private readonly propBvh: MeshBVH | null;
   private readonly doors: DynDoor[] = [];
@@ -93,6 +97,7 @@ export class CollisionWorld implements ICollisionWorld {
     this.h = layout.h;
     this.archBoxes = architectureBoxes(layout);
     this.propBoxes = layout.props.flatMap((p) => propBoxes(p));
+    this.barrierBoxes = basinBarrierBoxes(layout);
     this.archBvh = new MeshBVH(boxesToGeometry(this.archBoxes));
     this.propBvh = this.propBoxes.length ? new MeshBVH(boxesToGeometry(this.propBoxes)) : null;
     for (const d of layout.doors) {
@@ -104,7 +109,7 @@ export class CollisionWorld implements ICollisionWorld {
       this.doors.push(dd);
       this.doorById.set(d.id, dd);
     }
-    for (const b of [...this.archBoxes, ...this.propBoxes]) this.bucketBox(b);
+    for (const b of [...this.archBoxes, ...this.propBoxes, ...this.barrierBoxes]) this.bucketBox(b);
   }
 
   private bucketBox(b: SolidBox): void {
@@ -370,9 +375,9 @@ export class CollisionWorld implements ICollisionWorld {
     return Math.min(max, n);
   }
 
-  /** Static boxes in the nav height band (navgrid rasterisation). */
+  /** Static boxes in the nav height band (navgrid rasterisation), pool basin barriers included. */
   staticBoxes(): SolidBox[] {
-    return [...this.archBoxes, ...this.propBoxes].filter((b) => b.cy + b.hy > NAV.bandMin && b.cy - b.hy < NAV.bandMax);
+    return [...this.archBoxes, ...this.propBoxes, ...this.barrierBoxes].filter((b) => b.cy + b.hy > NAV.bandMin && b.cy - b.hy < NAV.bandMax);
   }
 
   get gridSize(): { w: number; h: number } { return { w: this.w, h: this.h }; }

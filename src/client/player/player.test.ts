@@ -11,6 +11,8 @@ import { catchCamPose, catchDuration, lookAtAngles } from './catchcam';
 import { pickDowned, pickInteractable, promptKey, type InteractTarget } from './interact';
 import { nextTarget } from './spectator';
 import { ringKey } from './rings';
+import { hasString } from '../../core/strings';
+import OBJECTIVES from '../../config/objectives.json';
 
 const P = TUNING.player;
 const DT = 1 / 60;
@@ -330,6 +332,20 @@ describe('interact', () => {
     expect(promptKey({ id: 'door:1', kind: 'door', dist: 1 }, ctx)?.key).toBe('client.prompt.door_locked');
     expect(promptKey(null, { ...ctx, hidden: true })?.key).toBe('client.prompt.unhide');
     expect(promptKey({ id: 'panel:1', kind: 'panel', dist: 1 }, { ...ctx, carrying: ['fuse'] })?.key).toBe('client.prompt.panel_insert');
+  });
+  it('the exit target prompt names what every exit kind needs (a string per objectives.json panelKind)', () => {
+    const ctx = { doors: new Map(), items: new Map(), carrying: [], exitItemKind: 'keycard' as const, exitOpen: false, hidden: false };
+    const kinds = [...new Set(Object.values(OBJECTIVES.exits as Record<string, { panelKind?: string }>).map((e) => e.panelKind).filter((k): k is string => !!k && k !== 'bell'))];
+    expect(kinds.length).toBeGreaterThan(1);
+    for (const k of kinds) {
+      const key = promptKey({ id: 'panel:1', kind: 'panel', dist: 1 }, { ...ctx, panelKind: k })!.key;
+      expect(key).toBe(`client.prompt.panel.${k}`);
+      expect(hasString(key), `missing string ${key}`).toBe(true);
+    }
+    // planted: an unknown panel kind has no string (the check above can fail)
+    expect(hasString('client.prompt.panel.toaster')).toBe(false);
+    const ins = promptKey({ id: 'panel:1', kind: 'panel', dist: 1 }, { ...ctx, carrying: ['keycard'], panelKind: 'card_reader' })!;
+    expect(ins).toEqual({ key: 'client.prompt.panel_insert', params: { item: 'keycard' } });
   });
   it('picks the downed teammate in front within reviveRange', () => {
     const feet = { x: 0, y: 0, z: 0 };

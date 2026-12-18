@@ -3,6 +3,7 @@ import { hasString, t } from '../../core/strings';
 import { el } from '../dom';
 import { NOTES, TOTAL_NOTES, floorNameOf, noteById } from '../catalog';
 import type { ArchiveModel, BackHandler } from '../models';
+import { isAvailable } from '../../persist/unlocks';
 import { backButton, page, screen, type Screen } from './common';
 
 export class ArchiveScreen implements Screen {
@@ -41,7 +42,7 @@ export class ArchiveScreen implements Screen {
   private empty(): void {
     this.reader.textContent = '';
     this.reader.append(el('p.es-reader-empty', { text: this.found.size ? t('ui.archive.pick') : t('ui.archive.empty') }));
-    if (this.found.size >= TOTAL_NOTES) this.reader.append(el('p.es-finale', { text: t('ui.archive.finale_ready') }));
+    if (this.found.size >= TOTAL_NOTES) this.reader.append(el('p.es-finale', { text: t(isAvailable('floors', 'finale') ? 'ui.archive.finale_ready' : 'ui.archive.all_found_soon') }));
   }
 
   read(id: string): void {
@@ -56,7 +57,7 @@ export class ArchiveScreen implements Screen {
       el('h2.es-note-title', { text: n.title }),
       el('div.es-note-date', { text: n.date }),
       el('div.es-note-body', { text: n.body })));
-    if (this.found.size >= TOTAL_NOTES) this.reader.append(el('p.es-finale', { text: t('ui.archive.finale_ready') }));
+    if (this.found.size >= TOTAL_NOTES) this.reader.append(el('p.es-finale', { text: t(isAvailable('floors', 'finale') ? 'ui.archive.finale_ready' : 'ui.archive.all_found_soon') }));
   }
 
   get current(): string | null { return this.open; }

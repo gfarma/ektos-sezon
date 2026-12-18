@@ -1,10 +1,10 @@
 {
-  "_doc": "Unlock catalogue (owner: ui). Costs are points. FLOOR COSTS LIVE ONLY HERE. Monster costs live in monsters.json (unlockCost), never copied here. Anything with cost 0 is owned from the start. nameKey/descKey are strings keys; the prefix 'notes:' reads a path inside notes.el.json instead. Outfits: colours are sRGB hex for client/avatar (skin optional: absent = the model's default skin); parts are optional extra meshes from partNames. Gear: effects are multipliers for the player who carries the gear (product over equipped gear, absent = 1); effectTargets maps each effect to the tuning.json number(s) it multiplies. gearSlots = how many gear items a player takes into a round.",
+  "_doc": "Unlock catalogue (owner: ui). Costs are points. FLOOR COSTS LIVE ONLY HERE. Monster costs live in monsters.json (unlockCost), never copied here. Anything with cost 0 is owned from the start. nameKey/descKey are strings keys; the prefix 'notes:' reads a path inside notes.el.json instead. requiresAllNotes: owned only once every note in notes.el.json is found (the lobby hides it until then). Outfits: colours are sRGB hex for client/avatar (skin optional: absent = the model's default skin); parts are optional extra meshes from partNames. gearSlots = how many gear items a player takes into a round. GEAR EFFECTS are plain multipliers on the player who carries the gear (product over the equipped gear; absent = 1; < 1 = less, > 1 = more). effectTargets maps each effect to the tuning.json number(s) it multiplies; arrays (revive.hitsPerDown) are multiplied element by element and whole-number targets stay whole (rounded, never below 1). The Sim applies the targets listed in src/sim/params.ts SIM_GEAR_PATHS (per player, from the roster's gear); the rest (the beam's intensity) is presentation, applied by the client. Effect names: flashBatteryMult (flashlight battery life: equipment.flashBatterySeconds), camBatteryMult (camcorder battery life: equipment.camBatterySeconds), stepNoiseMult (footstep noise radius: noise.step_*), staminaMult (stamina spent while running: player.staminaRunDrain; 0.75 = runs a third longer), flashIntensityMult (beam brightness: equipment.flashlight.intensity/remoteIntensity, client), flashRangeMult (beam reach: equipment.flashlight.distance, the client's light and the Sim's visibility), bleedoutMult (time a downed player lasts: revive.bleedoutSeconds), reviveHitsMult (hits teammates need to raise you: revive.hitsPerDown).",
   "gearSlots": 2,
   "availability": {
-    "_doc": "What this build can really play; anything else shows 'coming soon' and cannot be bought or picked. Floors: floors.json floors.<id>.available (one source, not here). Monsters: monsters.json <id>.available when that field exists; until then the ids listed in monstersComingSoon (their brains are M5 stubs in src/sim/ai/brains.ts). Gear: sold only when every one of its effects is listed in effectsApplied, i.e. the Sim really multiplies that number (add an effect here when the Sim applies it).",
+    "_doc": "What this build can really play; anything else shows 'coming soon' and cannot be bought or picked. Floors: floors.json floors.<id>.available (one source, not here). Monsters: monsters.json <id>.available when that field exists; until then the ids listed in monstersComingSoon (their brains are M5 stubs in src/sim/ai/brains.ts). Gear: sold only when every one of its effects is listed in effectsApplied, i.e. the game really multiplies those numbers. tools/rules/ui-gear.mjs fails when a listed effect has a target path that no game code (src/sim, src/client, src/render) names. Not listed yet: flashIntensityMult and flashRangeMult (the Sim uses the reach for visibility, but the client does not draw a brighter or longer beam yet, so the strong flashlight would only help the monster).",
     "monstersComingSoon": ["mannequins", "guest214"],
-    "effectsApplied": []
+    "effectsApplied": ["flashBatteryMult", "camBatteryMult", "stepNoiseMult", "staminaMult", "bleedoutMult", "reviveHitsMult"]
   },
   "partNames": ["hood", "beanie", "backpack", "scarf", "cap"],
   "floors": [
@@ -49,19 +49,20 @@
     { "id": "quiet_shoes", "nameKey": "ui.gear.quiet_shoes", "descKey": "ui.gear.quiet_shoes.desc", "cost": 800,
       "effects": { "stepNoiseMult": 0.7 } },
     { "id": "running_shoes", "nameKey": "ui.gear.running_shoes", "descKey": "ui.gear.running_shoes.desc", "cost": 900,
-      "effects": { "staminaDrainMult": 0.75 } },
+      "effects": { "staminaMult": 0.75 } },
     { "id": "strong_flashlight", "nameKey": "ui.gear.strong_flashlight", "descKey": "ui.gear.strong_flashlight.desc", "cost": 1100,
       "effects": { "flashIntensityMult": 1.35, "flashRangeMult": 1.25, "flashBatteryMult": 0.85 } },
     { "id": "first_aid", "nameKey": "ui.gear.first_aid", "descKey": "ui.gear.first_aid.desc", "cost": 1300,
-      "effects": { "bleedoutMult": 1.4 } }
+      "effects": { "bleedoutMult": 1.4, "reviveHitsMult": 0.7 } }
   ],
   "effectTargets": {
     "flashBatteryMult": ["equipment.flashBatterySeconds"],
     "camBatteryMult": ["equipment.camBatterySeconds"],
     "stepNoiseMult": ["noise.step_sneak", "noise.step_walk", "noise.step_run"],
-    "staminaDrainMult": ["player.staminaRunDrain"],
+    "staminaMult": ["player.staminaRunDrain"],
     "flashIntensityMult": ["equipment.flashlight.intensity", "equipment.flashlight.remoteIntensity"],
     "flashRangeMult": ["equipment.flashlight.distance"],
-    "bleedoutMult": ["revive.bleedoutSeconds"]
+    "bleedoutMult": ["revive.bleedoutSeconds"],
+    "reviveHitsMult": ["revive.hitsPerDown"]
   }
 }

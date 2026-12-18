@@ -6,6 +6,8 @@ export interface Screen {
   el: HTMLElement;
   /** Esc pressed while this screen is open (undefined = Esc does nothing here) */
   onEsc?(): void;
+  /** any other key while this screen is open (not while a key is being captured for binding) */
+  onKey?(e: KeyboardEvent): void;
   /** element to focus when shown */
   focus?: HTMLElement | null;
   dispose?(): void;

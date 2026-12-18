@@ -5,6 +5,7 @@
 //   - chroma: radial lens aberration (Medium/High) + horizontal VHS split (proximity, scare)
 //   - camcorder: barrel distortion, macroblock compression artefacts, chroma bleed (plain, non-NV look)
 //   - hunter vision: depth-dependent blur (sharp near, blurry far)
+//   - camcorder PLAYBACK (highlight reel): head-switching noise at the bottom of the frame, slight horizontal softness
 // The colour treatments of those modes are separate effects (camcorder.ts, proximity.ts, hunter.ts, grade.ts).
 import * as THREE from 'three';
 import { BlendFunction, Effect, EffectAttribute } from 'postprocessing';
@@ -22,6 +23,7 @@ uniform vec4 uTapeCfg;   // warpAmp, warpFreq, bandShift, lineJitter
 uniform vec4 uChroma;    // split (uv), radial CA (uv), barrel k, bleed (uv)
 uniform vec4 uBlocks;    // probability, block px, bleed mix, _
 uniform vec4 uHuntBlur;  // on, sharp m, blur m, blur px
+uniform vec4 uPlay;      // playback: soft px, head-switch height (uv), head-switch shift (uv), _
 ${GLSL_COMMON}
 ${GLSL_BAND}
 vec2 barrelUv(vec2 uv, float k) {
@@ -43,6 +45,11 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, const in float depth,
     st.x += (lineN - 0.5) * uTapeCfg.w * g * g;
     st.x += band * (${f(T.tearMin)} + ${f(1 - T.tearMin)} * lineN) * uTapeCfg.z * g;
   }
+  if (uPlay.y > 0.0 && st.y < uPlay.y) { // VHS head switching: the bottom lines skew and jitter
+    float k = 1.0 - st.y / uPlay.y;
+    float hn = hash12(vec2(floor(st.y * resolution.y), floor(uTime * ${f(RCFG.post.playback.headSwitchHz)})));
+    st.x += uPlay.z * k * k * (${f(1 - RCFG.post.playback.headSwitchJitter)} + ${f(RCFG.post.playback.headSwitchJitter)} * 2.0 * hn);
+  }
   if (uChroma.z > 0.0) st = barrelUv(st, uChroma.z);
   if (uBlocks.x > 0.0) {
     vec2 bs = uBlocks.y * texelSize;
@@ -52,6 +59,10 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, const in float depth,
   }
   float inside = step(0.0, st.x) * step(st.x, 1.0) * step(0.0, st.y) * step(st.y, 1.0);
   vec3 col = texture2D(inputBuffer, st).rgb;
+  if (uPlay.x > 0.0) { // playback softness: a 3-tap horizontal blur (tape resolution)
+    vec2 sd = vec2(uPlay.x * texelSize.x, 0.0);
+    col = col * 0.5 + (texture2D(inputBuffer, st - sd).rgb + texture2D(inputBuffer, st + sd).rgb) * 0.25;
+  }
   if (uHuntBlur.x > 0.0) {
     float dist = -getViewZ(depth);
     float rad = smoothstep(uHuntBlur.y, uHuntBlur.z, dist) * uHuntBlur.w * uHuntBlur.x;
@@ -97,12 +108,15 @@ export class SignalEffect extends Effect {
   readonly blocks: THREE.Vector4;
   /** on, sharp m, blur m, blur px */
   readonly huntBlur: THREE.Vector4;
+  /** playback: soft px, head-switch height, head-switch shift, _ (all 0 = off) */
+  readonly play: THREE.Vector4;
 
   constructor(shared: SignalUniforms) {
     const tapeCfg = new THREE.Vector4();
     const chroma = new THREE.Vector4();
     const blocks = new THREE.Vector4();
     const huntBlur = new THREE.Vector4();
+    const play = new THREE.Vector4();
     super('SignalEffect', frag, {
       attributes: EffectAttribute.CONVOLUTION | EffectAttribute.DEPTH,
       blendFunction: BlendFunction.SRC,
@@ -114,11 +128,13 @@ export class SignalEffect extends Effect {
         ['uChroma', new THREE.Uniform(chroma)],
         ['uBlocks', new THREE.Uniform(blocks)],
         ['uHuntBlur', new THREE.Uniform(huntBlur)],
+        ['uPlay', new THREE.Uniform(play)],
       ]),
     });
     this.tapeCfg = tapeCfg;
     this.chroma = chroma;
     this.blocks = blocks;
     this.huntBlur = huntBlur;
+    this.play = play;
   }
 }

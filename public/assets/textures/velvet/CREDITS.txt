@@ -1,0 +1,17 @@
+asset: polyhaven:velour_velvet
+page: https://polyhaven.com/a/velour_velvet
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/velour_velvet/velour_velvet_diff_1k.jpg
+author: colormass, Rico Cilliers
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: velvet
+maps: color, normal, orm
+process: {}
+orm_sources: ao=map roughness=map metalness=map
+hash: c8bd40a149ea0e10
+file: color.ktx2 193954
+file: normal.ktx2 759297
+file: orm.ktx2 250476
+file: color_512.ktx2 63529
+file: normal_512.ktx2 226935
+file: orm_512.ktx2 83933

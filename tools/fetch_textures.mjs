@@ -2,10 +2,11 @@
 // Texture pipeline for src/config/materials.json.
 //
 // For every texture folder referenced by a material's "maps" it downloads the CC0 source set (ambientCG zip or
-// Poly Haven files), builds three maps (color = albedo, normal = OpenGL convention, orm = AO in R, roughness in G,
-// metalness in B), applies the folder's colour "process" ops (modulate, contrast, stripes, stains), encodes KTX2 (Basis ETC1S
-// for color/orm, UASTC + zstd for normal) at 1024 px and 512 px (suffix _512), and writes
-//   public/assets/textures/<folder>/{color,normal,orm}[_512].ktx2 + CREDITS.txt
+// Poly Haven files) or runs a procedural generator (source.site "generated", e.g. "ripples"), builds the maps the
+// folder's materials list (color = albedo, normal = OpenGL convention, orm = AO in R, roughness in G, metalness in B),
+// applies the folder's "process" ops (crop, modulate, contrast, duotone, stripes, stains incl. stain roughness), encodes KTX2
+// (Basis ETC1S for color/orm, UASTC + zstd for normal) at 1024 px and 512 px (suffix _512), and writes
+//   public/assets/textures/<folder>/{color,normal,orm}[_512].ktx2 + CREDITS.txt   (only the kinds the folder uses)
 //   public/assets/textures/manifest.json          (machine-readable: hash, files, bytes, mean colour per folder)
 //   docs/licenses/textures.md                     (licence table, rewritten after every folder)
 //   public/libs/basis/basis_transcoder.{js,wasm}  (copied from three, needed by KTX2Loader at runtime)
@@ -15,8 +16,10 @@
 // Fails loudly: any failed download/encode -> FETCH_TEXTURES=FAIL and exit 1. Success prints FETCH_TEXTURES=OK.
 //
 // Usage: node tools/fetch_textures.mjs [--check] [--force=<folder|all>] [--only=<folder,...>]
-//   --check   no network, no writes: verify every material resolves (all files present, valid KTX2) and print
-//             sizes + GPU estimate. Prints CHECK_TEXTURES=OK|FAIL.
+//   --check   no network, no writes: verify every material resolves (all files present, valid KTX2), that every
+//             folder was built from its CURRENT materials.json parameters (CREDITS hash = parameter hash; a stale
+//             folder means a source/process edit that was never rebuilt), and print sizes + GPU estimate.
+//             Prints CHECK_TEXTURES=OK|FAIL.
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -32,6 +35,10 @@ const CACHE = process.env.TEXTURE_CACHE || join(tmpdir(), 'ektos-sezon-textures'
 const SIZES = [1024, 512];
 // Bump when the processing/encoding code changes so every folder is rebuilt.
 const PIPELINE_VERSION = 3;
+// Bump when a procedural generator changes (only folders with source.site "generated" are rebuilt).
+const GENERATOR_VERSION = 1;
+const KINDS = ['color', 'normal', 'orm'];
+const SITES = ['ambientcg', 'polyhaven', 'generated'];
 const ENCODE = {
   color: { isUASTC: false, isPerceptual: true, isSetKTX2SRGBTransferFunc: true, qualityLevel: 200, compressionLevel: 2 },
   orm: { isUASTC: false, isPerceptual: false, isSetKTX2SRGBTransferFunc: false, qualityLevel: 220, compressionLevel: 2 },
@@ -72,14 +79,21 @@ export function collectFolders(cfg) {
     if (!m || typeof m !== 'object') { errors.push(`${id}: not an object`); continue; }
     if ((m.source === null) !== (m.maps === null)) { errors.push(`${id}: source and maps must both be null or both set`); continue; }
     if (!m.maps) continue;
-    const files = ['color', 'normal', 'orm'].map((k) => m.maps[k]);
-    if (files.some((f) => typeof f !== 'string')) { errors.push(`${id}: maps needs color, normal, orm`); continue; }
+    const kinds = Object.keys(m.maps);
+    if (!kinds.length || kinds.some((k) => !KINDS.includes(k) || typeof m.maps[k] !== 'string')) {
+      errors.push(`${id}: maps needs one or more of color, normal, orm as file paths`); continue;
+    }
+    const badName = kinds.find((k) => posix.basename(m.maps[k]) !== `${k}.ktx2`);
+    if (badName) { errors.push(`${id}: maps.${badName} must be <folder>/${badName}.ktx2 (the name the tool writes)`); continue; }
+    const files = kinds.map((k) => m.maps[k]);
     const dirs = new Set(files.map((f) => posix.dirname(f)));
     if (dirs.size !== 1) { errors.push(`${id}: maps must share one folder`); continue; }
     const dir = [...dirs][0];
-    if (!['ambientcg', 'polyhaven'].includes(m.source.site)) { errors.push(`${id}: unknown site ${m.source.site}`); continue; }
+    if (!SITES.includes(m.source.site)) { errors.push(`${id}: unknown site ${m.source.site}`); continue; }
+    if (m.source.site === 'generated' && !GENERATORS[m.source.id]) { errors.push(`${id}: unknown generator ${m.source.id}`); continue; }
     let f = folders.get(dir);
-    if (!f) { f = { dir, source: m.source, process: null, materials: [], files: new Set() }; folders.set(dir, f); }
+    if (!f) { f = { dir, source: m.source, process: null, materials: [], files: new Set(), kinds: new Set() }; folders.set(dir, f); }
+    for (const k of kinds) f.kinds.add(k);
     if (f.source.site !== m.source.site || f.source.id !== m.source.id) errors.push(`${id}: folder ${dir} already sourced from ${f.source.site}:${f.source.id}`);
     if (m.process) {
       if (f.process && JSON.stringify(f.process) !== JSON.stringify(m.process)) errors.push(`${id}: conflicting process for folder ${dir}`);
@@ -91,8 +105,23 @@ export function collectFolders(cfg) {
   return { folders, errors };
 }
 
-function folderHash(f) {
-  return createHash('sha256').update(JSON.stringify({ v: PIPELINE_VERSION, s: f.source.site, id: f.source.id, p: f.process, e: ENCODE, sizes: SIZES })).digest('hex').slice(0, 16);
+/** Parameter hash of a folder (written to CREDITS.txt and manifest.json). A folder with all three kinds from a
+ * downloaded source hashes exactly as in pipeline v3, so adding fields here does not rebuild existing folders. */
+export function folderHash(f) {
+  const kinds = KINDS.filter((k) => f.kinds.has(k));
+  return createHash('sha256').update(JSON.stringify({
+    v: PIPELINE_VERSION, s: f.source.site, id: f.source.id, p: f.process, e: ENCODE, sizes: SIZES,
+    ...(kinds.length < KINDS.length ? { k: kinds } : {}),
+    ...(f.source.site === 'generated' ? { g: GENERATOR_VERSION } : {}),
+  })).digest('hex').slice(0, 16);
+}
+
+/** CREDITS.txt "hash:" of a built folder, or null. */
+export function builtHash(outRoot, dir) {
+  const p = join(outRoot, dir, 'CREDITS.txt');
+  if (!existsSync(p)) return null;
+  const m = /^hash:\s*(\w+)/m.exec(readFileSync(p, 'utf8'));
+  return m ? m[1] : null;
 }
 
 // ---------------------------------------------------------------- KTX2 header (sizes, GPU estimate)
@@ -129,19 +158,24 @@ function report(cfg, folders, outRoot) {
   }
   const ids = Object.keys(cfg.materials);
   const textured = ids.filter((id) => cfg.materials[id].maps);
-  const resolved = textured.filter((id) => ['color', 'normal', 'orm'].every((k) => {
-    const file = cfg.materials[id].maps[k];
-    return existsSync(join(outRoot, file)) && existsSync(join(outRoot, lowName(file, cfg.lowSuffix)));
-  }));
+  const resolved = textured.filter((id) => Object.values(cfg.materials[id].maps).every((file) =>
+    existsSync(join(outRoot, file)) && existsSync(join(outRoot, lowName(file, cfg.lowSuffix)))));
+  // Built from the current parameters? (CREDITS hash written at build time vs the hash of materials.json now.)
+  const stale = [];
+  for (const f of folders.values()) {
+    const built = builtHash(outRoot, f.dir), want = folderHash(f);
+    if (built !== want) stale.push(`${f.dir} (built ${built ?? 'never'}, materials.json now ${want})`);
+  }
   const MB = (b) => (b / 1048576).toFixed(1);
   console.log(`materials: ${ids.length} ids, ${textured.length} textured, ${ids.length - textured.length} scalar-only; ` +
     `textured resolved ${resolved.length}/${textured.length}`);
-  console.log(`texture folders: ${folders.size}; files present ${present}/${expected}`);
+  console.log(`texture folders: ${folders.size}; files present ${present}/${expected}; built from current parameters ${folders.size - stale.length}/${folders.size}`);
   console.log(`disk: 1K ${MB(totals.disk1k)} MB + 512 ${MB(totals.disk512)} MB = ${MB(totals.disk1k + totals.disk512)} MB`);
   console.log(`GPU estimate (8 bpp BC7/ASTC incl. mips, every folder resident): 1K ${MB(totals.gpu1k)} MB, 512 ${MB(totals.gpu512)} MB ` +
     `(uncompressed RGBA8 would be ${MB(totals.gpu1k * 4)} MB)`);
   for (const m of missing) console.log(`MISSING ${m}`);
-  return { expected, present, missing, totals, resolved: resolved.length, textured: textured.length };
+  for (const s of stale) console.log(`STALE ${s}`);
+  return { expected, present, missing, stale, totals, resolved: resolved.length, textured: textured.length };
 }
 
 // ---------------------------------------------------------------- network
@@ -203,6 +237,9 @@ export function unzip(buf) {
 
 /** Fetch the source maps of one folder. Returns { color, normal, rough, ao, metal, arm, author, page } as image buffers. */
 async function fetchSource(src) {
+  if (src.site === 'generated') {
+    return { generated: src.id, author: 'EKTOS SEZON (procedural, tools/fetch_textures.mjs)', page: 'tools/fetch_textures.mjs', download: `generated:${src.id}` };
+  }
   const dir = join(CACHE, src.site, src.id);
   mkdirSync(dir, { recursive: true });
   if (src.site === 'ambientcg') {
@@ -283,8 +320,35 @@ function makeNoise(seed, cells, octaves = 5) {
 }
 const smooth = (e0, e1, x) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
 
-/** Colour ops in sRGB 8-bit space, in place. Order: stripes, stains (modulate runs in sharp before). */
+/**
+ * Recolour by luminance: the [range] quantiles of luminance map to 0..1, then (after ^gamma) onto the gradient
+ * dark -> (mid) -> light, in sRGB. Turns any pattern into a chosen colourway (a damask, a carpet) without a new source.
+ */
+function applyDuotone(rgb, size, d) {
+  const n = size * size;
+  const L = new Float32Array(n);
+  for (let i = 0; i < n; i++) L[i] = 0.2126 * rgb[i * 3] + 0.7152 * rgb[i * 3 + 1] + 0.0722 * rgb[i * 3 + 2];
+  const sorted = Float32Array.from(L).sort();
+  const [q0, q1] = d.range ?? [0.02, 0.98];
+  const lo = sorted[Math.floor(q0 * (n - 1))], hi = sorted[Math.floor(q1 * (n - 1))];
+  const stops = [d.dark, ...(d.mid ? [d.mid] : []), d.light].map(hexRGB);
+  const gamma = d.gamma ?? 1;
+  for (let i = 0; i < n; i++) {
+    let t = Math.min(1, Math.max(0, (L[i] - lo) / Math.max(1e-6, hi - lo)));
+    t = t ** gamma;
+    const seg = Math.min(stops.length - 2, Math.floor(t * (stops.length - 1)));
+    const u = t * (stops.length - 1) - seg;
+    for (let ch = 0; ch < 3; ch++) rgb[i * 3 + ch] = Math.round(stops[seg][ch] * (1 - u) + stops[seg + 1][ch] * u);
+  }
+}
+
+/**
+ * Colour ops in sRGB 8-bit space, in place. Order: duotone, stripes, stains (modulate/contrast run in sharp before).
+ * Returns the stain coverage mask (0..1 per pixel) when stains ran, so the ORM pass can use it (stains.roughness).
+ */
 function applyColourOps(rgb, size, proc) {
+  let stainMask = null;
+  if (proc?.duotone) applyDuotone(rgb, size, proc.duotone);
   if (proc?.stripes) {
     const { count, contrast } = proc.stripes;
     for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
@@ -306,10 +370,12 @@ function applyColourOps(rgb, size, proc) {
     const sorted = Float32Array.from(n).sort();
     const t = sorted[Math.min(sorted.length - 1, Math.floor((1 - coverage) * sorted.length))];
     const c = hexRGB(color).map((v) => v / 255);
+    stainMask = new Float32Array(size * size);
     for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
       const i = y * size + x, v = n[i];
       const inside = smooth(t, t + 0.05, v) * (0.75 + 0.5 * detail((x + 0.5) / size, (y + 0.5) / size));
       const edge = Math.exp(-(((v - t - 0.004) / 0.01) ** 2)) * rim;
+      stainMask[i] = Math.min(1, inside);
       for (let ch = 0; ch < 3; ch++) {
         const mInside = 1 - strength * Math.min(1, inside) * (1 - c[ch]);
         const mEdge = 1 - edge * (1 - c[ch] * 0.6);
@@ -317,7 +383,59 @@ function applyColourOps(rgb, size, proc) {
       }
     }
   }
+  return stainMask;
 }
+
+// ---------------------------------------------------------------- procedural generators (source.site "generated")
+
+/**
+ * "ripples": a tileable water-ripple normal map (OpenGL convention, +G = image up, like every NormalGL source).
+ * Height = sum of sines with INTEGER wave vectors (kx, ky) cycles per tile, so the map tiles exactly and can be
+ * scrolled (texture offset) without a seam. Amplitude ~ |k|^-power; the gradient is scaled so its RMS equals 'slope'.
+ * Params (process.ripples): seed, waves, kMin, kMax, power, slope.
+ */
+function genRipples(proc, S) {
+  const { seed = 1, waves = 40, kMin = 2, kMax = 14, power = 1.6, slope = 0.3 } = proc?.ripples ?? {};
+  const list = [];
+  for (let tries = 1; list.length < waves && tries < waves * 100; tries++) {
+    const a = hash01(seed, tries, 1) * 2 * Math.PI;
+    const r = kMin + (kMax - kMin) * hash01(seed, tries, 2);
+    const kx = Math.round(r * Math.cos(a)), ky = Math.round(r * Math.sin(a));
+    const k = Math.hypot(kx, ky);
+    if (k < kMin || k > kMax || list.some((w) => w.kx === kx && w.ky === ky)) continue;
+    list.push({ kx, ky, amp: k ** -power, phase: hash01(seed, tries, 3) * 2 * Math.PI });
+  }
+  if (list.length < waves) throw new Error(`ripples: only ${list.length}/${waves} distinct wave vectors in k ${kMin}..${kMax}`);
+  const gx = new Float32Array(S * S), gy = new Float32Array(S * S);
+  // Separable evaluation: sin/cos of (2 pi kx u + phase) per column and (2 pi ky v) per row, combined per pixel.
+  const TAU = 2 * Math.PI;
+  for (const w of list) {
+    const cu = new Float32Array(S), su = new Float32Array(S), cv = new Float32Array(S), sv = new Float32Array(S);
+    for (let i = 0; i < S; i++) {
+      const pu = TAU * w.kx * (i + 0.5) / S + w.phase, pv = TAU * w.ky * (i + 0.5) / S;
+      cu[i] = Math.cos(pu); su[i] = Math.sin(pu); cv[i] = Math.cos(pv); sv[i] = Math.sin(pv);
+    }
+    const ax = w.amp * TAU * w.kx, ay = w.amp * TAU * w.ky;
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+      const c = cu[x] * cv[y] - su[x] * sv[y]; // cos(pu + pv): d/du and d/dv of sin(pu + pv)
+      gx[y * S + x] += ax * c; gy[y * S + x] += ay * c;
+    }
+  }
+  let ss = 0;
+  for (let i = 0; i < S * S; i++) ss += gx[i] * gx[i] + gy[i] * gy[i];
+  const scale = slope / Math.sqrt(ss / (S * S));
+  const normal = Buffer.alloc(S * S * 3);
+  for (let i = 0; i < S * S; i++) {
+    // v runs image-down; OpenGL normal Y is image-up: n = (-dh/du, +dh/dv, 1) (same as tools' calibration domes).
+    const nx = -gx[i] * scale, ny = gy[i] * scale, len = Math.hypot(nx, ny, 1);
+    normal[i * 3] = Math.round((nx / len + 1) * 127.5);
+    normal[i * 3 + 1] = Math.round((ny / len + 1) * 127.5);
+    normal[i * 3 + 2] = Math.round((1 / len + 1) * 127.5);
+  }
+  return { normal, notes: { waves: list.length }, waves: list };
+}
+
+const GENERATORS = { ripples: genRipples };
 
 function renormalize(rgb) {
   for (let i = 0; i < rgb.length; i += 3) {
@@ -352,14 +470,34 @@ async function encodeKTX2(rgb, size, opts) {
   } finally { console.log = log; process.stdout.write = write; }
 }
 
-/** Build the processed raw maps at 1024 from the source buffers. */
+/**
+ * process.crop = [u0, v0, u1, v1] (fractions of the source): every source map is cut to that window before anything
+ * else. Use it ONLY along the source's own period lines (e.g. 4 x 4 of a 6 x 6 tile grid, cut at grout lines), so the
+ * cropped texture still tiles; that lets a grid texture keep its real tile size while its repeat divides the kit cell.
+ */
+async function cropSource(src, crop) {
+  const s = await sharp();
+  const [u0, v0, u1, v1] = crop;
+  const out = { ...src };
+  for (const k of ['color', 'normal', 'rough', 'ao', 'metal', 'arm']) {
+    if (!src[k]) continue;
+    const { width: w, height: h } = await s(src[k]).metadata();
+    const left = Math.round(u0 * w), top = Math.round(v0 * h);
+    out[k] = await s(src[k]).extract({ left, top, width: Math.round(u1 * w) - left, height: Math.round(v1 * h) - top }).png().toBuffer();
+  }
+  return out;
+}
+
+/** Build the processed raw maps at 1024 from the source buffers (or a generator). */
 async function buildMaps(src, proc) {
   const S = 1024, s = await sharp();
+  if (src.generated) return GENERATORS[src.generated](proc, S);
+  if (proc?.crop) src = await cropSource(src, proc.crop);
   let colorBuf = src.color;
   if (proc?.modulate) colorBuf = await s(colorBuf).modulate(proc.modulate).toBuffer();
   if (proc?.contrast) colorBuf = await s(colorBuf).linear(proc.contrast, 128 * (1 - proc.contrast)).toBuffer();
   const color = await rawRGB(colorBuf, S);
-  applyColourOps(color, S, proc);
+  const stainMask = applyColourOps(color, S, proc);
   const normal = await rawRGB(src.normal, S);
   renormalize(normal);
   const orm = Buffer.alloc(S * S * 3);
@@ -376,6 +514,9 @@ async function buildMaps(src, proc) {
       orm[i * 3 + 2] = metal ? metal[i] : 255; // no metalness map: the material's scalar metalness decides (x 1.0)
     }
   }
+  // Damp stains are smoother than the dry surface: roughness (G) x (1 - stains.roughness x coverage).
+  const sr = proc?.stains?.roughness ?? 0;
+  if (stainMask && sr > 0) for (let i = 0; i < S * S; i++) orm[i * 3 + 1] = Math.round(orm[i * 3 + 1] * (1 - sr * stainMask[i]));
   return { color, normal, orm, notes: { ao: !!(src.arm || src.ao), rough: !!(src.arm || src.rough), metal: !!(src.arm || src.metal) } };
 }
 
@@ -415,8 +556,9 @@ function writeLicenses(manifest) {
     '# Texture licences',
     '',
     'Every texture under `public/assets/textures/` comes from a CC0 1.0 (public domain) source and was processed by',
-    '`tools/fetch_textures.mjs` (resize to 1024/512 px, ORM channel packing, colour ops, KTX2 encoding). Each folder also',
-    'holds a `CREDITS.txt` written at download time. Generated file: edit `src/config/materials.json` and re-run the tool.',
+    '`tools/fetch_textures.mjs` (resize to 1024/512 px, ORM channel packing, colour ops, KTX2 encoding), or was generated',
+    'procedurally by that tool (asset `generated:<name>`: original work of this project, released as CC0 1.0). Each folder',
+    'also holds a `CREDITS.txt` written at download/build time. Generated file: edit `src/config/materials.json` and re-run the tool.',
     '',
     '- ambientCG licence: https://docs.ambientcg.com/license/ (CC0 1.0)',
     '- Poly Haven licence: https://polyhaven.com/license (CC0 1.0)',
@@ -454,7 +596,7 @@ async function main() {
     const r = report(cfg, folders, outRoot);
     const basisOk = ['basis_transcoder.js', 'basis_transcoder.wasm'].every((f) => existsSync(join(BASIS_DST, f)));
     if (!basisOk) console.log('MISSING public/libs/basis/basis_transcoder.{js,wasm}');
-    const ok = r.missing.length === 0 && r.expected > 0 && basisOk;
+    const ok = r.missing.length === 0 && r.stale.length === 0 && r.expected > 0 && basisOk;
     console.log(ok ? 'CHECK_TEXTURES=OK' : 'CHECK_TEXTURES=FAIL');
     process.exit(ok ? 0 : 1);
   }
@@ -485,9 +627,10 @@ async function main() {
       const maps = await buildMaps(src, f.process);
       mkdirSync(dirPath, { recursive: true });
       const files = {};
+      for (const kind of f.kinds) if (!maps[kind]) throw new Error(`source/generator gave no ${kind} map`);
       for (const size of SIZES) {
         const suffix = size === 1024 ? '' : cfg.lowSuffix;
-        for (const kind of ['color', 'normal', 'orm']) {
+        for (const kind of KINDS.filter((k) => f.kinds.has(k))) {
           let rgb = maps[kind];
           if (size !== 1024) { rgb = await downscale(rgb, 1024, size); if (kind === 'normal') renormalize(rgb); }
           const ktx = await encodeKTX2(rgb, size, ENCODE[kind]);
@@ -499,17 +642,19 @@ async function main() {
         }
       }
       const date = credits?.date && credits?.asset === `${f.source.site}:${f.source.id}` ? credits.date : localDate();
-      const meanColor = meanHex(maps.color);
+      const meanColor = f.kinds.has('color') ? meanHex(maps.color) : null;
       writeFileSync(join(dirPath, 'CREDITS.txt'), [
         `asset: ${f.source.site}:${f.source.id}`,
         `page: ${src.page}`,
         `download: ${src.download}`,
         `author: ${src.author}`,
-        `licence: CC0 1.0 Universal (public domain)`,
+        src.generated ? 'licence: CC0 1.0 Universal (public domain; original procedural texture of this project)' : 'licence: CC0 1.0 Universal (public domain)',
         `date: ${date}`,
         `materials: ${f.materials.join(', ')}`,
+        `maps: ${KINDS.filter((k) => f.kinds.has(k)).join(', ')}`,
         `process: ${JSON.stringify(f.process ?? {})}`,
-        `orm_sources: ao=${maps.notes.ao ? 'map' : 'white'} roughness=${maps.notes.rough ? 'map' : 'white'} metalness=${maps.notes.metal ? 'map' : 'white(scalar decides)'}`,
+        src.generated ? `generator: ${src.generated} v${GENERATOR_VERSION} ${JSON.stringify(maps.notes)}`
+          : `orm_sources: ao=${maps.notes.ao ? 'map' : 'white'} roughness=${maps.notes.rough ? 'map' : 'white'} metalness=${maps.notes.metal ? 'map' : 'white(scalar decides)'}`,
         `hash: ${hash}`,
         ...Object.entries(files).map(([n, b]) => `file: ${n} ${b}`),
         '',
@@ -518,7 +663,7 @@ async function main() {
       writeIfChanged(manifestPath, JSON.stringify(manifest, null, 1));
       writeLicenses(manifest);
       built++;
-      console.log(`built ${f.dir} <- ${f.source.site}:${f.source.id} (${((performance.now() - t0) / 1000).toFixed(1)} s, mean ${meanColor})`);
+      console.log(`built ${f.dir} <- ${f.source.site}:${f.source.id} [${KINDS.filter((k) => f.kinds.has(k)).join(',')}] (${((performance.now() - t0) / 1000).toFixed(1)} s, mean ${meanColor ?? 'n/a'})`);
     } catch (e) {
       failures.push(`${f.dir}: ${e.message}`);
       console.log(`FAILED ${f.dir}: ${e.message}`);
@@ -533,7 +678,7 @@ async function main() {
   console.log('FETCH_TEXTURES=OK');
 }
 
-export { encodeKTX2, renormalize };
+export { encodeKTX2, renormalize, buildMaps, fetchSource, genRipples };
 
 const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/').split('/').pop());
 if (isMain) main().catch((e) => fail(e.stack || e.message));

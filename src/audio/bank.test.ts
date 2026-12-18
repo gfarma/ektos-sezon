@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import bankJson from '../config/audio.json';
 import {
-  parseBank, validateBank, resolveVariants, overrideIds, pickVariant, pickRate, distanceGain, edgeFade, occlusionTarget,
+  parseBank, validateBank, resolveVariants, settleOverride, buildRecipe, overrideIds, pickVariant, pickRate, distanceGain, edgeFade, occlusionTarget,
   type BankJson,
 } from './bank';
 import { Rng } from '../core/rng';
@@ -103,6 +103,28 @@ describe('override seam', () => {
     const d = bank.get('drip')!;
     expect(d.loop).toBe(false);
     expect(bank.get(d.loopAs!)!.loop).toBe(true);
+  });
+  it('an override replaces built entries as they are: a mix is not layered, a compose entry is not re-assembled', () => {
+    const pd = bank.get('power_down')!, bh = bank.get('bell_hunt')!;
+    expect(pd.mix).not.toBeNull();
+    expect(bh.compose).not.toBeNull();
+    expect(buildRecipe(pd, false)).toEqual({ fromFiles: false, compose: false, mix: true });
+    expect(buildRecipe(pd, true)).toEqual({ fromFiles: true, compose: false, mix: false });
+    expect(buildRecipe(bh, false)).toEqual({ fromFiles: true, compose: true, mix: false });
+    expect(buildRecipe(bh, true)).toEqual({ fromFiles: true, compose: false, mix: false });
+    expect(buildRecipe(door, true)).toEqual({ fromFiles: true, compose: false, mix: false });
+  });
+  it('an override whose every file failed falls back to the built-in sound; one good file keeps the override', () => {
+    const knock = bank.get('knock')!;
+    const r = resolveVariants(knock, { overrides: { knock: ['bad.ogg', 'good.ogg'] } }, 'B/', 'O/');
+    expect(settleOverride(knock, r, () => false, 'B/', 'O/')).toMatchObject({ overridden: false, urls: knock.variants.map((v) => 'B/' + v.file) });
+    expect(settleOverride(knock, r, (u) => u === 'O/good.ogg', 'B/', 'O/')).toBe(r);
+    const plain = resolveVariants(knock, null, 'B/', 'O/');
+    expect(settleOverride(knock, plain, () => false, 'B/', 'O/')).toBe(plain); // built-in files failing is not an override matter
+    const pd = bank.get('power_down')!;
+    const back = settleOverride(pd, resolveVariants(pd, { overrides: { power_down: true } }, 'B/', 'O/'), () => false, 'B/', 'O/');
+    expect(back.overridden).toBe(false);
+    expect(buildRecipe(pd, back.overridden).mix).toBe(true); // a failed override of a mix goes back to layering
   });
   it('counts known ids and reports unknown ones (typos must be visible)', () => {
     const o = overrideIds({ overrides: { door_open: true, slap: 'x.ogg', dor_opne: true, _doc: true } }, bank);

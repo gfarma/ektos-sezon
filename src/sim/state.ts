@@ -25,6 +25,16 @@ export interface PlayerState {
   draggedBy: EntityId | null; lit: boolean; connected: boolean;
   stats: PlayerRoundStats;
   aliveT: number;
+  /** Gear: multiplier per tuning path (params.SIM_GEAR_PATHS), 1 when absent. */
+  gear: Record<string, number>;
+  /** The flashlight flickers until this time (the Clerk's bell in hunt mode), whatever the battery. */
+  flickerUntil: number;
+}
+
+/** The player's value of a tuning number after gear (unlocks.json effectTargets). */
+export function gearMult(p: Pick<PlayerState, 'gear'>, path: string): number {
+  const m = p.gear[path];
+  return typeof m === 'number' && Number.isFinite(m) && m > 0 ? m : 1;
 }
 
 export interface DoorRuntime { def: DoorDef; open: boolean; locked: boolean; by: string | null; a: Vec3; b: Vec3 }

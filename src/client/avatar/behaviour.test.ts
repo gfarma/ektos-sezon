@@ -15,7 +15,6 @@ const buf = fs.readFileSync('public/assets/models/characters.glb');
 setAvatarAssets(await parseGLB(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer), null);
 
 const DT = 1 / 30;
-const RIG_HEAD_CLERK = RIG.clerk.headLength;
 const BASE: HumanoidState = { gait: 'idle', stance: 'stand', life: 'alive', speed: 0, yaw: 0.3, pitch: 0, flashlight: false, camcorder: false, hidden: false };
 const deg = (r: number): number => (r * 180) / Math.PI;
 const lookDir = (yaw: number, pitch: number): THREE.Vector3 =>
@@ -294,6 +293,8 @@ describe('render-facing properties', () => {
     const v = new HumanoidView('winter', 'p1');
     const m = new MonsterView('clerk');
     const a = count(v.root), b = count(m.root);
+    let survFaceMeshes = 0, survFaceCast = 0;
+    for (const f of [v.faces.normal, v.faces.wrong]) f?.traverse((o) => { if ((o as THREE.Mesh).isMesh) { survFaceMeshes++; if (o.castShadow) survFaceCast++; } });
     let faceCast = 0;
     for (const f of [m.faces.normal, m.faces.wrong]) f?.traverse((o) => { if ((o as THREE.Mesh).isMesh && o.castShadow) faceCast++; });
     const sk = v.body.skeleton!;
@@ -303,19 +304,21 @@ describe('render-facing properties', () => {
     console.log(`[behaviour] survivor: ${a.meshes} skinned meshes, ${a.sk} skeleton(s), castShadow ${a.cast}/${a.meshes}; clerk: ${b.meshes} meshes, ${b.sk} skeleton(s), castShadow ${b.cast}/${b.meshes} (faces casting: ${faceCast}); bone texture before dispose ${hadTex}, after ${sk.boneTexture !== null}`);
     expect(a.sk).toBe(1);
     expect(b.sk).toBe(1);
-    expect(a.cast).toBe(a.meshes);
+    expect(survFaceMeshes).toBeGreaterThan(0);
+    expect(survFaceCast).toBe(0);
+    expect(a.cast).toBe(a.meshes - survFaceMeshes);
     expect(faceCast).toBe(0);
     expect(b.cast).toBe(b.meshes - 9);
     expect(hadTex && sk.boneTexture === null).toBe(true);
   });
-  it('kinds borrowing the clerk body: camcorder-only kind is invisible to the eye, heights follow monsters.json', () => {
+  it('wave-2 bodies: camcorder-only kind is invisible to the eye, heights follow monsters.json', () => {
     const lady = new MonsterView('pool_lady');
     const masks = new Set<number>();
     lady.root.traverse((o) => { if ((o as THREE.Mesh).isMesh && o.visible) masks.add(o.layers.mask); });
     const normalHidden = lady.faces.normal ? !lady.faces.normal.visible : true;
     const man = new MonsterView('mannequins');
     man.setState(clerkSnap('still', 0), DT); man.update(DT, new THREE.Vector3());
-    const top = man.body.rig.bones.head.localToWorld(new THREE.Vector3(0, RIG_HEAD_CLERK, 0)).y;
+    const top = man.body.rig.bones.head.localToWorld(new THREE.Vector3(0, RIG.mannequin.headLength, 0)).y;
     const low = man.lowestPointY();
     console.log(`[behaviour] pool_lady visible mesh layer masks {${[...masks].join(',')}} (CAM_ONLY=${1 << LAYER.CAM_ONLY}), normal face hidden ${normalHidden}; mannequins skeleton top ${top.toFixed(3)} m (monsters.json 1.85), lowest vertex ${low.toFixed(4)}`);
     expect([...masks]).toEqual([1 << LAYER.CAM_ONLY]);

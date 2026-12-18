@@ -15,14 +15,21 @@ export const NET = NET_JSON;
 export interface Profile { name: string; outfit: string; gear: string[] }
 
 /** Error codes returned to the UI (the Greek text for each is the ui workstream's).
- *  'sim_failed' (beyond docs/API.md): the host's Sim threw; the round was aborted to the lobby (host session only). */
+ *  'sim_failed' (beyond docs/API.md): the host's Sim threw; the round was aborted to the lobby (host session only).
+ *  'reel_lost' (beyond docs/API.md): the host went away after this client saw the round end but before the round's
+ *  result (RoundResult, with the reel and the points) arrived; only in closed.code. */
 export type NetErrorCode =
   | 'broker_unreachable' | 'room_not_found' | 'room_full' | 'ice_failed' | 'timeout' | 'host_left' | 'version_mismatch'
-  | 'sim_failed';
+  | 'sim_failed' | 'reel_lost';
 
 export const NET_ERROR_CODES: readonly NetErrorCode[] = [
-  'broker_unreachable', 'room_not_found', 'room_full', 'ice_failed', 'timeout', 'host_left', 'version_mismatch', 'sim_failed',
+  'broker_unreachable', 'room_not_found', 'room_full', 'ice_failed', 'timeout', 'host_left', 'version_mismatch', 'sim_failed', 'reel_lost',
 ];
+
+/** Non-fatal notices (session event 'notice'); nothing closes. Host only: the PeerJS broker connection dropped
+ *  (players already in the room stay connected; nobody new can join until it is back) / came back. Never on the wire. */
+export type NetNoticeCode = 'broker_lost' | 'broker_back';
+export const NET_NOTICE_CODES: readonly NetNoticeCode[] = ['broker_lost', 'broker_back'];
 
 export class NetError extends Error {
   readonly code: NetErrorCode;
@@ -36,6 +43,10 @@ export class NetError extends Error {
 }
 
 export type Channel = 'rel' | 'unrel';
+
+/** Longest 'rel' message every link delivers whole: a PeerLink receiver takes at most relMaxChunks parts, and a part
+ *  holds at least relChunkChars - 1 chars (a chunk edge never splits a surrogate pair). Read at call time (tests). */
+export function maxRelChars(): number { return NET.relMaxChunks * (NET.relChunkChars - 1); }
 
 // ───────────────────────────── logical messages ─────────────────────────────
 
@@ -98,11 +109,19 @@ export const ENUM_TABLES_COMPLETE: [
   AssertComplete<Missing<GameMode, typeof MODES>>, AssertComplete<Missing<FloorId, typeof FLOORS>>,
 ] = [true, true, true, true, true, true, true, true, true, true, true, true];
 
+// ───────────────────────────── reel layout ─────────────────────────────
+
+/** RoundResult.reel packed layout (codec.ts packReel): its revision, and the optional ReelEntityFrame fields in
+ *  mask-bit order. Both are part of WIRE_SHAPE, so changing either changes PROTOCOL_VERSION (a field appended here
+ *  for a new ReelEntityFrame field cannot leave two builds that shake hands but drop each other's reels). */
+export const REEL_REV = 1;
+export const REEL_OPT = ['gait', 'stance', 'life', 'flashlight', 'camcorder', 'monsterKind', 'pose', 'headYaw', 'headPitch', 'variant', 'disguise'] as const;
+
 // ───────────────────────────── version ─────────────────────────────
 
 /** Everything both ends must agree on to read each other's messages. */
 export const WIRE_SHAPE = {
-  wireRev: NET.wireRev, quant: NET.quant, channel: CHANNEL,
+  wireRev: NET.wireRev, quant: NET.quant, reelQuant: NET.reelQuant, reel: { rev: REEL_REV, opt: REEL_OPT }, channel: CHANNEL,
   tables: { PHASES, LIVES, GAITS, STANCES, ROLES, MONSTER_KINDS, POSES, AI_STATES, ITEM_KINDS, PING_KINDS, MODES, FLOORS, ACTION_KINDS, NET_ERROR_CODES },
 };
 

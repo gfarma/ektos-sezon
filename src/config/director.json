@@ -1,5 +1,5 @@
 {
-  "_doc": "Director (BRIEF §14 layer 4-5): tension model, pacing phases build_up -> peak -> relax (Left 4 Dead style), monster hints, ambient scares with weights, cooldowns, distance windows and a cap on jump-type scares ('few but earned'). 'fake' scares are sound only. 'target' picks a finder in director.ts, 'effect' picks what the Sim changes (light/door/shot window). 'to': all | player. 'shotTriggers' guarantees elevator/bell shots are filmable (first trigger after firstAfterS of play: no free shot at the spawn). 'roomVisits' calls the monster to the monster_in_room shot room (first after firstAfterS of play, then every gapS, or after nearGapS when a survivor is within nearM of the room). 'phases.quietPeakS': a build-up with no threat for that long strikes early (after at least quietMinBuildUpS of build-up); 'scares.jumpMinQuietS': jump scares need that much quiet since the last threat. 'ai' holds hunter numbers monsters.json does not carry yet (contract request: move per-monster ones into monsters.json behaviour). Times s, distances m, rates per second.",
+  "_doc": "Director (BRIEF §14 layer 4-5): tension model, pacing phases build_up -> peak -> relax (Left 4 Dead style), monster hints, ambient scares with weights, cooldowns, distance windows and a cap on jump-type scares ('few but earned'). 'fake' scares are sound only. 'target' picks a finder in director.ts, 'effect' picks what the Sim changes (light/door/shot window). 'to': all | player. 'shotTriggers' guarantees elevator/bell shots are filmable (first trigger after firstAfterS of play: no free shot at the spawn). 'roomVisits' calls the monster to the monster_in_room shot room (first after firstAfterS of play, then every gapS, or after nearGapS when a survivor is within nearM of the room). 'phases.quietPeakS': a build-up with no threat for that long strikes early (after at least quietMinBuildUpS of build-up); 'scares.jumpMinQuietS': jump scares need that much quiet since the last threat. 'ai' holds hunter numbers monsters.json does not carry yet (contract request: move per-monster ones into monsters.json behaviour). Times s, distances m, rates per second. 'shotTriggers.maxTriggers' caps elevator/bell triggers per round; after minTriggers a repeat needs a survivor near it with the camcorder raised (repeatNeedsCamcorder), so a loiterer does not get the elevator every repeatCooldownS. 'statue' (Mannequins brain): a body is OBSERVED when an alive, unhidden survivor's eye has it inside observerFovDeg (full cone angle) within monsters.json behaviour.observerRangeM with line of sight to one of its pointsFrac (fractions of its height: head, chest, knee), or it is inside a lit flashlight beam (flashlight angle + beamMarginDeg, flashlight distance x the player's gear) with line of sight; with the camcorder raised the eye does not observe (camcorderObserves false, DECISIONS #9), the flashlight still does (flashlightObserves). Observed = frozen. Each body stays dormant for wakeS (rolled per body) seconds of play after the arrival. Spawn: patrol nodes (else random points) not in line of sight of any player spawn, at least spawnMinPathM walking from it, spawnSpacingM apart. A body moves toward a survivor it noticed (notice meter, monsters.json senses) or the last noise it heard (for noiseMemoryS); with nothing to go to it stands; after behaviour.repositionWhenUnseenS unseen it relocates to a point no survivor sees, closer to the nearest survivor by at least repositionGainM but never nearer than repositionMinDistM. maxActive (maxActiveSolo with one survivor) = how many bodies may go for a survivor or a noise at the same time, the nearest to their goals (the rest stand and relocate unseen); variants = body pose count (a new one each time it starts moving). 'mimic' (Guest in 214): wears the look of a random survivor; walks like a survivor (walkSpeed = tuning player walk, runSpeed when farther than runBeyondM from where it wants to be) with a group of at least groupMin alive survivors within groupRadiusM of each other, followDistM from the group's centre, idles idleChance per decisionS for idleS (only while its group stands: group centre slower than groupStillSpeed, smoothed over groupSpeedSmoothS); its place is followDistM-mid from the group centre along the walking route toward it; opens a closed door near a survivor every doorEveryS (doorNearM; none there: tries again after doorRetryS); holds still within holdM of its spot beside the group, hurries (hurryMult) when farther than hurryBeyondM; fake pings every monsters.json behaviour.fakePingEveryS from the disguise source (another survivor if that one is gone) with a kind from pingKinds at its own position; turns hunter when a survivor stays alone (no teammate within aloneM) for aloneHuntAfterS (solo: after soloGraceS of play), or when a survivor films its face (camcorder, within faceRangeM) for faceRevealS; back to imitation huntCooldownS after the hunt ends. 'ai.wetPrintSpacingM' / 'ai.wetPrintSideM': monsters with behaviour.wetFootprints leave a scare 'wet_print' every spacing metres walked, offset left/right of the path.",
   "tickHz": 4,
   "tension": {
     "proximityRangeM": 16,
@@ -61,7 +61,7 @@
       "hush":             { "weight": 1,   "cooldownS": 90, "minDistM": 0, "maxDistM": 0,  "jump": false, "fake": true,  "to": "all",    "phases": ["build_up"],                  "target": "global",      "effect": "none", "params": { "seconds": [3, 6] } }
     }
   },
-  "shotTriggers": { "firstAfterS": 45, "minTriggers": 2, "filmNearM": 10, "cooldownS": 20, "repeatCooldownS": 35, "recordableS": 6, "losSlackM": 0.5 },
+  "shotTriggers": { "firstAfterS": 45, "minTriggers": 2, "filmNearM": 10, "cooldownS": 20, "repeatCooldownS": 35, "recordableS": 6, "losSlackM": 0.5, "maxTriggers": 6, "repeatNeedsCamcorder": true },
   "roomVisits": { "firstAfterS": 30, "gapS": [45, 70], "nearM": 12, "nearGapS": 25 },
   "closing": { "lightsDieOverS": 4, "dyingS": 1.5 },
   "ai": {
@@ -128,6 +128,68 @@
     "headPitchMinDistM": 0.3,
     "maxOccluders": 6,
     "monsterOpensLockedInClosing": true,
-    "spawnSpreadM": 4
+    "spawnSpreadM": 4,
+    "wetPrintSpacingM": 1.2,
+    "wetPrintSideM": 0.12
+  },
+  "statue": {
+    "observerFovDeg": 100,
+    "pointsFrac": [0.92, 0.6, 0.28],
+    "camcorderObserves": false,
+    "flashlightObserves": true,
+    "beamMarginDeg": 0,
+    "spawnMinPathM": 14,
+    "spawnSpacingM": 6,
+    "spawnTries": 80,
+    "doorOpenS": 0.9,
+    "noiseMemoryS": 8,
+    "repositionMinDistM": 7,
+    "repositionGainM": 3,
+    "repositionTries": 40,
+    "variants": 8,
+    "defaults": {
+      "stillChance": 0,
+      "stillS": [0, 0],
+      "burstS": [0, 0],
+      "headLag": 0,
+      "twitchChance": 0,
+      "investigateWaitS": [0.5, 1.5],
+      "stalkDistM": [0, 0],
+      "stalkS": [0, 0],
+      "chaseLoseS": 4,
+      "lungeRangeM": 0,
+      "lungeCooldownS": 99,
+      "searchS": 0,
+      "searchSpots": 0,
+      "doorOpenS": 0.9,
+      "memoryWeight": 0
+    },
+    "maxActive": 2,
+    "maxActiveSolo": 1,
+    "wakeS": [4, 14]
+  },
+  "mimic": {
+    "groupRadiusM": 7,
+    "groupMin": 2,
+    "followDistM": [4, 7],
+    "runBeyondM": 12,
+    "decisionS": 1.5,
+    "idleChance": 0.15,
+    "idleS": [1, 3],
+    "doorEveryS": [20, 40],
+    "doorNearM": 8,
+    "aloneM": 12,
+    "aloneHuntAfterS": 8,
+    "soloGraceS": 60,
+    "faceRevealS": 2.5,
+    "faceRangeM": 10,
+    "huntCooldownS": 30,
+    "pingKinds": ["here", "item", "run"],
+    "doorRetryS": 2,
+    "holdM": 1,
+    "hurryBeyondM": 1.2,
+    "hurryMult": 1.25,
+    "groupSpeedSmoothS": 0.6,
+    "groupStillSpeed": 0.5
   }
 }

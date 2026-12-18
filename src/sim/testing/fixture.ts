@@ -14,7 +14,7 @@
 import type {
   AnomalyDef, Cell, DoorDef, EdgeKind, HideSpotDef, ItemSpawnDef, LevelLayout, LightDef, PropDef, RoomDef, Side,
 } from '../../level/layout';
-import type { ItemKind, Vec3 } from '../types';
+import type { ExitKind, FloorId, ItemKind, Vec3 } from '../types';
 import { KIT, propConfig } from '../../core/config';
 
 const C = KIT.cell;
@@ -83,7 +83,14 @@ function rotY(l: number[], yaw: number): Vec3 {
   return { x: l[0] * c + l[2] * s, y: l[1], z: -l[0] * s + l[2] * c };
 }
 
-export interface FixtureOptions { seed?: number; patrol?: Vec3[] }
+export interface FixtureOptions {
+  seed?: number; patrol?: Vec3[];
+  /** Objective variants: the panel kind and the exit items the layout offers (default: fuses + fuse panel). */
+  exit?: ExitKind;
+  floor?: FloorId;
+  /** Re-zone one room (e.g. room:106 as the 'pool' for zone_video). */
+  zone?: { room: string; zone: string };
+}
 
 export function makeFixtureLayout(opts: FixtureOptions = {}): LevelLayout {
   const h = FIXTURE_MAP.length, w = FIXTURE_MAP[0].length;
@@ -214,10 +221,33 @@ export function makeFixtureLayout(opts: FixtureOptions = {}): LevelLayout {
     { x: 31.25, y: 0, z: 13.75 }, { x: 21.25, y: 0, z: 13.75 }, { x: 11.25, y: 0, z: 13.75 }, { x: 6.5, y: 0, z: 8.5 },
     { x: 12.5, y: 0, z: 3.0 }, { x: 27.5, y: 0, z: 9.0 }, { x: 17.5, y: 0, z: 17.0 },
   ];
+  let panelKind: LevelLayout['panel']['kind'] = 'fuse_panel';
+  let panelPos: Vec3 = { x: panelProp.pos.x, y: 0, z: 0.75 };
+  if (opts.exit === 'keycards') {
+    // 3 keycards where the fuses were; the card reader on the wall beside the exit door
+    for (const it of items) if (it.kind === 'fuse') it.kind = 'keycard';
+    items.splice(items.findIndex((i) => i.kind === 'keycard' && i.id === 'item:4'), 1);
+    panelKind = 'card_reader';
+    panelPos = { x: 32.3, y: 0, z: 17.2 };
+  } else if (opts.exit === 'key_generator') {
+    items[0].kind = 'manager_key'; items[1].kind = 'fuel_can'; items[2].kind = 'fuel_can';
+    panelKind = 'generator';
+  } else if (opts.exit === 'checkout') {
+    const r = rooms.find((q) => q.id === 'room:105')!;
+    r.number = '214';
+    const d = doors.find((q) => q.label === '105');
+    if (d) d.label = '214';
+    items.push({ id: `item:${++n}`, kind: 'room_key', pos: { x: 18.6, y: 0, z: 11.6 }, room: 'room:105' });
+  }
+  if (opts.zone) {
+    const z = opts.zone;
+    for (const c of cells) if (c.room === z.room) c.zone = z.zone;
+    for (const r of rooms) if (r.id === z.room) r.zone = z.zone;
+  }
   return {
-    version: 1, seed: opts.seed ?? 1, floor: 'lobby', w, h, cells, rooms, doors, props, hideSpots, items, lights, anomalies, signs: [],
+    version: 1, seed: opts.seed ?? 1, floor: opts.floor ?? 'lobby', w, h, cells, rooms, doors, props, hideSpots, items, lights, anomalies, signs: [],
     spawn: { players: [{ x: 2, y: 0, z: 2 }, { x: 3.2, y: 0, z: 2 }, { x: 2, y: 0, z: 3.2 }, { x: 3.2, y: 0, z: 3.2 }], yaw: -Math.PI / 2, monster: { x: 30, y: 0, z: 6.25 } },
-    panel: { id: 'panel:1', pos: { x: panelProp.pos.x, y: 0, z: 0.75 }, yaw: Math.PI, kind: 'fuse_panel' },
+    panel: { id: 'panel:1', pos: panelPos, yaw: Math.PI, kind: panelKind },
     exit: { id: 'exit:1', doorId: exitDoor.id, pos: { x: 31.6, y: 0, z: 18.75 }, yaw: -Math.PI / 2, outside: { x: 33.6, y: 0, z: 18.75 } },
     shotTargets: [
       { kind: 'elevator', id: 'elevator:1', pos: { x: KIT.wallT + 0.05, y: 1.2, z: 6.25 }, room: 'reception' },

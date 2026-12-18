@@ -1,0 +1,17 @@
+asset: ambientcg:Planks021
+page: https://ambientcg.com/a/Planks021
+download: https://ambientcg.com/get?file=Planks021_1K-JPG.zip
+author: Lennart Demes (ambientCG)
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: sauna_wood
+maps: color, normal, orm
+process: {}
+orm_sources: ao=map roughness=map metalness=white(scalar decides)
+hash: a5a301d4d7e9db30
+file: color.ktx2 210318
+file: normal.ktx2 963583
+file: orm.ktx2 125022
+file: color_512.ktx2 67844
+file: normal_512.ktx2 198329
+file: orm_512.ktx2 39164

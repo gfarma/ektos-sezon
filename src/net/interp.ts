@@ -4,8 +4,15 @@
 // along the last velocity for at most net.json:extrapolateMaxMs, then hold.
 //
 // Server time: by default estimated from arrivals (max over a window of snapshot.time − receive time), i.e. "the
-// delay behind the newest snapshot" (SPEC Netcode). Pass `clock` (local ms → server ms) to use another estimate, e.g.
-// `{ clock: () => session.serverTime() * 1000 }` (ping/pong clock sync).
+// delay behind the newest snapshot" (SPEC Netcode). When sim time falls behind for good (a paused solo round, a host
+// stall longer than maxCatchUpSteps, a lasting rise in latency) every arrival comes in late against that estimate, and
+// the stale estimate would render ahead of every snapshot, holding all remote entities still until the window had
+// cycled (measured 1.9 s). So a run of late arrivals (each net.json:interpClockLateS or more behind the estimate) that
+// lasts interpClockConfirmS of local time with no on-time arrival in between rebuilds the window from that run.
+// A stall on the RECEIVING side does not qualify: the snapshots queued behind it are handled within a few ms of each
+// other and the next one is on time again, so the clock is left alone (no rewind of every remote entity).
+// Pass `clock` (local ms → server ms) to use another estimate, e.g. `{ clock: () => session.serverTime() * 1000 }`
+// (ping/pong clock sync).
 //
 // Allocation: sample(now) returns fresh Maps and fresh blended entity objects (safe to keep). For a per-frame hot
 // path pass a caller-owned output, sample(now, out) with out = createInterpSample(): its Maps are cleared and refilled
@@ -65,22 +72,42 @@ export function createInterpSample(): InterpSample {
   return { players: new Map(), monsters: new Map(), latest: null, renderTime: 0, mode: 'empty' };
 }
 
-/** Windowed max of (server ms − local receive ms): the least-delayed arrival defines "now" on the server clock. */
+/** Windowed max of (server ms − local receive ms): the least-delayed arrival defines "now" on the server clock.
+ *  A run of late arrivals lasting confirmMs of local time (no on-time arrival in between) replaces the window. */
 class ArrivalClock {
   private ring: number[] = [];
   private at = 0;
+  /** offsets of the current run of late arrivals, and the local time the run began */
+  private late: number[] = [];
+  private lateSince = 0;
   constructor(private size: number) {}
-  add(serverMs: number, recvMs: number): void {
+  private max(): number {
+    let m = -Infinity;
+    for (const x of this.ring) if (x > m) m = x;
+    return m;
+  }
+  /** Returns true when this arrival rebuilt the window (the run of late arrivals it ends lasted confirmMs). */
+  add(serverMs: number, recvMs: number, lateMs: number, confirmMs: number): boolean {
     const o = serverMs - recvMs;
+    if (this.ring.length > 0) {
+      if (o <= this.max() - lateMs) {
+        if (this.late.length === 0) this.lateSince = recvMs;
+        this.late.push(o);
+        if (recvMs - this.lateSince >= confirmMs) {
+          this.ring = this.late.slice(-this.size);
+          this.at = 0;
+          this.late = [];
+          return true;
+        }
+      } else if (this.late.length > 0) this.late = [];
+    }
     if (this.ring.length < this.size) this.ring.push(o);
     else { this.ring[this.at] = o; this.at = (this.at + 1) % this.size; }
+    return false;
   }
-  reset(): void { this.ring = []; this.at = 0; }
+  reset(): void { this.ring = []; this.at = 0; this.late = []; }
   toServer(localMs: number): number | null {
-    if (this.ring.length === 0) return null;
-    let m = -Infinity;
-    for (const o of this.ring) if (o > m) m = o;
-    return localMs + m;
+    return this.ring.length === 0 ? null : localMs + this.max();
   }
 }
 
@@ -98,7 +125,7 @@ export class SnapshotInterpolator {
   private srcP = new Map<PlayerId, PlayerSnap>();
   private srcM = new Map<EntityId, MonsterSnap>();
   /** counters for diagnostics */
-  readonly stats = { pushed: 0, dropped: 0, resets: 0 };
+  readonly stats = { pushed: 0, dropped: 0, resets: 0, clockResets: 0 };
 
   constructor(opts: InterpOptions = {}) {
     this.delayMs = opts.delayMs ?? TUNING.net.interpDelayMs;
@@ -117,7 +144,7 @@ export class SnapshotInterpolator {
     const newest = this.buf[this.buf.length - 1];
     // A new round restarts sim time at 0: start over instead of treating it as ancient.
     if (newest && s.time < newest.time - NET.interpNewRoundBackS) this.reset();
-    this.arrival.add(s.time * 1000, recvMs);
+    if (this.arrival.add(s.time * 1000, recvMs, NET.interpClockLateS * 1000, NET.interpClockConfirmS * 1000)) this.stats.clockResets++;
     let i = this.buf.length;
     while (i > 0 && this.buf[i - 1].time > s.time) i--;
     if (i > 0 && this.buf[i - 1].tick === s.tick) { this.stats.dropped++; return; }

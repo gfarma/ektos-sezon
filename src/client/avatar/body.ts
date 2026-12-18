@@ -15,7 +15,7 @@ import {
   type Anchor, type GaitLimits, type GaitParams, type GaitShape, type LegState, type Side,
 } from './procedural';
 
-export type RigKey = 'survivor' | 'clerk';
+export type RigKey = 'survivor' | 'clerk' | 'lady' | 'mannequin';
 
 export interface LocomotionOpts {
   halfWidth: number;
@@ -212,9 +212,17 @@ export class AvatarBody {
 
   /** Feet: plan, anchor in the world, bounded pelvis drop, reach guard, leg IK, knee guard. Pelvis rotation must be set. */
   legsPass(o: LocomotionOpts): void {
-    const lim = this.limits;
     planFeet(this.rig, this.gait, this.params, this.moveDir, o.halfWidth, this.legs);
     this.diag.anchorSlide = this.anchorFeet();
+    this.solveLegsGuarded(o);
+  }
+
+  /**
+   * The legs pass after the ankle targets are set (by the gait plan or authored, e.g. a statue pose in `legs`):
+   * bounded pelvis drop, reach guard, leg IK, knee splay, pelvis raise. Same floor guarantees either way.
+   */
+  solveLegsGuarded(o: LocomotionOpts): void {
+    const lim = this.limits;
     const r = clampPelvisForReach(this.rig, this.legs, o.maxReach, lim.maxReachDrop);
     const g = reachGuard(this.rig, this.legs, o.maxReach);
     if (g.pull > 0) this.reanchor();

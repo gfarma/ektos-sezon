@@ -15,6 +15,7 @@
       "anchorMaxErr": 0.2, "anchorMaxYawDeg": 35, "turnStanceYawDeg": 22, "turnStepLift": 0.05, "turnStepErr": [0.01, 0.06], "turnStepYawDeg": [3, 15],
       "floorClearance": 0.002, "kneeSplayClearance": 0.04, "kneeSplayMaxDeg": 35, "kneeSplaySteps": 5, "kneeRaiseIters": 4, "kneeRaiseGain": 2.2, "kneeRaiseMax": 0.3, "boundsRadius": 1.0
     },
+    "wrongFace": { "_doc": "camcorder face (CHR_survivor_face_wrong, the Guest in 214; head mask and neck sleeve): its colour M_skin_wrong = the instance skin desaturated toward its own luminance by desaturate, times lighten (< 1: ashen, greyer and a little darker than the skin)", "desaturate": 0.8, "lighten": 0.86 },
     "turn": { "maxTwistDeg": 50, "alignRateMoving": 8, "alignRateIdle": 4, "idleDeadbandDeg": 40, "idleDoneDeg": 3, "twistSpine": 0.15, "twistChest": 0.25, "twistNeck": 0.3, "twistHead": 0.3 },
     "spine": { "leanSpine": 0.45, "leanChest": 0.55, "counterNeck": 0.45, "counterHead": 0.55, "pelvisYawSpine": 0.5, "pelvisYawChest": 0.6 },
     "legReach": 0.985,
@@ -32,7 +33,7 @@
       "restHand": [-0.26, 0.05, 0.42], "reachElbowPole": [0.6, 1.0, -0.4], "restElbowPole": [-0.6, 1.0, -0.6], "flashFwd": [0.3, 0, 1],
       "dragSpeed": [0.03, 0.25], "dragTurnRate": 2.5, "dragStruggle": 0.5,
       "headYawMaxDeg": 60, "headYawRate": 4, "headYawNeck": 0.5,
-      "crawlPeriod": 1.7, "crawlReach": 0.16, "crawlKneeDeg": 22, "breathDeg": 1.6
+      "crawlPeriod": 1.7, "crawlReach": 0.16, "crawlKneeDeg": 22, "breathDeg": 1.6, "fallS": 0.5, "riseS": 0.7
     }
   },
   "clerk": {
@@ -58,6 +59,90 @@
     "lunge": { "hand": [0.14, 1.25, 0.75], "elbowPole": [0.9, -1.0, -0.3] },
     "drag": { "hand": [0.06, 0.55, 0.62], "elbowPole": [0.9, 0.2, -0.6] },
     "search": { "sweepDeg": 70, "period": 4.6, "chestFollow": 0.2 },
-    "twitch": { "rollDeg": [18, 32], "yawDeg": [25, 55], "pitchDeg": [-12, 12], "snapRate": 30, "returnRate": 2.5, "shoulderRise": 0.03 }
+    "twitch": { "rollDeg": [18, 32], "yawDeg": [25, 55], "pitchDeg": [-12, 12], "snapRate": 30, "returnRate": 2.5, "shoulderRise": 0.03 },
+    "posture": { "headDeg": 0, "neckDeg": 0, "chestDeg": 0, "shoulderDrop": 0 },
+    "drip": { "everyS": [0, 0], "headDropDeg": 0, "rollDeg": 0, "snapRate": 30, "returnRate": 1 },
+    "strideHold": { "stopSpeed": 0, "holdS": 0, "minMoveS": 0 }
+  },
+  "lady": {
+    "_doc": "The Lady at the Pool (CHR_pool_lady), same presenter as the clerk with her own numbers: a slow, flat-footed wet walk with a hip roll, the head hanging (posture), arms limp; standing she drips (small head drops at random intervals, drip); when she stops she freezes mid-stride for strideHold.holdS before settling (the too-long pause).",
+    "gaits": {
+      "idle":  { "duty": 0.72, "reachFrac": 0.32, "periodMin": 1.1, "periodMax": 1.8, "lift": 0.03, "liftFullSpeed": 0.6, "bob": 0.0, "bobSign": 1, "lean": 3, "pelvisYaw": 0, "pelvisRoll": 0, "sway": 0, "armSwing": 0, "heelStrike": 0, "toeOff": 0, "toeOut": 3, "stanceHalfWidth": 0.085, "kneePole": 0.06 },
+      "walk":  { "duty": 0.72, "reachFrac": 0.30, "periodMin": 1.15, "periodMax": 1.7, "lift": 0.03, "liftFullSpeed": 0.7, "bob": 0.006, "bobSign": 1, "lean": 6, "pelvisYaw": 2, "pelvisRoll": 4, "sway": 0.02, "armSwing": 2, "heelStrike": 0, "toeOff": 8, "toeOut": 2, "stanceHalfWidth": 0.08, "kneePole": 0.06 },
+      "run":   { "duty": 0.52, "reachFrac": 0.55, "periodMin": 0.4, "periodMax": 0.8, "lift": 0.10, "liftFullSpeed": 2.5, "bob": 0.01, "bobSign": -1, "lean": 22, "pelvisYaw": 2, "pelvisRoll": 3, "sway": 0.01, "armSwing": 2, "heelStrike": 2, "toeOff": 18, "toeOut": 1, "stanceHalfWidth": 0.08, "kneePole": 0.06 },
+      "lunge": { "duty": 0.51, "reachFrac": 0.6, "periodMin": 0.3, "periodMax": 0.7, "lift": 0.09, "liftFullSpeed": 2.5, "bob": 0.004, "bobSign": -1, "lean": 32, "pelvisYaw": 0, "pelvisRoll": 0, "sway": 0, "armSwing": 0, "heelStrike": 2, "toeOff": 20, "toeOut": 1, "stanceHalfWidth": 0.085, "kneePole": 0.06 },
+      "drag":  { "duty": 0.66, "reachFrac": 0.30, "periodMin": 1.2, "periodMax": 1.8, "lift": 0.035, "liftFullSpeed": 0.8, "bob": 0.004, "bobSign": 1, "lean": 40, "pelvisYaw": 0, "pelvisRoll": 2, "sway": 0.01, "armSwing": 0, "heelStrike": 0, "toeOff": 8, "toeOut": 3, "stanceHalfWidth": 0.11, "kneePole": 0.1 }
+    },
+    "styleBySpeed": { "walkAbove": 0.3, "runAbove": 2.6 },
+    "limits": {
+      "teleportMargin": 1.25, "teleportYawRate": 20, "strideMaxFrac": 1.35, "periodHardMin": 0.26, "maxReachDrop": 0.40,
+      "anchorMaxErr": 0.2, "anchorMaxYawDeg": 35, "turnStanceYawDeg": 25, "turnStepLift": 0.04, "turnStepErr": [0.01, 0.06], "turnStepYawDeg": [3, 15],
+      "floorClearance": 0.002, "kneeSplayClearance": 0.04, "kneeSplayMaxDeg": 35, "kneeSplaySteps": 5, "kneeRaiseIters": 4, "kneeRaiseGain": 2.2, "kneeRaiseMax": 0.3, "boundsRadius": 1.0
+    },
+    "spine": { "leanSpine": 0.5, "leanChest": 0.5, "counterNeck": 0.25, "counterHead": 0.25 },
+    "legReach": 0.995,
+    "look": { "chest": 0.0, "neck": 0.3, "head": 0.7, "maxDownDeg": 50, "maxUpDeg": 35 },
+    "head": { "holdS": 0.9, "snapDeg": 70, "deadbandDeg": 5, "snapRate": 5, "pitchRate": 2 },
+    "arm": { "hangReach": 0.995, "hangOut": 0.03, "hangFwd": 0.07, "elbowPole": [0.2, -0.2, -1] },
+    "grab": { "hand": [0.20, 1.30, 0.55], "elbowPole": [0.9, -1.0, -0.3], "lean": 18 },
+    "lunge": { "hand": [0.12, 1.05, 0.62], "elbowPole": [0.9, -1.0, -0.3] },
+    "drag": { "hand": [0.06, 0.45, 0.55], "elbowPole": [0.9, 0.2, -0.6] },
+    "search": { "sweepDeg": 45, "period": 6.0, "chestFollow": 0.2 },
+    "twitch": { "rollDeg": [10, 18], "yawDeg": [15, 30], "pitchDeg": [-8, 8], "snapRate": 30, "returnRate": 1.5, "shoulderRise": 0.02 },
+    "posture": { "headDeg": 30, "neckDeg": 12, "chestDeg": 6, "shoulderDrop": 0.02 },
+    "drip": { "everyS": [1.4, 3.8], "headDropDeg": 7, "rollDeg": 4, "snapRate": 30, "returnRate": 1.0 },
+    "strideHold": { "stopSpeed": 0.12, "holdS": 1.5, "minMoveS": 0.4 }
+  },
+  "mannequin": {
+    "_doc": "The Mannequins (CHR_mannequin). Never animated like a body: MonsterSnap.variant picks one of 'poses' (frozen statue). A pose: pelvis [drop m, pitch, yaw, roll deg], spine/chest/neck/head [pitch(+ = forward/down), yaw(+ = toward its left), roll deg], feet L/R [x, z (model, +x = its left, +z forward), yawDeg, heelDeg (heel lifted)], knee = knee pole outward, arms L/R: 'hang' | {hand: wrist target [x,y,z] model, pole: elbow pole} | {reachViewer: true, pole}: the arm points at the local camera, turned off-axis by reach.aimYawDeg (+ = toward its left) / aimPitchDeg (+ = up) so it reads as a reach from that camera, clamped to the reach cone; re-aimed at each glide sample and when it comes to rest unobserved. Moving (a glide.movingPoses pose, or displaced faster than glide.moveSpeed m/s in a frame) it keeps the pose and glides: the drawn position and yaw are sampled and held at glide.hz with small yaw/tilt jitter (stop-motion), early when the true position is more than glide.maxLagM ahead; only camcorder viewers ever see it. Looked at (a glide.holdPoses pose) nothing drawn changes until it is unobserved again (then it catches up at once); a jump of more than glide.holdSnapM while held is a teleport and is drawn.",
+    "gaits": {
+      "idle": { "duty": 0.70, "reachFrac": 0.34, "periodMin": 1.0, "periodMax": 1.6, "lift": 0.0, "liftFullSpeed": 0.6, "bob": 0.0, "bobSign": 1, "lean": 0, "pelvisYaw": 0, "pelvisRoll": 0, "sway": 0, "armSwing": 0, "heelStrike": 0, "toeOff": 0, "toeOut": 0, "stanceHalfWidth": 0.10, "kneePole": 0.06 }
+    },
+    "styleBySpeed": { "walkAbove": 99, "runAbove": 99 },
+    "limits": {
+      "teleportMargin": 1.25, "teleportYawRate": 20, "strideMaxFrac": 1.35, "periodHardMin": 0.26, "maxReachDrop": 0.7,
+      "anchorMaxErr": 0.2, "anchorMaxYawDeg": 35, "turnStanceYawDeg": 25, "turnStepLift": 0.0, "turnStepErr": [0.01, 0.06], "turnStepYawDeg": [3, 15],
+      "floorClearance": 0.002, "kneeSplayClearance": 0.04, "kneeSplayMaxDeg": 35, "kneeSplaySteps": 5, "kneeRaiseIters": 4, "kneeRaiseGain": 2.2, "kneeRaiseMax": 0.3, "boundsRadius": 1.0
+    },
+    "legReach": 0.995,
+    "arm": { "hangReach": 0.985, "hangOut": 0.045, "hangFwd": 0.02, "elbowPole": [0.2, -0.2, -1] },
+    "reach": { "armFrac": 0.97, "maxYawDeg": 70, "maxUpDeg": 35, "maxDownDeg": 25, "aimYawDeg": -22, "aimPitchDeg": -14 },
+    "glide": { "hz": 6, "moveSpeed": 0.08, "maxLagM": 0.45, "yawJitterDeg": 3, "tiltJitterDeg": 1.5, "movingPoses": ["walk", "run", "lunge", "search", "drag", "grab"], "holdPoses": ["frozen"], "holdSnapM": 1.5 },
+    "twitchHeadRollDeg": 28,
+    "poses": [
+      { "name": "standing straight", "pelvis": [0, 0, 0, 0], "spine": [0, 0, 0], "chest": [0, 0, 0], "neck": [0, 0, 0], "head": [0, 0, 0],
+        "feet": { "L": [0.10, 0.0, 4, 0], "R": [-0.10, 0.0, -4, 0] }, "knee": 0.06, "arms": { "L": "hang", "R": "hang" } },
+      { "name": "arm reaching toward the viewer", "pelvis": [0, 0, 0, 0], "spine": [2, 0, 0], "chest": [3, 0, 0], "neck": [0, 0, 0], "head": [-4, 0, 0],
+        "feet": { "L": [0.11, 0.04, 6, 0], "R": [-0.10, -0.02, -4, 0] }, "knee": 0.06, "arms": { "L": "hang", "R": { "reachViewer": true, "pole": [-0.5, -1.0, -0.3] } } },
+      { "name": "head tilted 90", "pelvis": [0, 0, 0, -2], "spine": [0, 0, -3], "chest": [0, 0, -7], "neck": [8, 0, 50], "head": [12, 0, 40],
+        "feet": { "L": [0.10, 0.0, 4, 0], "R": [-0.10, 0.0, -4, 0] }, "knee": 0.06, "arms": { "L": "hang", "R": "hang" } },
+      { "name": "pointing", "pelvis": [0, 0, -6, 0], "spine": [0, -4, 0], "chest": [0, -6, 0], "neck": [0, -8, 0], "head": [2, -10, 0],
+        "feet": { "L": [0.11, 0.02, 2, 0], "R": [-0.11, 0.0, -8, 0] }, "knee": 0.06,
+        "arms": { "L": "hang", "R": { "hand": [-0.24, 1.58, 0.50], "pole": [-1.0, -0.4, -0.3] } } },
+      { "name": "crouched", "pelvis": [-0.36, 18, 0, 0], "spine": [14, 0, 0], "chest": [10, 0, 0], "neck": [-22, 0, 0], "head": [-14, 0, 0],
+        "feet": { "L": [0.15, 0.06, 12, 0], "R": [-0.15, 0.03, -12, 0] }, "knee": 0.22,
+        "arms": { "L": { "hand": [0.20, 0.52, 0.30], "pole": [0.6, -0.3, -1.0] }, "R": { "hand": [-0.20, 0.52, 0.28], "pole": [-0.6, -0.3, -1.0] } } },
+      { "name": "hand over face", "pelvis": [0, 0, 0, 0], "spine": [2, 0, 0], "chest": [4, 0, 0], "neck": [8, 0, 0], "head": [10, 6, -6],
+        "feet": { "L": [0.10, 0.0, 4, 0], "R": [-0.10, 0.0, -4, 0] }, "knee": 0.06,
+        "arms": { "L": "hang", "R": { "hand": [-0.02, 1.60, 0.17], "pole": [0.1, -0.6, 1.0] } } },
+      { "name": "arms behind back", "pelvis": [0, 0, 0, 0], "spine": [-2, 0, 0], "chest": [-5, 0, 0], "neck": [0, 0, 0], "head": [-6, 0, 0],
+        "feet": { "L": [0.10, 0.0, 6, 0], "R": [-0.10, 0.0, -6, 0] }, "knee": 0.06,
+        "arms": { "L": { "hand": [0.07, 0.98, -0.15], "pole": [1.0, -0.3, -0.6] }, "R": { "hand": [-0.07, 0.98, -0.15], "pole": [-1.0, -0.3, -0.6] } } },
+      { "name": "mid-stride", "pelvis": [-0.03, 0, 4, 0], "spine": [3, -3, 0], "chest": [2, -3, 0], "neck": [0, 0, 0], "head": [0, 3, 0],
+        "feet": { "L": [0.09, 0.30, 4, 0], "R": [-0.09, -0.27, -4, 26] }, "knee": 0.06,
+        "arms": { "L": { "hand": [0.21, 0.84, -0.20], "pole": [0.4, -0.4, -1.0] }, "R": { "hand": [-0.21, 0.88, 0.20], "pole": [-0.4, -0.4, -1.0] } } }
+    ]
+  },
+  "guest": {
+    "_doc": "The Guest in 214: a survivor body (HumanoidView) wearing MonsterSnap.disguise.outfit (fallbackOutfit when not disguised). Its normal face is EYE_ONLY and its wrong face (the same too-wide smile) CAM_ONLY: the camcorder reveals it. poseGait maps the monster pose onto a survivor gait; it holds a flashlight that never lights.",
+    "fallbackOutfit": "default",
+    "holdsFlashlight": true,
+    "holdsCamcorder": false,
+    "poseGait": { "still": "idle", "frozen": "idle", "twitch": "idle", "grab": "idle", "walk": "walk", "search": "walk", "drag": "walk", "run": "run", "lunge": "run" }
+  },
+  "monsterViews": {
+    "_doc": "Which presenter draws a monster model (monsters.json <kind>.model, after modelAlias). A model not listed borrows the clerk presenter and body, scaled to monsters.json height.",
+    "byModel": { "CHR_clerk": "clerk", "CHR_pool_lady": "lady", "CHR_mannequin": "mannequin", "CHR_survivor": "guest" },
+    "modelAlias": { "PROP_mannequin": "CHR_mannequin" }
   }
 }

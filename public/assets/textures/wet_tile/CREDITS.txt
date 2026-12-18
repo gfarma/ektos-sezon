@@ -1,0 +1,17 @@
+asset: polyhaven:floor_tiles_08
+page: https://polyhaven.com/a/floor_tiles_08
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/floor_tiles_08/floor_tiles_08_diff_1k.jpg
+author: Rob Tuytel
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: wet_tile
+maps: color, normal, orm
+process: {"modulate":{"saturation":0.7}}
+orm_sources: ao=map roughness=map metalness=map
+hash: 8db8627721b2f69f
+file: color.ktx2 198543
+file: normal.ktx2 578758
+file: orm.ktx2 103306
+file: color_512.ktx2 65866
+file: normal_512.ktx2 141297
+file: orm_512.ktx2 32729

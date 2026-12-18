@@ -8,7 +8,9 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import { QUALITY, TUNING } from '../core/config';
 import type { LightMode, Vec3 } from '../sim/types';
-import { LightPool, type FixtureLike, type OcclusionTest } from './lights';
+import { LightPool, layoutRoomOf, withLayoutRooms, type FixtureLike, type OcclusionTest } from './lights';
+import { KIT } from '../core/config';
+import type { LevelLayout } from '../level/layout';
 import { setCameraMode } from './layers';
 import RCFG from './render.json';
 
@@ -158,6 +160,116 @@ describe('LightPool occlusion', () => {
     // hiding behind the wardrobe (eye low, ray to A blocked) does not black out the room: the ceiling probe sees A
     expect(settle(p2, new THREE.Vector3(0, 0.6, 0))).toEqual(['A', 'B', 'D']);
     p2.dispose();
+  });
+});
+
+describe('LightPool visibility, rooms and minor kinds', () => {
+  // Two rooms split by a wall at z = -5 with a doorway at x in [2, 3] (the ray passes only through the doorway).
+  const crossesWall = (a: Vec3, b: Vec3): boolean => {
+    if ((a.z + 5) * (b.z + 5) >= 0) return false;
+    const k = (-5 - a.z) / (b.z - a.z);
+    const x = a.x + (b.x - a.x) * k;
+    return !(x >= 2 && x <= 3);
+  };
+  let rays = 0;
+  const visible = (a: Vec3, b: Vec3): boolean => { rays++; return !crossesWall(a, b); };
+  const roomOf = (p: Vec3): string | null => (p.z > -5 ? 'A' : 'B');
+  const fk = (id: string, x: number, z: number, kind = 'fluo', mode: LightMode = 'on'): FixtureLike => ({ ...fx(id, z, mode, x), kind });
+  const lit = (pool: LightPool, v: THREE.Vector3): string[] => {
+    for (let k = 0; k < 120; k++) pool.update(1 / 60, v, 0);
+    return pool.assignment().filter((s) => s.weight > 0).map((s) => s.fixture!).sort();
+  };
+
+  it('exit signs never take a slot before an eligible working fixture; they fill what is left', () => {
+    const pool = new LightPool(new THREE.Scene(), QUALITY.low); // 3 slots
+    const v = new THREE.Vector3(0, 1.6, 0);
+    // the two exit signs are the nearest fixtures; three working tubes further away
+    pool.setFixtures([fk('S1', 0, -0.5, 'exit_sign'), fk('S2', 0.5, 0.5, 'exit_sign'), fk('T1', 0, -2), fk('T2', 0, 2.5), fk('T3', 1, -3.5)]);
+    pool.setVisibility(visible, roomOf);
+    expect(lit(pool, v)).toEqual(['T1', 'T2', 'T3']);
+    expect(pool.lastPicks.minor).toBe(0);
+    // one tube dies: the nearest sign gets the free slot
+    pool.setFixtureMode('T3', 'off');
+    expect(lit(pool, v)).toEqual(['S1', 'T1', 'T2']);
+    expect(pool.lastPicks.minor).toBe(1);
+    pool.dispose();
+  });
+
+  it('same-room fixtures need no ray; the next room only through the doorway', () => {
+    const pool = new LightPool(new THREE.Scene(), QUALITY.medium); // 5 slots
+    const list = [fk('A1', 0, -1), fk('A2', 0, -4), fk('B1', 0, -6), fk('B2', 3.5, -6.5), fk('B3', 0, -9)];
+    pool.setFixtures(list);
+    pool.setVisibility(visible, roomOf);
+    rays = 0;
+    // viewer in room A at x = 0: B1 is behind the wall, B2 is seen through the doorway, B3 is behind the wall
+    expect(lit(pool, new THREE.Vector3(0, 1.6, -2))).toEqual(['A1', 'A2', 'B2']);
+    expect(pool.lastPicks).toMatchObject({ sameRoom: 2, seen: 1, hidden: 2, viewerRoom: 'A' });
+    expect(rays).toBeGreaterThan(0);
+    expect(pool.lastLosTests).toBeLessThanOrEqual(2 * 3); // only the three room-B fixtures were ray-tested
+    // without visibility (wave-1 behaviour) the wall leaks: all five
+    pool.setVisibility(null);
+    expect(lit(pool, new THREE.Vector3(0, 1.6, -2))).toEqual(['A1', 'A2', 'B1', 'B2', 'B3']);
+    pool.dispose();
+  });
+
+  it('a same-room fixture beyond its range needs a ray (a corridor wraps around rooms)', () => {
+    const pool = new LightPool(new THREE.Scene(), QUALITY.low);
+    // both in room A; F is 9 m away (range 7) behind the wall stub: rejected; N is near: free
+    pool.setFixtures([{ ...fk('N', 0, -3), room: 'A' }, { ...fk('F', 0, 7), room: 'A' }]);
+    pool.setVisibility(() => false, roomOf);
+    expect(lit(pool, new THREE.Vector3(0, 1.6, -2))).toEqual(['N']);
+    expect(pool.lastPicks).toMatchObject({ sameRoom: 1, hidden: 1 });
+    pool.dispose();
+  });
+
+  it('a fixture with its own room id is matched without roomOf on its position', () => {
+    const pool = new LightPool(new THREE.Scene(), QUALITY.low);
+    // the sconce sits on the wall plane (z = -5.0): its position alone is ambiguous, its room id is not
+    pool.setFixtures([{ ...fk('W', 0, -5.0, 'sconce'), room: 'A' }]);
+    pool.setVisibility(() => false, roomOf);
+    expect(lit(pool, new THREE.Vector3(0, 1.6, -2))).toEqual(['W']);
+    expect(pool.lastPicks).toMatchObject({ sameRoom: 1, seen: 0 });
+    pool.dispose();
+  });
+});
+
+describe('layout helpers', () => {
+  it('layoutRoomOf reads the cell grid; withLayoutRooms takes LightDef.room for every fixture', () => {
+    // 3 x 2 cells: row 0 = corridor corridor void, row 1 = room:101 room:101 room:102
+    const C = KIT.cell;
+    const zones = [['corridor', 'corridor'], ['corridor', 'corridor'], ['void', ''], ['guest_room', 'room:101'], ['guest_room', 'room:101'], ['guest_room', 'room:102']];
+    const cells = zones.map(([zone, room], i) => ({ cx: i % 3, cz: Math.floor(i / 3), zone, room })) as unknown as LevelLayout['cells'];
+    const layout = { w: 3, h: 2, cells };
+    const roomOf = layoutRoomOf(layout);
+    const at = (cx: number, cz: number): string | null => roomOf({ x: (cx + 0.5) * C, y: 1, z: (cz + 0.5) * C });
+    expect([at(0, 0), at(1, 0), at(2, 0), at(0, 1), at(1, 1), at(2, 1)]).toEqual(['corridor', 'corridor', null, 'room:101', 'room:101', 'room:102']);
+    expect(roomOf({ x: -0.1, y: 0, z: 1 })).toBeNull();
+    expect(roomOf({ x: 3 * C + 0.1, y: 0, z: 1 })).toBeNull();
+    // a sconce on the corridor side of the wall between z-rows sits exactly on the cell boundary: the id map decides
+    const lights = [{ id: 'light:1', room: 'corridor' }, { id: 'light:2', room: 'room:102' }] as unknown as LevelLayout['lights'];
+    const list = [{ ...fx('light:1', C, 'on', 0.5 * C) }, { ...fx('light:2', 1.5 * C, 'on', 2.5 * C) }, fx('light:9', 0)];
+    expect(withLayoutRooms(list, { lights }).map((f) => f.room)).toEqual(['corridor', 'room:102', undefined]);
+  });
+});
+
+describe('LightPool ambient', () => {
+  it('one fixed hemisphere light from the constructor: setAmbient changes colour and intensity, never the light count', () => {
+    const scene = new THREE.Scene();
+    const pool = new LightPool(scene, QUALITY.low);
+    const hemis = (): THREE.HemisphereLight[] => { const o: THREE.HemisphereLight[] = []; scene.traverse((x) => { if ((x as THREE.HemisphereLight).isHemisphereLight) o.push(x as THREE.HemisphereLight); }); return o; };
+    const n0 = sceneLightCount(scene);
+    expect(hemis()).toHaveLength(1);
+    expect(pool.ambient.intensity).toBe(0);
+    expect(pool.lights()).toContain(pool.ambient);
+    pool.setAmbient('#5b6d8c', 0.05, '#0d0b09');
+    expect(pool.ambient.intensity).toBe(0.05);
+    expect(pool.ambient.color.getHexString()).toBe('5b6d8c');
+    expect(pool.ambient.groundColor.getHexString()).toBe('0d0b09');
+    pool.setAmbient(0x222222, 0.1); // ground defaults to the sky colour
+    expect(pool.ambient.groundColor.getHex()).toBe(0x222222);
+    expect(sceneLightCount(scene)).toBe(n0);
+    pool.dispose();
+    expect(sceneLightCount(scene)).toBe(0);
   });
 });
 

@@ -3,12 +3,16 @@
 // IR-lit faces up close, where an exponential knee went flat white), noise floor, heavy grain,
 // green-grey tint. Plain (no NV): slight desaturation, lifted blacks, grain. Both: scanlines, interlace, vignette,
 // battery flicker (level multiplier computed on the CPU). Geometry side (barrel, blocks, bleed) is in SignalEffect.
+// PLAYBACK (highlight reel, PostChain.setPlayback): the tape played back: slightly washed (desaturate, lifted
+// blacks) and, at each clip start (PostChain.playbackCue), tracking noise: bright streak lines inside the rolling
+// tracking bands that settle within post.playback.trackingS. REC / PLAY text and the timestamp are the UI's.
 import * as THREE from 'three';
 import { BlendFunction, Effect } from 'postprocessing';
-import { GLSL_COMMON, glslFloat as f } from './glsl';
+import { GLSL_BAND, GLSL_COMMON, glslFloat as f } from './glsl';
 import RCFG from '../render.json';
 
 const C = RCFG.post.camcorder;
+const PB = RCFG.post.playback;
 
 const frag = /* glsl */ `
 uniform float uTime;
@@ -17,7 +21,10 @@ uniform vec4 uNV;     // gain, curve, floor, grain
 uniform vec3 uNVTint;
 uniform vec4 uPlain;  // grain, desaturate, lift, _
 uniform vec4 uScan;   // scanline strength, scanline count, interlace, vignette
+uniform vec4 uPlay;   // playback: tracking 0..1, lift, desaturate, streak density
+uniform vec4 uBandCfg;
 ${GLSL_COMMON}
+${GLSL_BAND}
 void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
   if (uCamA.x <= 0.0) { outputColor = inputColor; return; }
   vec3 c = clamp(inputColor.rgb, 0.0, 1.0);
@@ -36,6 +43,22 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor)
   cc *= 1.0 - uScan.x * (0.5 + 0.5 * cos(line * 6.2831853));
   cc *= 1.0 - uScan.z * mod(floor(line) + frame, 2.0);
   cc *= vignetteOf(uv, 1.0, uScan.w);
+  if (uPlay.y + uPlay.z > 0.0) { // playback: a copy of a copy (washed, blacks lifted)
+    cc = mix(cc, vec3(lumaOf(cc)), uPlay.z);
+    cc = cc * (1.0 - uPlay.y) + uPlay.y;
+  }
+  if (uPlay.x > 0.0) { // tracking at clip start: streak lines concentrated in the rolling bands
+    float row = floor(fc.y / ${f(PB.streakPx)});
+    float band = tapeBand(uv.y, uTime, uBandCfg);
+    float p = uPlay.x * uPlay.w * (${f(PB.streakOutside)} + (1.0 - ${f(PB.streakOutside)}) * band);
+    float on = step(1.0 - p, hash12(vec2(row, frame * 1.7)));
+    float x0 = hash12(vec2(row * 1.31, frame + 4.1));
+    float len = ${f(PB.streakLen[0])} + ${f(PB.streakLen[1] - PB.streakLen[0])} * hash12(vec2(row * 2.07, frame + 9.3));
+    float span = smoothstep(x0, x0 + ${f(PB.streakEdge[0])}, uv.x) * (1.0 - smoothstep(x0 + len - ${f(PB.streakEdge[1])}, x0 + len, uv.x));
+    float seg = hash12(vec2(floor(fc.x / ${f(PB.streakSegPx)}), row + frame * 3.1));
+    float val = ${f(PB.streakMin)} + (1.0 - ${f(PB.streakMin)}) * seg;
+    cc = mix(cc, vec3(val), on * span * step(${f(PB.streakDark)}, seg) * uPlay.x);
+  }
   cc *= uCamA.z;
   outputColor = vec4(mix(inputColor.rgb, max(cc, 0.0), uCamA.x), inputColor.a);
 }
@@ -48,13 +71,16 @@ export class CamcorderEffect extends Effect {
   readonly nvTint: THREE.Vector3;
   readonly plain: THREE.Vector4;
   readonly scan: THREE.Vector4;
+  /** playback: tracking 0..1, lift, desaturate, streak density (all 0 = recording look) */
+  readonly play: THREE.Vector4;
 
-  constructor(time: THREE.Uniform<number>) {
+  constructor(time: THREE.Uniform<number>, bandCfg: THREE.Uniform<THREE.Vector4>) {
     const a = new THREE.Vector4(0, 1, 1, 0);
     const nv = new THREE.Vector4();
     const nvTint = new THREE.Vector3();
     const plain = new THREE.Vector4();
     const scan = new THREE.Vector4();
+    const play = new THREE.Vector4();
     super('CamcorderEffect', frag, {
       blendFunction: BlendFunction.SRC,
       uniforms: new Map<string, THREE.Uniform>([
@@ -64,6 +90,8 @@ export class CamcorderEffect extends Effect {
         ['uNVTint', new THREE.Uniform(nvTint)],
         ['uPlain', new THREE.Uniform(plain)],
         ['uScan', new THREE.Uniform(scan)],
+        ['uPlay', new THREE.Uniform(play)],
+        ['uBandCfg', bandCfg],
       ]),
     });
     this.a = a;
@@ -71,5 +99,6 @@ export class CamcorderEffect extends Effect {
     this.nvTint = nvTint;
     this.plain = plain;
     this.scan = scan;
+    this.play = play;
   }
 }

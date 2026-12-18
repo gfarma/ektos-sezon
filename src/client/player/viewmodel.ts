@@ -51,6 +51,8 @@ export class ViewModel {
   private sway = new THREE.Vector2();
   private lensMat: THREE.MeshStandardMaterial | null = null;
   private ledMat: THREE.MeshStandardMaterial | null = null;
+  /** something the models came with that frees itself (the first-person arms' materials) */
+  private owned: { dispose(): void } | null = null;
 
   constructor() {
     this.root.name = 'viewmodel';
@@ -70,13 +72,15 @@ export class ViewModel {
    * The GLB materials are Blender placeholders named M_<materialId>; `material(id)` returns the real PBR material
    * (render/materials.ts getMaterial) so the tools are textured and lit like the world, not flat grey.
    */
-  useModels(flashlight: THREE.Object3D | null, camcorder: THREE.Object3D | null, material?: (id: string) => THREE.Material | null): void {
+  useModels(flashlight: THREE.Object3D | null, camcorder: THREE.Object3D | null, material?: (id: string) => THREE.Material | null, owned?: { dispose(): void } | null): void {
+    this.owned = owned ?? null;
     if (flashlight) { this.flash.remove(this.flashModel); this.flashModel = flashlight; this.flash.add(flashlight); }
     if (camcorder) { this.cam.remove(this.camModel); this.camModel = camcorder; this.cam.add(camcorder); }
     if (material) {
       this.root.traverse((o) => {
         const mesh = o as THREE.Mesh;
-        if (!mesh.isMesh) return;
+        // the forearms keep their own outfit-coloured materials (avatar/fparms)
+        if (!mesh.isMesh || o.userData.fpArm) return;
         const swap = (m: THREE.Material): THREE.Material => {
           const id = m.name.startsWith('M_') ? m.name.slice(2) : '';
           const real = id ? material(id) : null;
@@ -168,7 +172,12 @@ export class ViewModel {
   dispose(): void {
     this.root.traverse((o) => {
       const m = o as THREE.Mesh;
-      if (m.isMesh) { m.geometry.dispose(); (Array.isArray(m.material) ? m.material : [m.material]).forEach((x) => x.dispose()); }
+      if (!m.isMesh) return;
+      // the arms' geometry belongs to characters.glb (shared with every avatar): only their material copies go
+      if (!o.userData.fpArm) m.geometry.dispose();
+      (Array.isArray(m.material) ? m.material : [m.material]).forEach((x) => x.dispose());
     });
+    this.owned?.dispose();
+    this.owned = null;
   }
 }

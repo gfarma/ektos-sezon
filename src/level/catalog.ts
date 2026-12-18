@@ -3,13 +3,13 @@
 // and the walkability raster. Pure (Node + browser): no three.js, no DOM.
 import floorsJson from '../config/floors.json';
 import { KIT, propConfig, type PropDefConfig } from '../core/config';
-import type { FloorId, Vec3 } from '../sim/types';
+import type { FloorId, ItemKind, Vec3 } from '../sim/types';
 import type { DoorDef, EdgeKind, LevelLayout, LightDef, PropDef, Side, SignDef } from './layout';
 
 // ───────────────────────────── floors.json types ─────────────────────────────
 
 export type SignStyle = SignDef['style'];
-export type PropAt = 'wall' | 'attach' | 'floor';
+export type PropAt = 'wall' | 'attach' | 'floor' | 'basin';
 
 export interface PropRule {
   kind: string;
@@ -33,6 +33,8 @@ export interface PropRule {
   spread?: number;
   /** try the listed sides in order (default: random order) */
   ordered?: boolean;
+  /** dressing left out of the layout when the round's monster is this kind (generateLevel opts.monster) */
+  unlessMonster?: string;
 }
 export interface LightRule {
   fixture: string;
@@ -65,19 +67,88 @@ export interface TemplateDef {
   shape: 'guest' | 'box' | 'hall' | 'alcove' | 'through' | 'corridor' | 'porch';
   zone: string;
   tagZones?: Record<string, string>;
-  door?: { kind: DoorDef['kind']; open?: number; locked?: number };
+  /** locked = chance the main door is locked; lockable = locked with params.lockedServiceChance (service rooms) */
+  door?: { kind: DoorDef['kind']; open?: number; locked?: number; lockable?: boolean };
+  /** the main door is in the wall shared with the start hall (the frame's front faces it) */
+  doorToStart?: boolean;
+  /** an arch through the side wall shared with the start hall */
+  archToStart?: boolean;
+  /** exterior walls may get windows (default: hall and through rooms only) */
+  windows?: boolean;
+  /** furnishing order (lower first; default: after the service rooms, before the guest rooms) */
+  rank?: number;
+  /** hall: the door the players arrived through (locked behind them; the spawn faces away from it) */
+  entrance?: { kind: DoorDef['kind'] };
+  /** door ids (default door:<room id> and door:<room id>:entrance) */
+  ids?: { main?: string; entrance?: string };
+  /** the walls this room shares with the corridor are shop windows (glass on both faces) */
+  shopWindows?: boolean;
+  /** through rooms: an inner rectangle of cells tagged 'basin' (the rest 'deck'), inset [along, across] cells */
+  basin?: { inset: [number, number] };
   props: PropRule[];
   lights: LightRule[];
   signs: SignRule[];
   anomalies?: Record<string, string>;
 }
 export interface LightStateRule { working: number; flicker: number; minLit?: number }
-export interface ZoneDef { floor: string; wall: string; ceiling: string; circulation?: boolean; hideExempt?: string; lights?: LightStateRule }
+export interface ZoneDef {
+  floor: string; wall: string; ceiling: string; circulation?: boolean; hideExempt?: string; lights?: LightStateRule;
+  /** pool basin cells: not walkable (raster void, barrier collider), drawn with KIT_pool_basin / KIT_pool_side */
+  basin?: boolean;
+  /** kit piece per edge kind for openings that touch this zone (the stairwell door KIT_wall_stairs), 'leaf' = door leaf */
+  pieces?: Partial<Record<EdgeKind | 'leaf', string>>;
+}
 export interface FixtureDef {
   prop: string | null; light: LightDef['kind']; color: string; intensity: number; range: number;
   emissiveMat?: string; always?: boolean; size?: number[];
+  /** exit sign: the sign panel [w, h] drawn on the light box face (larger than the box so the lettering reads) */
+  panel?: number[];
+  /** exit sign with a direction arrow: its panel [w, h] (wider: the arrow has its own square beside the words) */
+  panelArrow?: number[];
 }
 export interface SpawnRule { zones: Record<string, number> }
+/** One band of the 'bands' plan: fixed blocks (template, width range) and a filler for the rest. */
+export interface BandSpec {
+  blocks?: Array<{ tpl: string; w: [number, number] }>;
+  fill: { tpl: string[]; w: [number, number] };
+}
+/** The 'bands' generator: a corridor ring (north + south corridors, west + east arms) around a core, rooms in four
+ *  bands outside it, the start hall in the south band, the exit at a far end of the north corridor. */
+export interface BandPlan {
+  width: [number, number];
+  bandDepth: number;
+  coreDepth: number;
+  margin: number;
+  north: BandSpec;
+  west: BandSpec;
+  east: BandSpec;
+  /** hall = the start room; porch = template of the 1-cell room behind its entrance (none behind elevators) */
+  south: BandSpec & { hall: { tpl: string; w: [number, number]; protrude: [number, number]; porch?: string } };
+  core: {
+    through: Array<{ tpl: string; w: [number, number] }>;
+    crossChance: number;
+    blocks: string[];
+    fill: string[];
+    minSplitWidth: number;
+  };
+  /** porch template outside the exit door */
+  exitPorch: string;
+}
+/** Where the exit's 'panel' is: a named prop of a template (fuse panel, generator, the reception bell) or a prop put
+ *  on the corridor wall beside the exit door (card reader). interact = local point when props.json has none. */
+export interface PanelSpec {
+  kind: 'fuse_panel' | 'card_reader' | 'generator' | 'bell';
+  template?: string;
+  prop: string;
+  at?: 'exit';
+  interact?: number[];
+}
+export interface ObjectiveItemsSpec {
+  /** item kinds and how many of each (default: params.fuses.count fuses) */
+  kinds?: Array<{ item: ItemKind; count: number }>;
+  /** only these rooms (guest room numbers or room ids) */
+  rooms?: string[];
+}
 export interface FloorParams {
   buildingWidth: [number, number];
   bandDepth: number;
@@ -111,13 +182,27 @@ export interface FloorParams {
   patrolSpacingM: number;
   anomalyCornerM: number;
   selfCheck: { exitFactor: number; exitSlackM: number; hideSlackM: number; coverSlackM: number };
-  fuses: SpawnRule & { count: number; minFromSpawnM: number; minFromPanelM: number; surfaceChance: number; openRoom: boolean; spacingSlackM: number; spacingTries: number; spacingRelax: number };
+  fuses: SpawnRule & ObjectiveItemsSpec & { count: number; minFromSpawnM: number; minFromPanelM: number; surfaceChance: number; openRoom: boolean; spacingSlackM: number; spacingTries: number; spacingRelax: number };
   batteries: SpawnRule & { count: [number, number]; minSpacingM: number; surfaceChance: number };
   notes: SpawnRule & { count: [number, number]; minSpacingM: number; pool?: string[] };
   anomalies: Record<string, { count: [number, number]; camcorderOnly: boolean } | string>;
   spawn: { players: number; spacing: number; fromEntranceM: number };
   /** deterministic re-rolls when the generator's own fairness check misses */
   generatorAttempts?: number;
+  /** 'bands' generator layout */
+  plan?: BandPlan;
+  /** the exit's target (default: the electrical room's fuse panel) */
+  panel?: PanelSpec;
+  /** guest room numbers that are never locked */
+  neverLocked?: string[];
+  /** guest room numbers whose bed is made up from the start (view) */
+  madeUp?: string[];
+  /** false: no windows in the building's outer walls (the basement); porches keep theirs */
+  exteriorWindows?: boolean;
+  /** hide props the coverage repair may add (corridor / other rooms) */
+  coverKinds?: { corridor: string[]; room: string[] };
+  /** extra monster spawn candidates (shotTargets kind 'monster_spawn'): far from the players, spread apart */
+  monsterSpawns?: { count: number; minFromSpawnM: number; spacingM: number };
 }
 export interface FloorDef {
   nameKey: string;
@@ -125,18 +210,29 @@ export interface FloorDef {
   available: boolean;
   generator: string | null;
   fallback?: FloorId;
+  /** inherit zones, templates and params from this floor (own entries win; params merge per key, arrays replace) */
+  extends?: FloorId;
   roomNumberBase?: number;
   params?: FloorParams;
   zones?: Record<string, ZoneDef>;
   templates?: Record<string, TemplateDef>;
   notes?: string;
+  /** fixed ambient light of this floor (default view.ambient) */
+  ambient?: { color: string; intensity: number };
 }
 export interface SurfaceDef { y: number | 'top'; offset: number[]; area: number[] }
-export interface SignStyleDef { bg: string; fg: string; border: string; font: 'serif' | 'sans' | 'mono'; weight: number; age: number; glow: boolean }
+/** arrows: a leading / trailing arrow character of the text is drawn large at that end (exit signs). Lettering:
+ *  borderFrac = border width / the shorter panel side (default 0.06), padFrac = text inset in border widths (2.2),
+ *  lineGap = line pitch / font size (1.18), arrowFrac = the arrow's square / panel height (1), tracking = letter
+ *  spacing / font size (0). */
+export interface SignStyleDef {
+  bg: string; fg: string; border: string; font: 'serif' | 'sans' | 'mono'; weight: number; age: number; glow: boolean; arrows?: boolean;
+  borderFrac?: number; padFrac?: number; lineGap?: number; arrowFrac?: number; tracking?: number;
+}
 export interface FlickerDef { flickerHz: number; flickerDuty: number; burstS: number[]; calmS: number[]; dyingHz: number; dyingMin: number; deadEmissive: number }
 export interface FloorsFile {
   order: FloorId[];
-  nav: { res: number; inflate: number; bandMin: number; bandMax: number };
+  nav: { res: number; inflate: number; bandMin: number; bandMax: number; basinBarrierTop: number };
   kitExtra: { doorT: number; archW: number; archH: number; elevatorW: number; propGap: number };
   kitSlots: Record<string, string>;
   floorSteps: Record<string, string>;
@@ -159,11 +255,40 @@ export interface ResolvedFloor {
   def: FloorDef & { params: FloorParams; zones: Record<string, ZoneDef>; templates: Record<string, TemplateDef> };
 }
 
+/** Recursive merge for floors.json 'extends': objects merge per key, everything else (arrays included) replaces. */
+function mergeDeep<T>(base: T, over: unknown): T {
+  if (over === undefined) return base;
+  if (!base || typeof base !== 'object' || Array.isArray(base) || !over || typeof over !== 'object' || Array.isArray(over)) return over as T;
+  const out: Record<string, unknown> = { ...(base as Record<string, unknown>) };
+  for (const k of Object.keys(over as Record<string, unknown>)) out[k] = mergeDeep(out[k], (over as Record<string, unknown>)[k]);
+  return out as T;
+}
+
+const EXTENDED = new Map<string, FloorDef>();
+/** A floor's definition with its 'extends' chain applied (cached). */
+function floorDef(id: string, depth = 0): FloorDef | undefined {
+  const d = FLOORS.floors[id];
+  if (!d || !d.extends) return d;
+  if (depth > 6) throw new Error(`floors.json: extends loop at ${id}`);
+  let m = EXTENDED.get(id);
+  if (m) return m;
+  const base = floorDef(d.extends, depth + 1);
+  if (!base) throw new Error(`floors.json: floor ${id} extends unknown floor ${d.extends}`);
+  m = {
+    ...base, ...d,
+    params: mergeDeep(base.params, d.params),
+    zones: { ...(base.zones ?? {}), ...(d.zones ?? {}) },
+    templates: { ...(base.templates ?? {}), ...(d.templates ?? {}) },
+  };
+  EXTENDED.set(id, m);
+  return m;
+}
+
 /** The floor definition used to build `id` (stub floors fall back to a built one, see floors.json). */
 export function resolveFloor(id: FloorId): ResolvedFloor {
   let src: FloorId = id;
   for (let guard = 0; guard < 8; guard++) {
-    const d = FLOORS.floors[src];
+    const d = floorDef(src);
     if (!d) throw new Error(`floors.json: unknown floor ${src}`);
     if (d.generator && d.params && d.zones && d.templates) return { id, source: src, def: d as ResolvedFloor['def'] };
     if (!d.fallback) throw new Error(`floors.json: floor ${src} has no generator and no fallback`);
@@ -173,6 +298,12 @@ export function resolveFloor(id: FloorId): ResolvedFloor {
 }
 
 export function parseColor(hex: string): number { return parseInt(hex.replace('#', ''), 16) >>> 0; }
+
+/** Zone ids (any floor) whose cells are a pool basin: raster void, barrier collider, basin kit pieces. */
+export const BASIN_ZONES: ReadonlySet<string> = new Set(
+  Object.values(FLOORS.floors).flatMap((f) => Object.entries(f.zones ?? {}).filter(([k, z]) => !k.startsWith('_') && z.basin).map(([k]) => k)),
+);
+export function isBasinZone(zone: string): boolean { return BASIN_ZONES.has(zone); }
 
 // ───────────────────────────── kit constants ─────────────────────────────
 
@@ -194,6 +325,9 @@ export const DOOR_T = kitNum('doorT');
 export const ARCH_W = kitNum('archW');
 export const ARCH_H = kitNum('archH');
 export const ELEVATOR_W = kitNum('elevatorW');
+/** pool basin depth and water surface (kit.json poolDepth / poolWaterY: the basin is below y = 0 on purpose) */
+export const POOL_DEPTH = kitNum('poolDepth');
+export const POOL_WATER_Y = kitNum('poolWaterY');
 export const NAV = FLOORS.nav;
 
 // ───────────────────────────── sides, edges ─────────────────────────────
@@ -267,7 +401,7 @@ export interface SolidBox {
   cx: number; cy: number; cz: number;
   hx: number; hy: number; hz: number;
   yaw: number;
-  tag: 'wall' | 'pillar' | 'prop' | 'door';
+  tag: 'wall' | 'pillar' | 'prop' | 'door' | 'barrier';
   ref: string;
 }
 
@@ -350,6 +484,20 @@ export function architectureBoxes(layout: LevelLayout): SolidBox[] {
     }
   }
   for (const [vx, vz] of pillarVertices(layout)) out.push(pillarBox(vx, vz));
+  return out;
+}
+
+/** Pool basins: one box over every basin cell, from the basin floor up to nav.basinBarrierTop. They stop bodies
+ *  (capsules, prop placement) but not sight: collision keeps them out of its ray BVH; the walk raster marks basin
+ *  cells void. */
+export function basinBarrierBoxes(layout: Pick<LevelLayout, 'cells'>): SolidBox[] {
+  const out: SolidBox[] = [];
+  const bottom = -POOL_DEPTH;
+  const top = NAV.basinBarrierTop;
+  for (const c of layout.cells) {
+    if (!BASIN_ZONES.has(c.zone)) continue;
+    out.push({ cx: (c.cx + 0.5) * CELL, cy: (bottom + top) / 2, cz: (c.cz + 0.5) * CELL, hx: CELL / 2, hy: (top - bottom) / 2, hz: CELL / 2, yaw: 0, tag: 'barrier', ref: `basin:${c.cx}:${c.cz}` });
+  }
   return out;
 }
 
@@ -507,8 +655,12 @@ export class Raster {
   }
   centre(i: number): { x: number; z: number } { return { x: this.cx(i % this.nx), z: this.cz(Math.floor(i / this.nx)) }; }
 
+  /** void cells and pool basins are never walkable */
   markVoid(layout: Pick<LevelLayout, 'cells'>): void {
-    for (let i = 0; i < this.voids.length; i++) this.voids[i] = layout.cells[this.cellOf[i]].zone === 'void' ? 1 : 0;
+    for (let i = 0; i < this.voids.length; i++) {
+      const z = layout.cells[this.cellOf[i]].zone;
+      this.voids[i] = z === 'void' || BASIN_ZONES.has(z) ? 1 : 0;
+    }
   }
 
   inBand(b: SolidBox): boolean { return b.cy + b.hy > NAV.bandMin && b.cy - b.hy < NAV.bandMax; }
@@ -562,6 +714,7 @@ export function layoutRaster(layout: LevelLayout, opts: { res?: number; inflate?
   const r = new Raster(layout.w, layout.h, opts);
   r.markVoid(layout);
   for (const b of architectureBoxes(layout)) r.stamp(b);
+  for (const b of basinBarrierBoxes(layout)) r.stamp(b);
   for (const p of layout.props) for (const b of propBoxes(p)) r.stamp(b);
   stampGates(r, layout);
   return r;

@@ -6,30 +6,83 @@
 import type { LevelLayout } from '../level/layout';
 import type { ICollisionWorld, INavGrid } from '../level/api';
 import type { Rng } from '../core/rng';
-import type { EntityId, ExitKind, ItemKind, MonsterKind, ObjectiveState, PlayerId, ShotKind, Vec3 } from './types';
-import { CAMCORDER, DIRECTOR, KIT, OBJECTIVES, TUNING } from './params';
+import type { EntityId, ExitKind, FloorId, ItemKind, MonsterKind, ObjectiveState, PlayerId, ShotKind, Vec3 } from './types';
+import { CAMCORDER, DIRECTOR, KIT, OBJECTIVES, RULES, TUNING, monsterConfig } from './params';
 import { dist2, sortedKeys, withY } from './geom';
 import { losSlack } from './camview';
 
-export type ShotTargetKind = 'monster' | 'room' | 'elevator' | 'bell' | 'anomaly' | 'zone';
+export type ShotTargetKind = 'monster' | 'monster_moving' | 'room' | 'elevator' | 'bell' | 'anomaly' | 'zone';
 export interface ShotTarget { kind: ShotTargetKind; id: string | null; pos: Vec3 | null; room: string | null; zone: string | null; label: string | null }
-/** What the target finders may look at: the layout with the nav/collision in their START door states. */
-export interface FinderCtx { layout: LevelLayout; nav: INavGrid; collision: ICollisionWorld }
+/** What the target finders may look at: the layout with the nav/collision in their START door states. The round's
+ *  floor and monster pick the pool (objectives.json floors) and the shots the monster allows (monsterFilter). */
+export interface FinderCtx { layout: LevelLayout; nav: INavGrid; collision: ICollisionWorld; floor?: FloorId; monster?: MonsterKind }
 
-interface ExitCfg { weight: number; itemKind: string; required: number; spare: number; panelKind: string; textKey: string }
-interface ShotCfg { weight: number; target: string; params: Record<string, number[]>; textKey: string; perMonster: boolean; roomVariant?: boolean }
+export interface ExitItemCfg { kind: string; count: number; spare: number }
+export interface ExitCfg {
+  weight: number; items: ExitItemCfg[]; panelKind: string; textKey: string;
+  /** The exit's target is a prop of this kind (the finale's reception bell), not layout.panel. */
+  targetProp?: string;
+  /** Completing this exit ends the round (outcome finale_complete). */
+  finale?: boolean;
+  /** Once one of its items is picked up the monster hunts relentlessly. */
+  relentlessAfterPickup?: boolean;
+}
+export interface ShotCfg {
+  weight: number; target: string; params: Record<string, number[]>; textKey: string; perMonster: boolean; roomVariant?: boolean;
+  /** The round's monster must match: brain names and/or visibleTo values (monsters.json). */
+  monsterFilter?: { brain?: string[]; visibleTo?: string[] };
+  /** Zone shots: only rooms of these zones; zoneVariant: the text key gets '.<zone>'. */
+  zones?: string[]; zoneVariant?: boolean;
+}
+interface FloorPool { exits: Record<string, number>; shots: Record<string, number>; rooms?: Record<string, string[]> }
 
 export const EXIT_CFG = OBJECTIVES.exits as unknown as Record<string, ExitCfg>;
 export const SHOT_CFG = OBJECTIVES.shots as unknown as Record<string, ShotCfg>;
+export const FLOOR_POOLS = OBJECTIVES.floors as unknown as Partial<Record<FloorId, FloorPool>>;
 
 export interface ObjectiveRuntime {
   state: ObjectiveState;
-  realItems: EntityId[]; // spawned items of the exit kind (the rest of the candidates are hidden as used)
+  realItems: EntityId[]; // spawned items of the exit kinds (the rest of the candidates are hidden as used)
+  /** What the exit target takes: item kind -> how many (the sum is state.exit.required). */
+  needs: Record<string, number>;
+  /** Delivered so far, per item kind. */
+  delivered: Record<string, number>;
+  finale: boolean;
+  relentlessAfterPickup: boolean;
   target: ShotTarget;
   holdS: number; // seconds of footage needed
   distM: number | null; // max distance (monster_close / anomaly)
   hold: Record<PlayerId, number>;
   activeUntil: number; // elevator/bell: time until which the target is "moving/ringing" (set by the director)
+}
+
+/** Does the round's monster allow this shot (objectives.json shots.<k>.monsterFilter)? */
+export function shotAllowedFor(k: string, monster: MonsterKind | undefined): boolean {
+  const f = SHOT_CFG[k]?.monsterFilter;
+  if (!f || !monster) return true;
+  const m = monsterConfig(monster);
+  if (f.brain && !f.brain.includes(m.brain)) return false;
+  if (f.visibleTo && !f.visibleTo.includes(m.visibleTo)) return false;
+  return true;
+}
+
+/** Exit target entity: a prop of targetProp kind, else the layout's panel. null when the layout lacks it. */
+export function exitTargetOf(layout: LevelLayout, k: string): { id: EntityId; pos: Vec3 } | null {
+  const c = EXIT_CFG[k];
+  if (!c) return null;
+  if (c.targetProp) {
+    const st = layout.shotTargets.find((s) => s.kind === c.targetProp);
+    const prop = (st && layout.props.find((q) => q.id === st.id)) ?? layout.props.find((q) => q.kind === c.targetProp);
+    return prop ? { id: prop.id, pos: prop.pos } : null;
+  }
+  return layout.panel.kind === c.panelKind ? { id: layout.panel.id, pos: layout.panel.pos } : null;
+}
+
+/** Can this layout run the exit kind: its target exists and every listed item kind has at least 'count' spawns. */
+export function exitEligible(layout: LevelLayout, k: string): boolean {
+  const c = EXIT_CFG[k];
+  if (!c || !exitTargetOf(layout, k)) return false;
+  return c.items.every((it) => layout.items.filter((i) => i.kind === it.kind).length >= it.count);
 }
 
 const E = OBJECTIVES.shotEval;
@@ -104,6 +157,7 @@ const positional = (ctx: FinderCtx, t: ShotTarget): boolean => !!t.pos && filmPo
 /** Target finders, one per objectives.json shot 'target'. A table, not an if-chain. */
 const FINDERS: Record<string, (ctx: FinderCtx) => ShotTarget[]> = {
   monster: () => [{ kind: 'monster', id: null, pos: null, room: null, zone: null, label: null }],
+  monster_moving: () => [{ kind: 'monster_moving', id: null, pos: null, room: null, zone: null, label: null }],
   room: (ctx) => {
     const start = spawnRoom(ctx);
     const out: ShotTarget[] = [];
@@ -160,8 +214,15 @@ const FINDERS: Record<string, (ctx: FinderCtx) => ShotTarget[]> = {
     return out;
   },
   zone: (ctx) => {
+    // a walkable point inside the room, reachable from the spawn (a pool hall's centre is the basin: nobody stands there)
     const start = spawnRoom(ctx);
-    return ctx.layout.rooms.filter((r) => r.id !== start && r.zone !== 'corridor').map((r) => ({ kind: 'zone' as const, id: r.id, pos: roomCentre(ctx.layout, r.id), room: r.id, zone: r.zone, label: r.number ?? null }));
+    const out: ShotTarget[] = [];
+    for (const r of ctx.layout.rooms) {
+      if (r.id === start || r.zone === 'corridor') continue;
+      const pos = roomPoint(ctx, r.id);
+      if (pos && reachable(ctx, pos, false)) out.push({ kind: 'zone', id: r.id, pos, room: r.id, zone: r.zone, label: r.number ?? null });
+    }
+    return out;
   },
 };
 
@@ -176,7 +237,7 @@ export function findShotTargets(kind: string, ctx: FinderCtx): ShotTarget[] {
   const hit = m.get(kind);
   if (hit) return hit;
   const f = FINDERS[kind];
-  const out = f ? f(ctx).filter((t) => t.kind === 'monster' || t.pos !== null) : [];
+  const out = f ? f(ctx).filter((t) => t.kind === 'monster' || t.kind === 'monster_moving' || t.pos !== null) : [];
   m.set(kind, out);
   return out;
 }
@@ -189,30 +250,96 @@ function roll(rng: Rng, name: string, r: number[] | undefined): number | null {
   return Math.round(v / step) * step;
 }
 
+/**
+ * Where a player can stand to pick up an item: a walkable point within interact range (XZ), with line of sight from
+ * eye height to just above the item (rules.itemLosLiftM, items lie on furniture) and reachable from the spawn with the
+ * start door states. The nearest walkable cell is not enough: it can be across the wall from the item. Cached.
+ */
+export function interactPoint(ctx: FinderCtx, pos: Vec3): Vec3 | null {
+  let m = ipCache.get(ctx.layout);
+  if (!m) { m = new Map(); ipCache.set(ctx.layout, m); }
+  const key = `${pos.x.toFixed(3)},${pos.y.toFixed(3)},${pos.z.toFixed(3)}`;
+  if (m.has(key)) return m.get(key)!;
+  // the coarse grid first; an item wedged between furniture (a nightstand behind the bed) may have its only standable
+  // points between the coarse samples: then the fine grid (shotEval.interactFineSampleM)
+  const out = interactSearch(ctx, pos, E.filmSampleM) ?? interactSearch(ctx, pos, E.interactFineSampleM);
+  m.set(key, out);
+  return out;
+}
+
+function interactSearch(ctx: FinderCtx, pos: Vec3, step: number): Vec3 | null {
+  const R = TUNING.player.interactRange;
+  const target = withY(pos, Math.max(pos.y + RULES.itemLosLiftM, RULES.interactTargetMinY));
+  const cands: Array<{ p: Vec3; d: number }> = [];
+  for (let dx = -R; dx <= R + 1e-9; dx += step) {
+    for (let dz = -R; dz <= R + 1e-9; dz += step) {
+      const d = Math.hypot(dx, dz);
+      if (d > R) continue;
+      const p = { x: pos.x + dx, y: 0, z: pos.z + dz };
+      if (!ctx.nav.isWalkable(p)) continue;
+      if (!losSlack(ctx.collision, withY(p, TUNING.player.eyeStand), target, RULES.interactLosSlackM)) continue;
+      cands.push({ p, d });
+    }
+  }
+  cands.sort((a, b) => a.d - b.d || a.p.x - b.p.x || a.p.z - b.p.z);
+  for (const c of cands.slice(0, E.filmPathTries)) if (reachable(ctx, c.p, false)) return c.p;
+  return null;
+}
+const ipCache = new WeakMap<LevelLayout, Map<string, Vec3 | null>>();
+
+/** An item spawn the players can reach and pick up (interactPoint exists). */
+function itemReachable(ctx: FinderCtx, id: EntityId): boolean {
+  const it = ctx.layout.items.find((i) => i.id === id);
+  return !!it && interactPoint(ctx, it.pos) !== null;
+}
+
+/** Weight of a kind in the round's floor pool (objectives.json floors.<floor>), else its base weight. */
+function poolWeight(kind: 'exits' | 'shots', k: string, floor: FloorId | undefined): number {
+  const pool = floor ? FLOOR_POOLS[floor] : undefined;
+  if (pool) return pool[kind][k] ?? 0;
+  return kind === 'exits' ? EXIT_CFG[k]?.weight ?? 0 : SHOT_CFG[k]?.weight ?? 0;
+}
+
 export function chooseObjective(ctx: FinderCtx, rng: Rng): ObjectiveRuntime {
   const { layout } = ctx;
-  // Exit: kinds whose panel the layout has and whose items it offers.
+  // Exit: kinds of the floor's pool the layout can run (target + items), by pool weight.
   const exitKinds = sortedKeys(EXIT_CFG);
-  const eligible = exitKinds.filter((k) => EXIT_CFG[k].weight > 0 && EXIT_CFG[k].panelKind === layout.panel.kind
-    && layout.items.some((i) => i.kind === EXIT_CFG[k].itemKind));
-  const exitKind = (eligible.length ? rng.weighted(eligible, (k) => EXIT_CFG[k].weight)
-    : exitKinds.find((k) => EXIT_CFG[k].panelKind === layout.panel.kind) ?? exitKinds[0]) as ExitKind;
+  const eligible = exitKinds.filter((k) => poolWeight('exits', k, ctx.floor) > 0 && exitEligible(layout, k));
+  const fallback = exitKinds.filter((k) => EXIT_CFG[k].weight > 0 && exitEligible(layout, k));
+  const exitKind = (eligible.length ? rng.weighted(eligible, (k) => poolWeight('exits', k, ctx.floor))
+    : fallback.length ? rng.weighted(fallback, (k) => EXIT_CFG[k].weight)
+    : exitKinds.find((k) => exitTargetOf(layout, k) && !EXIT_CFG[k].targetProp) ?? exitKinds[0]) as ExitKind;
   const ex = EXIT_CFG[exitKind];
-  const candidates = layout.items.filter((i) => i.kind === ex.itemKind).map((i) => i.id).sort();
-  rng.shuffle(candidates);
-  const realItems = candidates.slice(0, ex.required + ex.spare).sort();
-  const required = Math.min(ex.required, realItems.length);
+  const realItems: EntityId[] = [];
+  const needs: Record<string, number> = {};
+  for (const it of ex.items) {
+    const candidates = layout.items.filter((i) => i.kind === it.kind).map((i) => i.id).sort();
+    rng.shuffle(candidates);
+    // items the players can walk to from the spawn come first (one behind a door locked at start is no objective)
+    const ok = new Set(candidates.filter((id) => itemReachable(ctx, id)));
+    const real = [...candidates.filter((id) => ok.has(id)), ...candidates.filter((id) => !ok.has(id))].slice(0, it.count + it.spare);
+    realItems.push(...real);
+    needs[it.kind] = Math.min(it.count, real.length);
+  }
+  realItems.sort();
+  let required = 0;
+  for (const k of Object.keys(needs).sort()) required += needs[k];
+  const target0 = exitTargetOf(layout, exitKind) ?? { id: layout.panel.id, pos: layout.panel.pos };
 
-  // Shot: kinds with weight > 0 and at least one achievable target in this layout.
+  // Shot: kinds of the floor's pool the monster allows, with at least one achievable target in this layout.
   const shotKinds = sortedKeys(SHOT_CFG);
+  const pool = ctx.floor ? FLOOR_POOLS[ctx.floor] : undefined;
   const options: Array<{ kind: string; targets: ShotTarget[] }> = [];
   for (const k of shotKinds) {
     const c = SHOT_CFG[k];
-    if (!FINDERS[c.target] || c.weight <= 0) continue;
-    const targets = findShotTargets(c.target, ctx);
+    if (!FINDERS[c.target] || poolWeight('shots', k, ctx.floor) <= 0 || !shotAllowedFor(k, ctx.monster)) continue;
+    let targets = findShotTargets(c.target, ctx);
+    if (c.zones) targets = targets.filter((t) => t.zone !== null && c.zones!.includes(t.zone));
+    const prefer = pool?.rooms?.[k];
+    if (prefer) { const pref = targets.filter((t) => t.label !== null && prefer.includes(t.label)); if (pref.length) targets = pref; }
     if (targets.length) options.push({ kind: k, targets });
   }
-  const pick = options.length ? rng.weighted(options, (o) => SHOT_CFG[o.kind].weight) : { kind: 'monster_close', targets: FINDERS.monster(ctx) };
+  const pick = options.length ? rng.weighted(options, (o) => poolWeight('shots', o.kind, ctx.floor)) : { kind: 'monster_close', targets: FINDERS.monster(ctx) };
   const shotKind = pick.kind as ShotKind;
   const sc = SHOT_CFG[shotKind];
   const target = rng.pick(pick.targets);
@@ -226,12 +353,17 @@ export function chooseObjective(ctx: FinderCtx, rng: Rng): ObjectiveRuntime {
 
   const state: ObjectiveState = {
     exit: {
-      kind: exitKind, itemKind: ex.itemKind as ItemKind, required, inserted: 0,
-      targetId: layout.panel.id, open: required === 0,
+      kind: exitKind, itemKind: ex.items[0].kind as ItemKind, required, inserted: 0,
+      targetId: target0.id, open: required === 0 && !ex.finale,
     },
     shot: { kind: shotKind, params, progress: 0, done: false, by: null },
   };
-  return { state, realItems, target, holdS: seconds, distM, hold: {}, activeUntil: -Infinity };
+  const delivered: Record<string, number> = {};
+  for (const k of Object.keys(needs)) delivered[k] = 0;
+  return {
+    state, realItems, needs, delivered, finale: !!ex.finale, relentlessAfterPickup: !!ex.relentlessAfterPickup,
+    target, holdS: seconds, distM, hold: {}, activeUntil: -Infinity,
+  };
 }
 
 /** Display form of a param: whole numbers as they are, fractions with the text decimal separator ("3,5"). */
@@ -248,6 +380,7 @@ export function objectiveText(s: ObjectiveState, monster: MonsterKind): { exit: 
   let shotKey = sc.textKey;
   if (sc.perMonster) shotKey += `.${monster}`;
   if (sc.roomVariant && s.shot.params.room !== undefined) shotKey += '.room';
+  if (sc.zoneVariant && typeof s.shot.params.zone === 'string') shotKey += `.${s.shot.params.zone}`;
   if (s.shot.done) shotKey = 'obj.shot.done';
   const params: Record<string, string | number> = {};
   for (const k of Object.keys(s.shot.params).sort()) params[k] = displayParam(s.shot.params[k]);

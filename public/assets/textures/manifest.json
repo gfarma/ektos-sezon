@@ -31,7 +31,8 @@
     "frame_door",
     "trim_wood",
     "wood_dark",
-    "wood_frame"
+    "wood_frame",
+    "wood_lacquer_black"
    ],
    "meanColor": "#5d2a18",
    "files": {
@@ -104,7 +105,7 @@
    }
   },
   "ceiling_tiles": {
-   "hash": "d01cac3df6281585",
+   "hash": "753ac3fa57639a58",
    "site": "ambientcg",
    "id": "OfficeCeiling001",
    "page": "https://ambientcg.com/a/OfficeCeiling001",
@@ -115,12 +116,12 @@
    ],
    "meanColor": "#efeeec",
    "files": {
-    "color.ktx2": 91039,
-    "normal.ktx2": 1206610,
-    "orm.ktx2": 218729,
-    "color_512.ktx2": 32944,
-    "normal_512.ktx2": 281502,
-    "orm_512.ktx2": 71030
+    "color.ktx2": 77801,
+    "normal.ktx2": 1101555,
+    "orm.ktx2": 211681,
+    "color_512.ktx2": 28117,
+    "normal_512.ktx2": 260904,
+    "orm_512.ktx2": 69736
    }
   },
   "ceramic": {
@@ -424,7 +425,7 @@
    }
   },
   "paint_service": {
-   "hash": "862c18bfc7567bfd",
+   "hash": "2c845ff9d12f8edc",
    "site": "polyhaven",
    "id": "painted_plaster_wall",
    "page": "https://polyhaven.com/a/painted_plaster_wall",
@@ -433,12 +434,12 @@
    "materials": [
     "paint_service"
    ],
-   "meanColor": "#a5a19f",
+   "meanColor": "#a5a1a0",
    "files": {
     "color.ktx2": 199315,
     "normal.ktx2": 1101803,
     "orm.ktx2": 140144,
-    "color_512.ktx2": 64855,
+    "color_512.ktx2": 64886,
     "normal_512.ktx2": 227881,
     "orm_512.ktx2": 29294
    }
@@ -485,7 +486,7 @@
    }
   },
   "plaster_ceiling": {
-   "hash": "0b2feb7c0a51f68e",
+   "hash": "bc5e8d3f111d354f",
    "site": "ambientcg",
    "id": "Plaster001",
    "page": "https://ambientcg.com/a/Plaster001",
@@ -496,10 +497,10 @@
    ],
    "meanColor": "#d3cfcb",
    "files": {
-    "color.ktx2": 187891,
+    "color.ktx2": 188314,
     "normal.ktx2": 1314993,
     "orm.ktx2": 110579,
-    "color_512.ktx2": 60499,
+    "color_512.ktx2": 60450,
     "normal_512.ktx2": 314092,
     "orm_512.ktx2": 39861
    }
@@ -685,6 +686,222 @@
     "color_512.ktx2": 49815,
     "normal_512.ktx2": 139237,
     "orm_512.ktx2": 30764
+   }
+  },
+  "carpet_suite": {
+   "hash": "bfac3394f315f8ec",
+   "site": "ambientcg",
+   "id": "Carpet008",
+   "page": "https://ambientcg.com/a/Carpet008",
+   "author": "Lennart Demes (ambientCG)",
+   "date": "2026-12-13",
+   "materials": [
+    "carpet_suite"
+   ],
+   "meanColor": "#384627",
+   "files": {
+    "color.ktx2": 238715,
+    "normal.ktx2": 1351419,
+    "orm.ktx2": 242671,
+    "color_512.ktx2": 78516,
+    "normal_512.ktx2": 328983,
+    "orm_512.ktx2": 78800
+   }
+  },
+  "concrete_wet": {
+   "hash": "9d61c9c3923932ca",
+   "site": "polyhaven",
+   "id": "garage_floor",
+   "page": "https://polyhaven.com/a/garage_floor",
+   "author": "Jenelle van Heerden",
+   "date": "2026-12-13",
+   "materials": [
+    "concrete_wet"
+   ],
+   "meanColor": "#756e64",
+   "files": {
+    "color.ktx2": 184860,
+    "normal.ktx2": 611168,
+    "orm.ktx2": 188174,
+    "color_512.ktx2": 63594,
+    "normal_512.ktx2": 151537,
+    "orm_512.ktx2": 65613
+   }
+  },
+  "marble_lux": {
+   "hash": "c69042e7688ab6b8",
+   "site": "ambientcg",
+   "id": "Marble020",
+   "page": "https://ambientcg.com/a/Marble020",
+   "author": "Lennart Demes (ambientCG)",
+   "date": "2026-12-13",
+   "materials": [
+    "marble_lux"
+   ],
+   "meanColor": "#b2a396",
+   "files": {
+    "color.ktx2": 197786,
+    "normal.ktx2": 449387,
+    "orm.ktx2": 35094,
+    "color_512.ktx2": 66592,
+    "normal_512.ktx2": 98771,
+    "orm_512.ktx2": 12901
+   }
+  },
+  "pool_tile": {
+   "hash": "dce22de67ba08049",
+   "site": "ambientcg",
+   "id": "Tiles020",
+   "page": "https://ambientcg.com/a/Tiles020",
+   "author": "Lennart Demes (ambientCG)",
+   "date": "2026-12-13",
+   "materials": [
+    "pool_tile"
+   ],
+   "meanColor": "#64919a",
+   "files": {
+    "color.ktx2": 180308,
+    "normal.ktx2": 514144,
+    "orm.ktx2": 166195,
+    "color_512.ktx2": 63439,
+    "normal_512.ktx2": 158593,
+    "orm_512.ktx2": 51669
+   }
+  },
+  "pool_water": {
+   "hash": "0370d04e5fb5bd62",
+   "site": "generated",
+   "id": "ripples",
+   "page": "tools/fetch_textures.mjs",
+   "author": "EKTOS SEZON (procedural, tools/fetch_textures.mjs)",
+   "date": "2026-12-13",
+   "materials": [
+    "pool_water"
+   ],
+   "meanColor": null,
+   "files": {
+    "normal.ktx2": 689333,
+    "normal_512.ktx2": 174559
+   }
+  },
+  "sauna_wood": {
+   "hash": "a5a301d4d7e9db30",
+   "site": "ambientcg",
+   "id": "Planks021",
+   "page": "https://ambientcg.com/a/Planks021",
+   "author": "Lennart Demes (ambientCG)",
+   "date": "2026-12-13",
+   "materials": [
+    "sauna_wood"
+   ],
+   "meanColor": "#c3aa74",
+   "files": {
+    "color.ktx2": 210318,
+    "normal.ktx2": 963583,
+    "orm.ktx2": 125022,
+    "color_512.ktx2": 67844,
+    "normal_512.ktx2": 198329,
+    "orm_512.ktx2": 39164
+   }
+  },
+  "steel_kitchen": {
+   "hash": "edeed7f015354eca",
+   "site": "ambientcg",
+   "id": "Metal011",
+   "page": "https://ambientcg.com/a/Metal011",
+   "author": "Lennart Demes (ambientCG)",
+   "date": "2026-12-13",
+   "materials": [
+    "steel_kitchen"
+   ],
+   "meanColor": "#9ca0a5",
+   "files": {
+    "color.ktx2": 171543,
+    "normal.ktx2": 275714,
+    "orm.ktx2": 141000,
+    "color_512.ktx2": 56276,
+    "normal_512.ktx2": 98590,
+    "orm_512.ktx2": 49252
+   }
+  },
+  "tile_kitchen": {
+   "hash": "63232418678eb3e3",
+   "site": "ambientcg",
+   "id": "Tiles053",
+   "page": "https://ambientcg.com/a/Tiles053",
+   "author": "Lennart Demes (ambientCG)",
+   "date": "2026-12-13",
+   "materials": [
+    "tile_kitchen"
+   ],
+   "meanColor": "#7a9188",
+   "files": {
+    "color.ktx2": 238737,
+    "normal.ktx2": 1234588,
+    "orm.ktx2": 182413,
+    "color_512.ktx2": 78053,
+    "normal_512.ktx2": 300320,
+    "orm_512.ktx2": 63628
+   }
+  },
+  "velvet": {
+   "hash": "c8bd40a149ea0e10",
+   "site": "polyhaven",
+   "id": "velour_velvet",
+   "page": "https://polyhaven.com/a/velour_velvet",
+   "author": "colormass, Rico Cilliers",
+   "date": "2026-12-13",
+   "materials": [
+    "velvet"
+   ],
+   "meanColor": "#ae2d47",
+   "files": {
+    "color.ktx2": 193954,
+    "normal.ktx2": 759297,
+    "orm.ktx2": 250476,
+    "color_512.ktx2": 63529,
+    "normal_512.ktx2": 226935,
+    "orm_512.ktx2": 83933
+   }
+  },
+  "wallpaper_lux": {
+   "hash": "75a2ae716443b694",
+   "site": "polyhaven",
+   "id": "floral_jacquard",
+   "page": "https://polyhaven.com/a/floral_jacquard",
+   "author": "colormass, Rico Cilliers",
+   "date": "2026-12-13",
+   "materials": [
+    "wallpaper_lux"
+   ],
+   "meanColor": "#8a7857",
+   "files": {
+    "color.ktx2": 223884,
+    "normal.ktx2": 1179830,
+    "orm.ktx2": 229362,
+    "color_512.ktx2": 72774,
+    "normal_512.ktx2": 282852,
+    "orm_512.ktx2": 74397
+   }
+  },
+  "wet_tile": {
+   "hash": "8db8627721b2f69f",
+   "site": "polyhaven",
+   "id": "floor_tiles_08",
+   "page": "https://polyhaven.com/a/floor_tiles_08",
+   "author": "Rob Tuytel",
+   "date": "2026-12-13",
+   "materials": [
+    "wet_tile"
+   ],
+   "meanColor": "#83766a",
+   "files": {
+    "color.ktx2": 198543,
+    "normal.ktx2": 578758,
+    "orm.ktx2": 103306,
+    "color_512.ktx2": 65866,
+    "normal_512.ktx2": 141297,
+    "orm_512.ktx2": 32729
    }
   }
  }

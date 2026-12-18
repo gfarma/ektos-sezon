@@ -1,6 +1,6 @@
 // Balance baseline: many random-bot rounds headless, aggregated. Used by balance.test.ts (and re-runnable as a tool).
 import { Rng } from '../../core/rng';
-import type { GameEvent, RoundOutcome } from '../types';
+import type { FloorId, GameEvent, MonsterKind, RoundOutcome } from '../types';
 import { SimCore } from '../simcore';
 import { TUNING, monsterConfig } from '../params';
 import { fixtureLevel } from './level';
@@ -14,9 +14,9 @@ export interface RoundStats {
   scares: Record<string, number>; jumpScares: number; hideChecks: number; points: number; ms: number;
 }
 
-export function runBaselineRound(seed: number, players: number, level?: () => SimLevel): RoundStats {
+export function runBaselineRound(seed: number, players: number, level?: () => SimLevel, o: { monster?: MonsterKind; floor?: FloorId } = {}): RoundStats {
   const t0 = performance.now();
-  const sim = new SimCore({ start: makeStart({ seed, players }), host: memoryHost(), level: (level ?? fixtureLevel)() });
+  const sim = new SimCore({ start: makeStart({ seed, players, monster: o.monster, floor: o.floor }), host: memoryHost(), level: (level ?? fixtureLevel)() });
   const bots: Record<string, Bot> = {};
   for (let i = 1; i <= players; i++) bots[`p${i}`] = new RandomBot(new Rng(seed * 97 + i));
   const th = monsterConfig(sim.start.monster).senses.stalkThreshold;

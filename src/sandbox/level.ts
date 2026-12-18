@@ -1,14 +1,17 @@
-// Level viewer sandbox: sandbox/level.html?seed=N[&q=low|medium|high][&cam=spawn|x,y,z,yaw,pitch][&fly=1][&pool=4]
-//   [&shadows=0|1][&precompile=0|1][&fog=game|<density>]
+// Level viewer sandbox: sandbox/level.html?seed=N[&floor=lobby|rooms|basement|pool|penthouse|finale][&monster=<kind>]
+//   [&q=low|medium|high][&cam=spawn|x,y,z,yaw,pitch][&fly=1][&pool=4][&shadows=0|1][&precompile=0|1][&fog=game|<density>]
+//   [&map=1]  (a top-down 2D map of the layout instead of the 3D view: rooms, walls, doors, props, hide spots, items)
 // Builds generateLevel + CollisionWorld + buildLevelView, a temporary flashlight with shadow, and a tiny fixed light
 // pool on the nearest working fixtures (stand-in for render/lights.ts). Walk mode collides like the player.
-// Playwright hooks on window.__LV (ready flag, setCamera, info, scare, scares, minY, walkBench).
+// Playwright hooks on window.__LV (ready flag, setCamera, info, scare, scares, minY, walkBench, hideView, hideOpen).
+// The level's fixed ambient (view.ambient()) is one AmbientLight, as render/lights adds it in the game.
 import * as THREE from 'three';
-import { QUALITY, TUNING, type QualityId } from '../core/config';
+import { PROPS, QUALITY, TUNING, type QualityId } from '../core/config';
+import { HideOverlay } from '../client/player/hiding';
 import { CollisionWorld } from '../level/collision';
 import { generateLevel } from '../level/generator';
 import { NavGrid } from '../level/navgrid';
-import type { Vec3 } from '../sim/types';
+import type { FloorId, MonsterKind, Vec3 } from '../sim/types';
 import { buildLevelView, type FixtureInfo, type LevelView } from '../level/view';
 import type { LevelLayout } from '../level/layout';
 
@@ -17,6 +20,9 @@ const seed = Number(params.get('seed') ?? 1) >>> 0;
 const qid = (params.get('q') ?? 'medium') as QualityId;
 const quality = QUALITY[qid] ?? QUALITY.medium;
 const poolN = Number(params.get('pool') ?? 4);
+const floor = (params.get('floor') ?? 'lobby') as FloorId;
+const monster = (params.get('monster') ?? undefined) as MonsterKind | undefined;
+const mapMode = params.get('map') === '1';
 
 const app = document.getElementById('app')!;
 const hud = document.getElementById('hud')!;
@@ -48,6 +54,13 @@ flash.position.set(0.15, -0.18, 0.1);
 camera.add(flash, flash.target);
 flash.target.position.set(0, -0.1, -1);
 
+// the level's fixed ambient (render/lights LightPool.setAmbient in the game)
+const ambient = new THREE.AmbientLight(0xffffff, 0);
+scene.add(ambient);
+// the hide-spot overlay the game draws in front of a hidden player's eyes (client/player/hiding.ts)
+const overlay = new HideOverlay(0);
+camera.add(overlay.mesh);
+
 // fixed pool of point lights reassigned to the nearest working fixtures
 const pool: THREE.PointLight[] = [];
 for (let i = 0; i < poolN; i++) {
@@ -69,13 +82,17 @@ const feet = new THREE.Vector3();
 
 async function load(s: number): Promise<void> {
   const t0 = performance.now();
-  layout = generateLevel('lobby', s);
+  layout = generateLevel(floor, s, { monster });
   const t1 = performance.now();
+  if (mapMode) { drawLayoutMap(layout, app); LV.genMs = t1 - t0; LV.ready = true; return; }
   collision = CollisionWorld.fromLayout(layout);
   nav = NavGrid.fromLayout(layout, collision);
   if (view) { view.dispose(); }
   view = await buildLevelView(layout, { renderer, quality, onProgress: (f) => { hud.textContent = `loading ${(f * 100).toFixed(0)}%`; } });
   scene.add(view.root);
+  const amb = view.ambient();
+  ambient.color.setHex(amb.color);
+  ambient.intensity = amb.intensity;
   fixtures = view.fixtures();
   if (params.get('precompile') !== '0') view.compile(renderer, camera, scene);
   const t2 = performance.now();
@@ -124,7 +141,7 @@ addEventListener('keydown', (e) => {
   if (e.code === 'KeyG') { fly = !fly; if (!fly) camera.position.y = TUNING.player.eyeStand; }
   if (e.code === 'KeyL') flash.visible = !flash.visible;
   if (e.code === 'KeyV') { camMode = camMode === 'eye' ? 'camcorder' : 'eye'; applyLayers(); }
-  if (e.code === 'KeyN') location.search = `?seed=${seed + 1}&q=${qid}`;
+  if (e.code === 'KeyN') location.search = `?seed=${seed + 1}&q=${qid}&floor=${floor}`;
 });
 addEventListener('keyup', (e) => keys.delete(e.code));
 
@@ -140,7 +157,7 @@ function frame(now: number): void {
   requestAnimationFrame(frame);
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
-  if (!LV.ready) return;
+  if (!LV.ready || mapMode) return;
   const speed = (keys.has('ShiftLeft') ? TUNING.player.speedRun * 2 : TUNING.player.speedWalk) * dt;
   const fx = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
   const fz = (keys.has('KeyS') ? 1 : 0) - (keys.has('KeyW') ? 1 : 0);
@@ -218,6 +235,21 @@ const LV = {
     return new Promise((resolve) => { bench = { route, seg: 0, along: 0, speed, t: 0, warm, until: warm + seconds, ms: [], calls: [], tris: [], yaw, resolve }; });
   },
   renderOnce(): void { assignPool(); view.update(0, performance.now() / 1000, camera); camera.rotation.set(pitch, yaw, 0); renderer.render(scene, camera); },
+  /** Put the camera at a hide spot's eye looking along its view yaw (+ the game's overlay for its kind, or none). */
+  hideView(id: string, withOverlay = true, dYaw = 0, dPitch = 0): { kind: string; eye: Vec3; yaw: number; prop: string } | null {
+    const h = layout.hideSpots.find((x) => x.id === id);
+    if (!h) return null;
+    fly = true;
+    camera.position.set(h.eye.x, h.eye.y, h.eye.z);
+    yaw = h.yaw + dYaw;
+    pitch = dPitch;
+    overlay.show(withOverlay ? h.kind : null);
+    overlay.fit(camera);
+    const p = layout.props.find((x) => x.id === h.propId);
+    return { kind: h.kind, eye: h.eye, yaw: h.yaw, prop: p?.kind ?? '' };
+  },
+  hideOpen(id: string, opts?: { yawDeg?: number; pitchDeg?: number; maxM?: number; n?: number }) { return view.debugHideView(id, opts); },
+  overlayOff(): void { overlay.show(null); },
 };
 (window as unknown as { __LV: typeof LV }).__LV = LV;
 
@@ -256,3 +288,106 @@ function benchStep(dt: number): void {
 }
 void load(seed);
 requestAnimationFrame(frame);
+
+// ───────────────────────────── top-down map (map=1) ─────────────────────────────
+
+/** Top-down drawing of a layout (debug / review): rooms tinted per zone with their ids, walls black, windows blue,
+ *  doors (green open, amber closed, red locked), arches, prop collision boxes, hide spots (green, eye direction),
+ *  items, the spawn (white), the monster spawn (red) and its extra candidates (orange), the panel (magenta), the exit
+ *  (bright green), patrol nodes (grey), pool basins (water blue). */
+function drawLayoutMap(L: LevelLayout, host: HTMLElement): void {
+  const px = Number(params.get('px') ?? 22); // pixels per metre
+  const C = 2.5;
+  const cv = document.createElement('canvas');
+  cv.width = Math.ceil(L.w * C * px);
+  cv.height = Math.ceil(L.h * C * px) + 28;
+  host.innerHTML = '';
+  host.appendChild(cv);
+  const g = cv.getContext('2d')!;
+  g.fillStyle = '#101010';
+  g.fillRect(0, 0, cv.width, cv.height);
+  const X = (x: number): number => x * px, Z = (z: number): number => z * px + 28;
+  const hue = (s: string): number => { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0; return h % 360; };
+  for (const c of L.cells) {
+    if (c.zone === 'void') continue;
+    const basin = c.zone === 'pool_basin';
+    g.fillStyle = basin ? '#1d5f8a' : c.zone === 'corridor' ? '#4a4a44' : `hsl(${hue(c.zone)}, 32%, 30%)`;
+    g.fillRect(X(c.cx * C), Z(c.cz * C), C * px + 0.5, C * px + 0.5);
+  }
+  const doorAt = new Map(L.doors.map((d) => [`${d.cx},${d.cz},${d.side}`, d]));
+  for (const c of L.cells) {
+    if (c.zone === 'void') continue;
+    for (let s = 0; s < 4; s++) {
+      const k = c.edges[s];
+      if (k === 'open') continue;
+      const x0 = c.cx * C, z0 = c.cz * C;
+      const seg = [[x0, z0, x0 + C, z0], [x0 + C, z0, x0 + C, z0 + C], [x0, z0 + C, x0 + C, z0 + C], [x0, z0, x0, z0 + C]][s];
+      g.lineWidth = Math.max(2, px * 0.12);
+      g.strokeStyle = k === 'window' ? '#5aa0ff' : k === 'elevator' ? '#c0c0c0' : k === 'arch' ? '#8a7a55' : k === 'damaged' ? '#6a3a2a' : '#000';
+      if (k === 'doorway' || k === 'exit' || k === 'arch') {
+        const d = doorAt.get(`${c.cx},${c.cz},${s}`);
+        const w = k === 'arch' ? 2.0 : d && d.kind === 'double' ? 1.8 : 1.0;
+        const mx = (seg[0] + seg[2]) / 2, mz = (seg[1] + seg[3]) / 2, tx = Math.sign(seg[2] - seg[0]), tz = Math.sign(seg[3] - seg[1]);
+        g.beginPath();
+        g.moveTo(X(seg[0]), Z(seg[1])); g.lineTo(X(mx - tx * w / 2), Z(mz - tz * w / 2));
+        g.moveTo(X(mx + tx * w / 2), Z(mz + tz * w / 2)); g.lineTo(X(seg[2]), Z(seg[3]));
+        g.stroke();
+        if (d) {
+          g.strokeStyle = k === 'exit' ? '#22ff66' : d.lockedAtStart ? '#ff3030' : d.openAtStart ? '#3fbf5f' : '#e0a030';
+          g.lineWidth = Math.max(2, px * 0.18);
+          g.beginPath(); g.moveTo(X(mx - tx * w / 2), Z(mz - tz * w / 2)); g.lineTo(X(mx + tx * w / 2), Z(mz + tz * w / 2)); g.stroke();
+        }
+        continue;
+      }
+      g.beginPath(); g.moveTo(X(seg[0]), Z(seg[1])); g.lineTo(X(seg[2]), Z(seg[3])); g.stroke();
+    }
+  }
+  // props: collision boxes (or the body outline when they have none)
+  for (const p of L.props) {
+    const c = Math.cos(p.yaw), s = Math.sin(p.yaw);
+    const cfgBoxes = propBoxesLocal(p.kind);
+    g.strokeStyle = p.kind === 'mannequin' ? '#ff80ff' : '#c8b48a';
+    g.fillStyle = 'rgba(200,180,138,0.25)';
+    g.lineWidth = 1;
+    for (const b of cfgBoxes) {
+      const pts = [[b[0], b[2]], [b[3], b[2]], [b[3], b[5]], [b[0], b[5]]].map(([lx, lz]) => [p.pos.x + lx * c + lz * s, p.pos.z - lx * s + lz * c]);
+      g.beginPath(); pts.forEach(([x, z], i) => (i ? g.lineTo(X(x), Z(z)) : g.moveTo(X(x), Z(z)))); g.closePath(); g.fill(); g.stroke();
+    }
+  }
+  const dot = (x: number, z: number, r: number, col: string): void => { g.fillStyle = col; g.beginPath(); g.arc(X(x), Z(z), r, 0, Math.PI * 2); g.fill(); };
+  for (const q of L.patrol) dot(q.x, q.z, 2.5, '#909090');
+  for (const h of L.hideSpots) {
+    dot(h.exit.x, h.exit.z, 3, '#2fdc6a');
+    g.strokeStyle = '#2fdc6a'; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(X(h.eye.x), Z(h.eye.z)); g.lineTo(X(h.eye.x - Math.sin(h.yaw) * 0.7), Z(h.eye.z - Math.cos(h.yaw) * 0.7)); g.stroke();
+    dot(h.eye.x, h.eye.z, 2, '#a0ffb0');
+  }
+  const ITEM_COL: Record<string, string> = { fuse: '#ffd400', keycard: '#30e0ff', manager_key: '#ffa040', fuel_can: '#ff6020', battery: '#b0b0ff', note: '#ffffff', room_key: '#ff40ff' };
+  for (const it of L.items) dot(it.pos.x, it.pos.z, 4.5, ITEM_COL[it.kind] ?? '#fff');
+  for (const t of L.shotTargets) if (t.kind === 'monster_spawn') dot(t.pos.x, t.pos.z, 4, '#ff9020');
+  for (const sp of L.spawn.players) dot(sp.x, sp.z, 4, '#ffffff');
+  dot(L.spawn.monster.x, L.spawn.monster.z, 6, '#ff2020');
+  dot(L.panel.pos.x, L.panel.pos.z, 6, '#ff30ff');
+  dot(L.exit.outside.x, L.exit.outside.z, 6, '#22ff66');
+  // room labels
+  g.font = `${Math.max(9, px * 0.45)}px monospace`;
+  g.fillStyle = '#f0f0e0';
+  g.textAlign = 'center';
+  for (const r of L.rooms) {
+    if (r.id === 'corridor') continue;
+    const cx = r.cells.reduce((a, c) => a + c[0] + 0.5, 0) / r.cells.length * C, cz = r.cells.reduce((a, c) => a + c[1] + 0.5, 0) / r.cells.length * C;
+    g.fillText(r.number ?? r.id, X(cx), Z(cz));
+  }
+  g.textAlign = 'left';
+  g.font = '14px monospace';
+  g.fillStyle = '#ffffff';
+  g.fillText(`${L.floor} seed ${L.seed}  ${L.w}x${L.h} cells  rooms ${L.rooms.length}  props ${L.props.length}  hides ${L.hideSpots.length}  items ${L.items.map((i) => i.kind).filter((k) => k !== 'battery' && k !== 'note').join(',')}  panel ${L.panel.kind}`, 6, 18);
+}
+
+function propBoxesLocal(kind: string): number[][] {
+  const c = (PROPS.props as Record<string, { size: number[]; placement: string; col?: number[][] }>)[kind];
+  if (!c) return [];
+  if (c.col) return c.col.length ? c.col : [];
+  const [sx, sy, sz] = c.size;
+  return c.placement === 'wall' ? [[-sx / 2, 0, 0, sx / 2, sy, sz]] : c.placement === 'ceiling' ? [] : [[-sx / 2, 0, -sz / 2, sx / 2, sy, sz / 2]];
+}

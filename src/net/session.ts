@@ -12,6 +12,8 @@
 // ('hunter' = the player whose role is 'monster').
 // Failure isolation: a Sim that throws aborts the round to the lobby (host gets error 'sim_failed'), it never freezes
 // the loop; a game handler that throws is logged and counted, and the other handlers and events still run.
+// Pause (setPaused): solo, or a host with no other player connected: the Sim stops stepping and the host clock stops;
+// no snapshots go out; on resume the clock continues where it stopped (no catch-up burst, nothing dropped).
 
 import { TUNING } from '../core/config';
 import { Emitter } from '../core/events';
@@ -24,10 +26,10 @@ import type { Sim } from '../sim/sim'; // type only: the runtime Sim is loaded l
 import { ClockSync } from './clock';
 import { decodeClient, decodeHost, encodeClient, encodeHost, wireBytes } from './codec';
 import {
-  CHANNEL, FLOORS, MODES, MONSTER_KINDS, NET, NetError, PROTOCOL_VERSION, sanitizeProfile,
-  type ClientMsg, type HostMsg, type NetErrorCode, type Profile,
+  CHANNEL, FLOORS, MODES, MONSTER_KINDS, NET, NetError, PROTOCOL_VERSION, maxRelChars, sanitizeProfile,
+  type ClientMsg, type HostMsg, type NetErrorCode, type NetNoticeCode, type Profile,
 } from './protocol';
-import { makeRoomCode, normalizeRoomCode, roomLink, type RoomCode } from './roomcode';
+import { displayRoomCode, makeRoomCode, normalizeRoomCode, roomLink, type RoomCode } from './roomcode';
 import { RateDivider, startTicker, type Ticker } from './ticker';
 import {
   LocalTransport, RoomTakenError, conditionsFromUrl, createLinkPair,
@@ -35,15 +37,26 @@ import {
 } from './transport';
 
 export { NetError } from './protocol';
-export type { NetErrorCode, Profile } from './protocol';
+export { RoomTakenError } from './transport';
+export type { NetErrorCode, NetNoticeCode, Profile } from './protocol';
 
 export type SessionEvents = {
   lobby: LobbyState;
   event: GameEvent;
   snapshot: Snapshot;
   error: { code: NetErrorCode; detail?: string };
-  closed: { reason: 'host_left' | 'kicked' | 'closed' | 'failed' };
+  /** non-fatal, nothing closes (host: the PeerJS broker went away / came back; players in the room stay connected) */
+  notice: { code: NetNoticeCode; detail?: string };
+  /** code (absent for 'closed' = we closed it): what to tell the player. 'host_left'; 'reel_lost' = the host went away
+   *  after this client saw the round end but before its roundEnd (result, reel, points) arrived; 'ice_failed' for
+   *  reason 'failed'; for 'kicked' the host's reject code (e.g. 'room_full'). */
+  closed: { reason: 'host_left' | 'kicked' | 'closed' | 'failed'; code?: NetErrorCode };
 };
+
+/** hostStart options. seed: the round seed instead of a fresh one (tests, ?seed=N); coerced to uint32.
+ *  floor: the floor for this round (also becomes the lobby's floor, so lobby and round agree). Invalid values are
+ *  ignored with a console warning. */
+export interface HostStartOptions { seed?: number; floor?: FloorId }
 
 /** The Sim as the session uses it (docs/API.md `class Sim`), structurally — so tests can pass a fake. */
 export interface SimLike {
@@ -91,6 +104,12 @@ export interface HostStats {
   eventsSent: number;
   /** Sim exceptions (each aborted the round to the lobby) */
   simErrors: number;
+  /** setPaused(true) in effect */
+  paused: boolean;
+  /** longest 'ev' message sent (chars; a roundEnd with its reel is the big one) */
+  evCharsMax: number;
+  /** 'ev' messages that came out over maxRelChars(): each went out without its RoundResult.reel (console.error) */
+  oversizeEv: number;
   players: number;
   simTime: number;
   malformed: number;
@@ -106,8 +125,9 @@ export interface Session {
   setProfile(p: Profile): void;
   setReady(ready: boolean): void;
   hostSetup(p: Partial<Pick<LobbyState, 'mode' | 'floor' | 'monster' | 'monsterPlayer'>>): void;
-  /** host/solo: builds the Sim from a fresh seed, sends roundStart + full to every player, starts the loop */
-  hostStart(): void;
+  /** host/solo: builds the Sim from a fresh seed (or opts.seed) on the lobby floor (or opts.floor), sends
+   *  roundStart + full to every player, starts the loop */
+  hostStart(opts?: HostStartOptions): void;
   /** host/solo: ends/aborts the round; every player gets event {e:'phase', phase:'lobby'} then a lobby with ready=false */
   hostReturnToLobby(): void;
   joinLink(): string | null;
@@ -118,6 +138,13 @@ export interface Session {
   debugSim(): Sim | null;
   close(): void;
   // ── beyond docs/API.md ──
+  /** Solo, or a host with no other player connected: stop (true) / resume (false) the Sim and the host clock.
+   *  Ignored (returns false) while any remote player is connected (in the round or waiting in the lobby), on a client,
+   *  or with no round running. A player who connects during a pause does not end it (they wait in the lobby, as any
+   *  mid-round joiner does). Returns whether the session is paused after the call. A new round or the return to the
+   *  lobby clears it. */
+  setPaused(on: boolean): boolean;
+  paused(): boolean;
   /** true while the host has a round running (or its debrief); a player who joined mid-round waits in the lobby */
   inRound(): boolean;
   netStats(): NetStats;
@@ -140,6 +167,11 @@ export interface SessionOptions {
   /** createHostSession/joinSession: abort while connecting (the user backed out). The promise then rejects with
    *  signal.reason (an AbortError DOMException by default), not a NetError, and nothing is left open. */
   signal?: AbortSignal;
+  /** createHostSession only: claim this room code instead of a random one (tests, scripted runs). Takes anything
+   *  normalizeRoomCode accepts ('KMB482', 'kmb-482', the Greek display form, a #join= link). Not a room code: rejects
+   *  with a RangeError before anything is opened. Held by another host: rejects with RoomTakenError (no retry with
+   *  another code, unlike a random code). */
+  roomCode?: string;
 }
 
 const DT = 1 / TUNING.sim.hz;
@@ -215,9 +247,12 @@ class HostCore {
   private simFactory: SimFactory | null = null;
   private simHost: SimHost | null = null;
   private depsReady = false;
-  private startQueued = false;
-  readonly stats = { steps: 0, droppedSteps: 0, maxCatchUp: 0, snapshotsSent: 0, snapBytesLast: 0, snapBytesMax: 0, eventsSent: 0, simErrors: 0, malformed: 0 };
+  /** a hostStart that came before the Sim module had loaded (its options) */
+  private startQueued: HostStartOptions | null = null;
+  private pausedFlag = false;
+  readonly stats = { steps: 0, droppedSteps: 0, maxCatchUp: 0, snapshotsSent: 0, snapBytesLast: 0, snapBytesMax: 0, eventsSent: 0, simErrors: 0, malformed: 0, evCharsMax: 0, oversizeEv: 0 };
   onError: (code: NetErrorCode, detail?: string) => void = () => {};
+  onNotice: (code: NetNoticeCode, detail?: string) => void = () => {};
   /** host's own session: the lobby right after every change (its loopback copy and 'lobby' event follow a microtask later) */
   onLobby: (l: LobbyState) => void = () => {};
 
@@ -229,16 +264,23 @@ class HostCore {
       this.simFactory = f;
       this.simHost = h;
       this.depsReady = true;
-      if (this.startQueued && !this.closed) { this.startQueued = false; this.start(); }
+      this.runQueuedStart();
     }, (e) => {
       // loadSimFactory/loadAIHost catch their own errors; last resort: a queued start then reports 'sim_failed'
       console.error('[net] loading the Sim or the AI memory host failed', e);
       this.depsReady = true;
-      if (this.startQueued && !this.closed) { this.startQueued = false; this.start(); }
+      this.runQueuedStart();
     });
   }
 
   get tickerKind(): Ticker['kind'] { return this.ticker.kind; }
+  get paused(): boolean { return this.pausedFlag; }
+
+  private runQueuedStart(): void {
+    const q = this.startQueued;
+    this.startQueued = null;
+    if (q && !this.closed) this.start(q);
+  }
 
   setCode(code: RoomCode): void { this.code = code; this.broadcastLobby(); }
   get playerCount(): number { return this.slots.filter((s) => s.connected).length; }
@@ -249,6 +291,7 @@ class HostCore {
   clockS(now = performance.now()): number {
     if (!this.sim) return (now - this.t0) / 1000;
     if (this.simEnded) return this.steps * DT;
+    if (this.pausedFlag) return this.steps * DT + Math.min(this.acc, DT * NET.maxCatchUpSteps);
     return this.steps * DT + Math.min(this.acc + (now - this.lastNow) / 1000, DT * NET.maxCatchUpSteps);
   }
 
@@ -345,6 +388,7 @@ class HostCore {
       players: this.slots.map((s) => ({ id: s.id, name: s.profile.name, outfit: s.profile.outfit, gear: [...s.profile.gear], role: s.role, ready: s.ready, connected: s.connected })),
       ...this.setupState,
       hostId: 'p1',
+      inRound: this.sim !== null,
     };
   }
 
@@ -365,12 +409,21 @@ class HostCore {
   }
 
   // ── round ──
-  start(): void {
+  start(opts: HostStartOptions = {}): void {
     if (this.closed) return;
     if (this.sim && !this.simEnded) { console.warn('[net] hostStart ignored: a round is running'); return; }
-    if (!this.depsReady) { this.startQueued = true; return; }
+    if (!this.depsReady) { this.startQueued = { ...opts }; return; }
     if (!this.simFactory || !this.simHost) { this.simFailed('no Sim implementation: src/sim/sim.ts (export class Sim) is missing or failed to load', null); return; }
 
+    let seed = freshSeed();
+    if (opts.seed !== undefined) {
+      if (typeof opts.seed === 'number' && Number.isFinite(opts.seed)) seed = Math.trunc(opts.seed) >>> 0;
+      else console.warn(`[net] hostStart: seed ${String(opts.seed)} ignored (not a finite number); fresh seed ${seed}`);
+    }
+    if (opts.floor !== undefined) {
+      if (FLOORS.includes(opts.floor)) this.setupState.floor = opts.floor;
+      else console.warn(`[net] hostStart: floor ${String(opts.floor)} ignored (not a FloorId); lobby floor ${this.setupState.floor}`);
+    }
     const players = this.slots.filter((s) => s.connected);
     const st = this.setupState;
     let monsterId: PlayerId | null = null;
@@ -380,7 +433,7 @@ class HostCore {
         : new Rng(freshSeed()).pick(players).id;
     }
     const roster: RosterEntry[] = players.map((s) => ({ id: s.id, name: s.profile.name, outfit: s.profile.outfit, gear: [...s.profile.gear], role: s.id === monsterId ? 'monster' : 'survivor' }));
-    const start: RoundStart = { seed: freshSeed(), floor: st.floor, mode: st.mode, monster: st.monster, roster, solo: this.solo, durationSeconds: TUNING.round.durationSeconds };
+    const start: RoundStart = { seed, floor: st.floor, mode: st.mode, monster: st.monster, roster, solo: this.solo, durationSeconds: TUNING.round.durationSeconds };
     let sim: SimLike, full: FullState, first: ReturnType<SimLike['drainEvents']>;
     try {
       sim = this.simFactory({ start, host: this.simHost });
@@ -394,6 +447,7 @@ class HostCore {
 
     this.sim = sim;
     this.simEnded = false;
+    this.pausedFlag = false;
     this.epoch++;
     this.steps = 0;
     this.acc = 0;
@@ -425,9 +479,27 @@ class HostCore {
 
   returnToLobby(): void { this.resetToLobby(true); }
 
+  /** Solo / no other player connected (see Session.setPaused). Returns whether paused after the call. */
+  setPaused(on: boolean): boolean {
+    if (!on) {
+      if (this.pausedFlag) { this.pausedFlag = false; this.lastNow = performance.now(); }
+      return false;
+    }
+    if (this.pausedFlag) return true;
+    if (!this.sim || this.closed) return false;
+    if (this.slots.some((s) => !s.local && s.connected)) return false; // a remote player is here (in the round or waiting)
+    // bank the time since the last tick, so the frozen clock is exactly where it was when the player paused
+    const now = performance.now();
+    this.acc += Math.max(0, (now - this.lastNow) / 1000);
+    this.lastNow = now;
+    this.pausedFlag = true;
+    return true;
+  }
+
   private resetToLobby(announce: boolean): void {
     this.sim = null;
     this.simEnded = false;
+    this.pausedFlag = false;
     this.epoch++;
     this.slots = this.slots.filter((s) => s.connected);
     for (const s of this.slots) { s.ready = false; s.inRound = false; s.role = 'survivor'; }
@@ -445,7 +517,7 @@ class HostCore {
     this.lastNow = now;
     this.checkTimeouts(now);
     const sim = this.sim;
-    if (!sim || this.simEnded) return;
+    if (!sim || this.simEnded || this.pausedFlag) return; // paused: lastNow keeps moving, so no time piles up
     this.acc += elapsed;
     let n = 0;
     let snapDue = false;
@@ -496,9 +568,27 @@ class HostCore {
     for (const [s, events] of batches) {
       batches.delete(s);
       if (!s.link || events.length === 0) continue;
-      s.link.send('rel', encodeHost({ t: 'ev', k: this.epoch, events }));
+      let data = encodeHost({ t: 'ev', k: this.epoch, events });
+      if (data.length > maxRelChars()) data = this.withoutReels(events, data.length);
+      if (data.length > this.stats.evCharsMax) this.stats.evCharsMax = data.length;
+      s.link.send('rel', data);
       this.stats.eventsSent += events.length;
     }
+  }
+
+  /** An 'ev' message over maxRelChars() would be dropped whole by a PeerJS receiver: no roundEnd at all, the player
+   *  waits forever. Send the roundEnd without its reel instead (logged, counted); every player gets the same. */
+  private withoutReels(events: GameEvent[], chars: number): string {
+    this.stats.oversizeEv++;
+    const slim = events.map((ev): GameEvent => {
+      if (ev.e !== 'roundEnd' || !ev.result.reel) return ev;
+      const { reel: _drop, ...result } = ev.result;
+      return { ...ev, result };
+    });
+    const data = encodeHost({ t: 'ev', k: this.epoch, events: slim });
+    const what = data.length > maxRelChars() ? 'still over: a PeerJS receiver will drop it' : 'sent without RoundResult.reel';
+    console.error(`[net] an 'ev' message of ${chars} chars is over the ${maxRelChars()}-char limit; ${what} (${data.length} chars)`);
+    return data;
   }
 
   private sendSnapshot(): void {
@@ -520,7 +610,12 @@ class HostCore {
     }
   }
 
-  close(): void {
+  /** 'bye' to everyone, then the links close byeCloseDelayS later, or at once when `now` (the tab is going away: no
+   *  timer would run, and a 'bye' queued behind a big roundEnd + reel would never get out, so the players would only
+   *  notice at the heartbeat timeout, measured 7.8 s; an immediate close reaches them as a closed connection).
+   *  Before the links close, transport.farewell() tells every player over a second path (PeerJS: through the broker),
+   *  in case a connection's own close signal is lost (measured once under load: one player of three at 7.9 s). */
+  close(now = false): void {
     if (this.closed) return;
     this.closed = true;
     this.ticker.stop();
@@ -528,7 +623,8 @@ class HostCore {
     const links = [...this.slots.filter((s) => s.connected && s.link && !s.local).map((s) => s.link!), ...this.pending.keys()];
     for (const l of links) l.send('rel', bye);
     const transport = this.transport;
-    setTimeout(() => { for (const l of links) l.close(); transport?.close(); }, NET.byeCloseDelayS * 1000);
+    const shut = () => { transport?.farewell?.(); for (const l of links) l.close(); transport?.close(); };
+    if (now) shut(); else setTimeout(shut, NET.byeCloseDelayS * 1000);
   }
 }
 
@@ -538,8 +634,11 @@ const isBrowser = typeof window !== 'undefined' && typeof window.addEventListene
 
 class ClientSession implements Session {
   localId: PlayerId = '';
-  private lobbyState: LobbyState = { code: '', players: [], mode: 'coop', floor: 'lobby', monster: 'clerk', monsterPlayer: 'random', hostId: 'p1' };
+  private lobbyState: LobbyState = { code: '', players: [], mode: 'coop', floor: 'lobby', monster: 'clerk', monsterPlayer: 'random', hostId: 'p1', inRound: false };
   private roundActive = false;
+  /** this round (epoch): a snapshot or event with phase 'ended' was seen / its roundEnd arrived */
+  private roundOver = false;
+  private resultSeen = false;
   private epoch = 0;
   private em = new Emitter<SessionEvents>();
   private clock = new ClockSync(NET.clockSamples);
@@ -551,7 +650,7 @@ class ClientSession implements Session {
   private lastTick = -1;
   private latest: { time: number; recvMs: number } | null = null;
   private joinWaiter: { resolve: () => void; reject: (e: Error) => void } | null = null;
-  private readonly onPageHide = () => this.close();
+  private readonly onPageHide = () => this.closeNow(true);
   private readonly st = { snapshots: 0, snapFirst: -1, snapLast: -1, stale: 0, events: 0, malformed: 0, handlerErrors: 0, joinMs: null as number | null };
 
   constructor(
@@ -569,6 +668,7 @@ class ClientSession implements Session {
       this.lobbyState = core.lobbyState();
       this.welcomed = true;
       core.onError = (code, detail) => this.em.emit('error', { code, detail });
+      core.onNotice = (code, detail) => this.em.emit('notice', { code, detail });
       core.onLobby = (l) => { this.lobbyState = l; };
     }
   }
@@ -621,16 +721,20 @@ class ClientSession implements Session {
         this.em.emit('lobby', m.lobby);
         return;
       case 'ev':
-        if (m.k !== this.epoch) { this.epoch = m.k; this.lastTick = -1; this.latest = null; }
+        if (m.k !== this.epoch) { this.epoch = m.k; this.lastTick = -1; this.latest = null; this.roundOver = false; this.resultSeen = false; }
         for (const ev of m.events) {
           this.st.events++;
           if (ev.e === 'roundStart') { this.roundActive = true; this.ping(now); } else if (ev.e === 'phase' && ev.phase === 'lobby') this.roundActive = false;
+          else if (ev.e === 'phase' && ev.phase === 'ended') this.roundOver = true;
+          else if (ev.e === 'roundEnd') { this.roundOver = true; this.resultSeen = true; }
           this.em.emit('event', ev);
         }
         return;
       case 'snap':
         if (m.k !== this.epoch || m.snap.tick <= this.lastTick) { this.st.stale++; return; }
         this.lastTick = m.snap.tick;
+        // the last snapshot (unreliable, small) usually overtakes a big roundEnd batch: the round is over, result due
+        if (m.snap.phase === 'ended' && this.roundActive) this.roundOver = true;
         this.st.snapshots++;
         if (this.st.snapFirst < 0) this.st.snapFirst = m.n;
         this.st.snapLast = m.n;
@@ -642,7 +746,7 @@ class ClientSession implements Session {
         return;
       case 'reject':
         if (this.joinWaiter) this.failJoin(new NetError(m.code));
-        else { this.em.emit('error', { code: m.code }); this.shutdown(); this.em.emit('closed', { reason: 'kicked' }); }
+        else { this.em.emit('error', { code: m.code }); this.shutdown(); this.em.emit('closed', { reason: 'kicked', code: m.code }); }
         return;
       case 'bye':
         this.hostGone('host_left');
@@ -671,11 +775,20 @@ class ClientSession implements Session {
     this.hostGone(reason === 'failed' ? 'failed' : 'host_left');
   }
 
+  /** The host went away mid-reel: this round is over for this client (a phase 'ended' snapshot/event arrived, or a
+   *  chunked message is half-way in while the round runs: the only big one mid-round is the roundEnd with its reel),
+   *  but its roundEnd never arrived. Checked before shutdown (a closing PeerLink forgets its partial chunks). */
+  private resultLost(): boolean {
+    if (!this.roundActive || this.resultSeen) return false;
+    return this.roundOver || (this.link.pendingRel?.() ?? 0) > 0;
+  }
+
   private hostGone(reason: 'host_left' | 'failed'): void {
     if (this.closedFlag) return;
+    const code: NetErrorCode = this.resultLost() ? 'reel_lost' : reason === 'failed' ? 'ice_failed' : 'host_left';
     this.shutdown();
     if (this.welcomed) this.em.emit('event', { e: 'hostLeft' });
-    this.em.emit('closed', { reason });
+    this.em.emit('closed', { reason, code });
   }
 
   private shutdown(): void {
@@ -707,7 +820,13 @@ class ClientSession implements Session {
   hostSetup(p: Partial<Pick<LobbyState, 'mode' | 'floor' | 'monster' | 'monsterPlayer'>>): void {
     if (this.core) this.core.setup(p); else console.warn('[net] hostSetup on a client session ignored');
   }
-  hostStart(): void { if (this.core) this.core.start(); else console.warn('[net] hostStart on a client session ignored'); }
+  hostStart(opts?: HostStartOptions): void { if (this.core) this.core.start(opts); else console.warn('[net] hostStart on a client session ignored'); }
+  setPaused(on: boolean): boolean {
+    if (this.core) return this.core.setPaused(on);
+    if (on) console.warn('[net] setPaused on a client session ignored');
+    return false;
+  }
+  paused(): boolean { return this.core?.paused ?? false; }
   hostReturnToLobby(): void { if (this.core) this.core.returnToLobby(); else console.warn('[net] hostReturnToLobby on a client session ignored'); }
   /** host only. Over the 'local' transport the link keeps ?net=local (and simulated-condition params) so a second tab
    *  that opens it joins over BroadcastChannel, not the PeerJS broker. */
@@ -726,7 +845,10 @@ class ClientSession implements Session {
   debugSim(): Sim | null { return (this.core?.sim ?? null) as Sim | null; }
   inRound(): boolean { return this.roundActive; }
 
-  close(): void {
+  close(): void { this.closeNow(false); }
+
+  /** tabClosing: pagehide (the host's links close at once, see HostCore.close) */
+  private closeNow(tabClosing: boolean): void {
     if (this.closedFlag) return;
     if (!this.core) this.send({ t: 'leave' });
     const link = this.link;
@@ -734,7 +856,7 @@ class ClientSession implements Session {
     this.closedFlag = true;
     clearInterval(this.timer);
     if (isBrowser) window.removeEventListener('pagehide', this.onPageHide);
-    if (this.core) { this.core.close(); link.close(); } else setTimeout(() => { link.close(); transport?.close(); }, NET.byeCloseDelayS * 1000);
+    if (this.core) { this.core.close(tabClosing); link.close(); } else setTimeout(() => { link.close(); transport?.close(); }, NET.byeCloseDelayS * 1000);
     this.em.emit('closed', { reason: 'closed' });
   }
 
@@ -759,7 +881,7 @@ class ClientSession implements Session {
       joinMs: st.joinMs,
       unordered: this.link.unordered,
       link: this.link.describe?.() ?? null,
-      host: core ? { ticker: core.tickerKind, ...core.stats, players: core.playerCount, simTime: core.simTime } : null,
+      host: core ? { ticker: core.tickerKind, ...core.stats, paused: core.paused, players: core.playerCount, simTime: core.simTime } : null,
     };
   }
 
@@ -824,14 +946,25 @@ export function createSoloSession(profile: Profile, opts: Pick<SessionOptions, '
 
 export async function createHostSession(profile: Profile, opts: SessionOptions = {}): Promise<Session> {
   if (opts.signal?.aborted) throw abortReason(opts.signal);
+  let fixed: RoomCode | null = null;
+  if (opts.roomCode !== undefined) {
+    const id = normalizeRoomCode(opts.roomCode);
+    if (!id) throw new RangeError(`[net] createHostSession: roomCode ${JSON.stringify(opts.roomCode)} is not a room code`);
+    fixed = { id, display: displayRoomCode(id) };
+  }
   const transport = await makeTransport(opts);
   const { core, session } = buildHost('host', profile, opts);
   core.transport = transport;
   if ('onBroker' in transport) {
-    (transport as { onBroker: ((up: boolean) => void) | null }).onBroker = (up) => { if (!up) core.onError('broker_unreachable', 'lost the broker; reconnecting (players in the room stay connected)'); };
+    // non-fatal: a notice, never an 'error' (the room keeps running; only new joins wait for the broker)
+    (transport as { onBroker: ((up: boolean) => void) | null }).onBroker = (up) => {
+      if (up) core.onNotice('broker_back', 'broker reconnected; new players can join again');
+      else core.onNotice('broker_lost', 'lost the broker; reconnecting (players in the room stay connected)');
+    };
   }
-  for (let i = 0; i < NET.hostCodeRetries; i++) {
-    const code = makeRoomCode();
+  const tries = fixed ? 1 : NET.hostCodeRetries;
+  for (let i = 0; i < tries; i++) {
+    const code = fixed ?? makeRoomCode();
     try {
       await abortable(transport.listen(code.id, (link) => core.addLink(link)), opts.signal, () => session.close());
       core.setCode(code);
@@ -839,9 +972,10 @@ export async function createHostSession(profile: Profile, opts: SessionOptions =
       session.adoptLobby(core.lobbyState());
       return session;
     } catch (e) {
-      if (e instanceof RoomTakenError) continue;
+      if (e instanceof RoomTakenError && !fixed) continue;
       session.close();
       if (opts.signal?.aborted) throw abortReason(opts.signal);
+      if (e instanceof RoomTakenError) throw e; // a fixed code someone else holds: the caller asked for exactly this one
       throw e instanceof NetError ? e : new NetError('broker_unreachable', String(e));
     }
   }

@@ -12,10 +12,13 @@ metres, front of the object = +Z, size = props.json "size" [x, y, z] within 1 cm
 - handheld: centred on all axes, front (lens / beam) +Z.
 Children the runtime animates or attaches to (find ANCHOR_* by PREFIX inside the prop, names carry a suffix because
 node names are unique per GLB):
-- PROP_wardrobe_door (louvered, hinge axis at its origin on the +X edge; door extends to -X; see-through slats) and
+- PROP_wardrobe_door (louvered, hinge axis at its origin on the +X edge; door extends to -X; see-through slats),
+  PROP_suite_wardrobe_door (wave 2: same frame, 0.678 m wide, louvred upper part at eye height) and
   PROP_locker_door (hinge at its +X edge, vent slits at eye height): open with a POSITIVE rotation about local Y.
   PROP_fuse_panel_door (hinge at its -X edge, extends to +X): opens with a NEGATIVE rotation about local Y (a
   positive one swings it into the panel). PROP_nightstand_drawer slides +Z.
+- ITEM_room_key (wave 2): '214' is inlaid in brass on the fob top, upright read from the +Z side (up = -Z), like
+  ITEM_note.
 - ANCHOR_fuse_0..2 in the fuse panel: socket face; the anchor's +Y points out of the panel (+Z), so ITEM_fuse
   parented with an identity transform stands screwed into its socket.
 - ANCHOR_light_<kind> at props.json "lightAnchor"; ANCHOR_lens at handheld.camcorder "lensAnchor";
@@ -38,7 +41,11 @@ from common import rot, move, rrect, ellipse, hash01  # noqa: E402
 
 P = C.PROPS
 H_ROOM = C.KIT["wallH"]
-AO = {"props": (2048, 0.45), "items": (512, 0.12), "held": (512, 0.06)}  # atlas px, AO distance m
+# atlas px (int = square, or (width, height)), AO distance m, bake samples. props: 4096 x 2048 since wave 2 (66 props
+# in one atlas: at 2048 x 2048 the median texel density fell from 95 to 61 px/m and the wardrobe louvres went
+# blotchy). Not 4096 x 4096: the Basis v2.5 encoder (ktx2-encoder) refuses more than 12 Mpix per image. tools/blender.mjs
+# stores the props atlas as KTX2 UASTC (BC7 on the GPU, 1 byte/texel): half the GPU memory of wave 1's 2048 JPEG.
+AO = {"props": ((4096, 2048), 0.45, 40), "items": (512, 0.12, 64), "held": (512, 0.06, 64)}
 
 
 def S(kind, group="props"):
@@ -89,17 +96,27 @@ def legs4(p, xs, zs, y0, y1, r0, r1, mat, segs=8):
 
 # ================================================================================================ beds
 
-def bed(kind):
+def bed(kind, velvet=False):
+    """Bed centred on the origin (floor placement). velvet=True (bed_king): an upholstered, button-tufted velvet
+    headboard between the posts instead of the wooden panels, and a velvet bolster on the spread."""
     w, h, d = S(kind)
     p = C.Part()
     hz0, hz1 = -d / 2, -d / 2 + 0.06
     # headboard: posts + panel + cap
     p.box((-w / 2, 0.0, hz0), (-w / 2 + 0.07, h - 0.04, hz1), "wood_dark", bevel=0.006)
     p.box((w / 2 - 0.07, 0.0, hz0), (w / 2, h - 0.04, hz1), "wood_dark", bevel=0.006)
-    p.box((-w / 2 + 0.07, 0.30, hz0 + 0.01), (w / 2 - 0.07, h - 0.05, hz1 - 0.01), "wood_dark")
+    if velvet:
+        zp = hz1 + 0.035
+        p.box((-w / 2 + 0.07, 0.36, hz0 + 0.005), (w / 2 - 0.07, h - 0.05, zp), "velvet", bevel=0.03, segs=2)
+        for r, y in enumerate((0.62, 0.78, 0.94)):
+            for i in range(5 - r % 2):
+                x = -0.6 + 0.3 * i + 0.15 * (r % 2)
+                p.sphere((x, y, zp - 0.003), (0.012, 0.012, 0.007), "velvet", segs=8, rings=4)
+    else:
+        p.box((-w / 2 + 0.07, 0.30, hz0 + 0.01), (w / 2 - 0.07, h - 0.05, hz1 - 0.01), "wood_dark")
     p.box((-w / 2, h - 0.04, hz0), (w / 2, h, hz1 + 0.01), "wood_dark", bevel=0.012, segs=2)
-    npan = 2 if w > 1.2 else 1
-    pw = (w - 0.14 - 0.06 * (npan + 1)) / npan
+    npan = 0 if velvet else 2 if w > 1.2 else 1
+    pw = (w - 0.14 - 0.06 * (npan + 1)) / max(npan, 1)
     for i in range(npan):
         x0 = -w / 2 + 0.07 + 0.06 + i * (pw + 0.06)
         p.box((x0, 0.62, hz1 - 0.01), (x0 + pw, h - 0.11, hz1 + 0.006), "wood_dark", bevel=0.01)
@@ -148,6 +165,8 @@ def bed(kind):
         x0 = -w / 2 + 0.1 + i * (pw + 0.04) + 0.02
         p.box((x0, my1 - 0.01, hz1 + 0.04), (x0 + pw, my1 + 0.11, hz1 + 0.40), "mattress", bevel=0.045, segs=3,
               xf=rot("X", -8, (x0, my1, hz1 + 0.2)))
+    if velvet:  # bolster lying across the bed in front of the pillows
+        p.cyl((-w / 2 + 0.16, top + 0.062, hz1 + 0.5), 0.065, w - 0.32, "velvet", segs=12, axis="X")
     return p, [], []
 
 
@@ -1154,6 +1173,877 @@ def held_camcorder():
     return p, [], [("ANCHOR_lens", tuple(la), None), ("ANCHOR_grip_camcorder", (hw - 0.012, -0.01, 0.0), None)]
 
 
+# ================================================================================================ wave 2: shared bits
+
+def handwheel(p, c, r, mat, spokes=3, tr=0.007):
+    """Valve handwheel facing +Z at centre c: rim (tube swept round a closed circle), spokes and hub."""
+    n = 14
+    p.tube([(c[0] + r * math.cos(2 * math.pi * i / n), c[1] + r * math.sin(2 * math.pi * i / n), c[2]) for i in range(n + 1)],
+           tr, mat, segs=6, caps=False)
+    for k in range(spokes):
+        a = 2 * math.pi * k / spokes + 0.3
+        p.tube([(c[0], c[1], c[2]), (c[0] + (r - tr) * math.cos(a), c[1] + (r - tr) * math.sin(a), c[2])], tr * 0.6, mat, segs=5,
+               caps=False)
+    p.cyl((c[0], c[1], c[2] - 0.012), 0.014, 0.02, mat, segs=8, axis="Z")
+
+
+def steel_table(p, w, d, top, shelf_y, inset=0.04, mat="steel_kitchen"):
+    """Stainless prep table centred on the origin: top with a turned-down edge, four tube legs on bullet feet, an
+    undershelf, aprons under the top front and back (the space under the top stays open for hiding)."""
+    hw, hd = w / 2, d / 2
+    p.box((-hw, top - 0.035, -hd), (hw, top, hd), mat, bevel=0.004)
+    for x in (-hw + inset, hw - inset):
+        for z in (-hd + inset, hd - inset):
+            p.cyl((x, 0.03, z), 0.019, top - 0.065, mat, segs=8)
+            p.cyl((x, 0.0, z), 0.024, 0.03, mat, segs=8, r2=0.016)
+    p.box((-hw + inset - 0.012, shelf_y, -hd + inset - 0.012), (hw - inset + 0.012, shelf_y + 0.02, hd - inset + 0.012), mat,
+          bevel=0.003)
+    for z in (-hd + inset, hd - inset):
+        p.box((-hw + inset, top - 0.10, z - 0.011), (hw - inset, top - 0.035, z + 0.011), mat)
+
+
+def folded(p, x, y, z, sx, sz, th, mat, k):
+    """One folded towel / sheet lying flat (soft bevelled slab), turned a little by a deterministic hash."""
+    p.box((x - sx / 2, y, z - sz / 2), (x + sx / 2, y + th, z + sz / 2), mat, bevel=th * 0.45, segs=2,
+          xf=rot("Y", (hash01(k, 7.0) - 0.5) * 8, (x, y, z)))
+
+
+# ================================================================================================ wave 2: kitchen, laundry
+
+def ice_machine():
+    """80s corridor ice machine: chrome legs, storage-bin cabinet with a flip-up door and chrome pull, louvred kick
+    grille, chrome band, ice-maker head with a louvred grille and a name plate."""
+    w, h, d = S("ice_machine")
+    p = C.Part()
+    hw = w / 2
+    zf = d - 0.035  # cabinet front; the door pull stands proud up to d
+    for x in (-hw + 0.05, hw - 0.05):
+        for z in (0.06, zf - 0.06):
+            p.cyl((x, 0.0, z), 0.018, 0.10, "metal_chrome", segs=8)
+    yb = 0.96
+    p.box((-hw, 0.10, 0.0), (hw, yb - 0.01, zf), "metal_painted", bevel=0.01)
+    p.box((-hw, yb + 0.01, 0.0), (hw, h, zf), "metal_painted", bevel=0.012)
+    p.box((-hw + 0.004, yb - 0.012, 0.0), (hw - 0.004, yb + 0.012, zf + 0.008), "metal_chrome")
+    p.box((-hw + 0.06, 0.56, zf), (hw - 0.06, 0.90, zf + 0.014), "plastic_old", bevel=0.008)  # bin door
+    p.tube([(-0.2, 0.855, zf + 0.014), (-0.2, 0.855, zf + 0.028), (0.2, 0.855, zf + 0.028), (0.2, 0.855, zf + 0.014)], 0.007,
+           "metal_chrome", segs=6)
+    p.box((-hw + 0.06, 0.13, zf), (hw - 0.06, 0.36, zf + 0.004), "plastic_old")  # kick grille back
+    louvers(p, -hw + 0.07, hw - 0.07, 0.13, 0.36, zf + 0.01, "metal_painted", pitch=0.035, depth=0.014, t=0.004, ang=35)
+    p.box((-hw + 0.05, 1.05, zf), (hw - 0.05, 1.47, zf + 0.006), "plastic_old")  # head grille back
+    louvers(p, -hw + 0.06, hw - 0.06, 1.05, 1.47, zf + 0.012, "metal_painted", pitch=0.03, depth=0.014, t=0.004, ang=35)
+    p.box((-0.15, 1.51, zf), (0.15, 1.56, zf + 0.004), "metal_chrome")  # name plate
+    return p, [], []
+
+
+def room_service_tray():
+    """Breakfast left outside a door: chrome tray, a cloche over a plate, cup and saucer, milk jug."""
+    w, h, d = S("room_service_tray")
+    p = C.Part()
+    hw, hd = w / 2, d / 2
+    p.loft([rrect(0, 0, hw - 0.012, hd - 0.012, 0.04, 3, 0.0), rrect(0, 0, hw, hd, 0.05, 3, 0.02),
+            rrect(0, 0, hw - 0.004, hd - 0.004, 0.047, 3, 0.022), rrect(0, 0, hw - 0.014, hd - 0.014, 0.04, 3, 0.006)],
+           "metal_chrome", cap0=True, cap1=True)
+    c = (-0.09, 0.0, 0.0)
+    p.lathe([(0.0, 0.006), (0.125, 0.006), (0.13, 0.014), (0.12, 0.014), (0.09, 0.009), (0.0, 0.009)], "porcelain", segs=18, c=c)
+    p.lathe([(0.0, 0.009), (0.112, 0.009), (0.114, 0.016), (0.108, 0.045), (0.09, 0.075), (0.06, 0.095), (0.025, 0.104),
+             (0.0, 0.106)], "metal_chrome", segs=18, c=c)
+    p.lathe([(0.0, 0.104), (0.008, 0.104), (0.006, 0.11), (0.013, 0.114), (0.012, h), (0.0, h)], "metal_chrome", segs=10, c=c)
+    sc = (0.135, 0.0, -0.07)
+    p.lathe([(0.0, 0.006), (0.035, 0.006), (0.058, 0.013), (0.056, 0.016), (0.03, 0.011), (0.0, 0.011)], "porcelain", segs=16, c=sc)
+    p.lathe([(0.0, 0.011), (0.02, 0.011), (0.033, 0.024), (0.037, 0.058), (0.034, 0.058), (0.029, 0.026), (0.0, 0.022)],
+            "porcelain", segs=14, c=sc)
+    p.tube([(sc[0] + 0.034, 0.05, sc[2]), (sc[0] + 0.052, 0.046, sc[2]), (sc[0] + 0.052, 0.03, sc[2]), (sc[0] + 0.033, 0.026, sc[2])],
+           0.004, "porcelain", segs=5)
+    jc = (0.15, 0.0, 0.075)
+    p.lathe([(0.0, 0.006), (0.026, 0.006), (0.03, 0.03), (0.024, 0.058), (0.02, 0.07), (0.024, 0.076), (0.0, 0.07)], "porcelain",
+            segs=12, c=jc)
+    return p, [], []
+
+
+def minibar():
+    """Wooden minibar cabinet: carcass, recessed plinth, door with a raised field, chrome bar handle."""
+    w, h, d = S("minibar")
+    p = C.Part()
+    hw = w / 2
+    zf = d - 0.045
+    p.box((-hw, h - 0.03, 0.0), (hw, h, zf + 0.01), "wood_dark", bevel=0.006)
+    p.box((-hw + 0.005, 0.06, 0.0), (hw - 0.005, h - 0.03, zf), "wood_dark")
+    p.box((-hw + 0.03, 0.0, 0.03), (hw - 0.03, 0.06, zf - 0.03), "wood_dark")
+    p.box((-hw + 0.01, 0.065, zf), (hw - 0.01, h - 0.035, zf + 0.02), "wood_dark", bevel=0.004)
+    p.box((-hw + 0.06, 0.12, zf + 0.02), (hw - 0.06, h - 0.09, zf + 0.027), "wood_dark", bevel=0.01)
+    x = hw - 0.045
+    p.tube([(x, 0.36, zf + 0.027), (x, 0.36, zf + 0.039), (x, 0.56, zf + 0.039), (x, 0.56, zf + 0.027)], 0.006, "metal_chrome", segs=6)
+    return p, [], []
+
+
+def stove_industrial():
+    """Six-burner range: legs, body, top plate, flue riser, three cast-iron grates over pairs of burners, knob rail,
+    two oven doors with bar handles, rusty kick plate."""
+    w, h, d = S("stove_industrial")
+    p = C.Part()
+    hw = w / 2
+    zf = d - 0.05
+    top = 0.84
+    for x in (-hw + 0.05, hw - 0.05):
+        for z in (0.06, zf - 0.06):
+            p.cyl((x, 0.0, z), 0.026, 0.12, "steel_kitchen", segs=8, r2=0.02)
+    p.box((-hw, 0.12, 0.0), (hw, top - 0.02, zf), "steel_kitchen", bevel=0.006)
+    p.box((-hw, top - 0.02, 0.0), (hw, top, d - 0.02), "steel_kitchen", bevel=0.004)
+    p.box((-hw, top, 0.0), (hw, h, 0.06), "steel_kitchen", bevel=0.004)
+    gx = w / 3
+    for i in range(3):
+        cx = -hw + gx * (i + 0.5)
+        x0, x1, z0, z1 = cx - gx / 2 + 0.015, cx + gx / 2 - 0.015, 0.08, d - 0.05
+        for (a, b) in ((x0, x0 + 0.02), (x1 - 0.02, x1)):
+            p.box((a, top, z0), (b, top + 0.035, z1), "metal_rust")
+        for zz in (z0, (z0 + z1) / 2 - 0.01, z1 - 0.02):
+            p.box((x0 + 0.02, top + 0.015, zz), (x1 - 0.02, top + 0.035, zz + 0.02), "metal_rust")
+        for zz in (z0 + (z1 - z0) * 0.27, z0 + (z1 - z0) * 0.73):
+            p.cyl((cx, top, zz), 0.055, 0.016, "metal_rust", segs=12)
+            p.cyl((cx, top + 0.016, zz), 0.034, 0.006, "metal_rust", segs=10)
+    p.box((-hw, 0.70, zf), (hw, top - 0.02, zf + 0.012), "steel_kitchen")  # knob rail (gas manifold cover)
+    for i in range(6):
+        x = -hw + w * (i + 0.5) / 6
+        p.cyl((x, 0.76, zf + 0.012), 0.021, 0.026, "steel_kitchen", segs=10, axis="Z")
+        p.box((x - 0.003, 0.76, zf + 0.038), (x + 0.003, 0.778, zf + 0.041), "metal_rust")
+    for (x0, x1) in ((-hw + 0.02, -0.01), (0.01, hw - 0.02)):
+        p.box((x0, 0.18, zf), (x1, 0.66, zf + 0.014), "steel_kitchen", bevel=0.004)
+        p.tube([(x0 + 0.05, 0.62, zf + 0.014), (x0 + 0.05, 0.62, zf + 0.04), (x1 - 0.05, 0.62, zf + 0.04), (x1 - 0.05, 0.62, zf + 0.014)],
+               0.009, "steel_kitchen", segs=8)
+    p.box((-hw + 0.01, 0.12, zf), (hw - 0.01, 0.165, zf + 0.004), "metal_rust")
+    return p, [], []
+
+
+def counter_steel():
+    """Kitchen island prep table (hide: crouch under it): steel table, a stockpot and a stack of trays on the
+    undershelf, kept clear of the hide eye."""
+    w, h, d = S("counter_steel")
+    p = C.Part()
+    steel_table(p, w, d, h, 0.16)
+    sy = 0.18
+    p.lathe([(0.0, sy), (0.13, sy), (0.14, sy + 0.01), (0.14, sy + 0.2), (0.132, sy + 0.2), (0.132, sy + 0.015), (0.0, sy + 0.015)],
+            "steel_kitchen", segs=16, c=(-0.55, 0.0, 0.0))
+    for sx in (-1, 1):  # pot handles
+        xa, xb = sorted((-0.55 + sx * 0.135, -0.55 + sx * 0.17))
+        p.box((xa, sy + 0.16, -0.015), (xb, sy + 0.175, 0.015), "steel_kitchen")
+    for k in range(4):
+        p.box((0.3, sy + k * 0.022, -0.2), (0.75, sy + k * 0.022 + 0.018, 0.12), "steel_kitchen", bevel=0.003,
+              xf=rot("Y", (hash01(k, 3.0) - 0.5) * 6, (0.52, sy, -0.04)))
+    return p, [], []
+
+
+def sink_steel():
+    """Commercial double sink: drainboard with ribs, two deep bowls (real cavities), backsplash, wall-mounted
+    gooseneck faucet with two valves, legs and undershelf."""
+    w, h, d = S("sink_steel")
+    p = C.Part()
+    hw = w / 2
+    deck = 0.75
+    for x in (-hw + 0.04, hw - 0.04):
+        for z in (0.06, d - 0.06):
+            p.cyl((x, 0.03, z), 0.019, deck - 0.08 - 0.03, "steel_kitchen", segs=8)
+            p.cyl((x, 0.0, z), 0.024, 0.03, "steel_kitchen", segs=8, r2=0.016)
+    p.box((-hw + 0.03, 0.15, 0.05), (hw - 0.03, 0.17, d - 0.05), "steel_kitchen", bevel=0.003)
+    bz0, bz1 = 0.09, 0.51
+    bowls = [(-0.18, 0.18), (0.22, 0.56)]
+    t = deck - 0.03
+    p.box((-hw, t, bz1), (hw, deck, d), "steel_kitchen", bevel=0.006)  # front strip (rolled edge)
+    p.box((-hw, t, 0.0), (hw, deck, bz0), "steel_kitchen")
+    p.box((-hw, t, bz0), (bowls[0][0], deck, bz1), "steel_kitchen")  # drainboard
+    p.box((bowls[0][1], t, bz0), (bowls[1][0], deck, bz1), "steel_kitchen")
+    p.box((bowls[1][1], t, bz0), (hw, deck, bz1), "steel_kitchen")
+    for (x0, x1) in bowls:
+        cx, cz, bw, bd = (x0 + x1) / 2, (bz0 + bz1) / 2, (x1 - x0) / 2, (bz1 - bz0) / 2
+        p.loft([rrect(cx, cz, bw + 0.012, bd + 0.012, 0.03, 2, t - 0.25), rrect(cx, cz, bw + 0.012, bd + 0.012, 0.03, 2, t - 0.001),
+                rrect(cx, cz, bw, bd, 0.015, 2, t - 0.001), rrect(cx, cz, bw - 0.01, bd - 0.01, 0.03, 2, t - 0.24)],
+               "steel_kitchen", cap0=True, cap1=True)
+        p.cyl((cx, t - 0.239, cz), 0.03, 0.003, "metal_chrome", segs=10)  # drain
+    for i in range(5):  # drainboard ribs, falling toward the bowl
+        z = bz0 + 0.05 + i * 0.08
+        p.box((-hw + 0.04, deck, z - 0.006), (bowls[0][0] - 0.03, deck + 0.005, z + 0.006), "steel_kitchen")
+    p.box((-hw, deck, 0.0), (hw, h, 0.035), "steel_kitchen", bevel=0.004)  # backsplash
+    fx = 0.2
+    p.tube([(0.1, 0.84, 0.035), (0.1, 0.84, 0.06), (0.3, 0.84, 0.06), (0.3, 0.84, 0.035)], 0.012, "metal_chrome", segs=8)
+    for x in (0.1, 0.3):
+        p.cyl((x, 0.84, 0.035), 0.018, 0.04, "metal_chrome", segs=10, axis="Z")
+        p.box((x - 0.03, 0.855, 0.065), (x + 0.03, 0.865, 0.075), "metal_chrome")
+        p.box((x - 0.005, 0.84, 0.065), (x + 0.005, 0.89, 0.075), "metal_chrome")
+    p.tube([(fx, 0.84, 0.06), (fx, 0.855, 0.15), (fx, 0.845, 0.23), (fx, 0.80, 0.26)], 0.011, "metal_chrome", segs=8)
+    return p, [], []
+
+
+def fridge_tall():
+    """Upright commercial fridge: feet, steel body, two doors with black gaskets and long bar handles, compressor
+    head with a louvred grille and a thermometer window."""
+    w, h, d = S("fridge_tall")
+    p = C.Part()
+    hw = w / 2
+    zf = d - 0.07
+    for x in (-hw + 0.05, hw - 0.05):
+        for z in (0.06, zf - 0.06):
+            p.cyl((x, 0.0, z), 0.022, 0.08, "steel_kitchen", segs=8, r2=0.016)
+    p.box((-hw, 0.08, 0.0), (hw, 1.78, zf), "steel_kitchen", bevel=0.006)
+    p.box((-hw, 1.78, 0.0), (hw, h, zf + 0.02), "steel_kitchen", bevel=0.008)
+    p.box((-hw + 0.05, 1.81, zf + 0.02), (hw - 0.05, 1.97, zf + 0.024), "plastic_old")
+    louvers(p, -hw + 0.06, hw - 0.06, 1.81, 1.97, zf + 0.03, "steel_kitchen", pitch=0.028, depth=0.012, t=0.003, ang=35)
+    p.box((hw - 0.2, 1.88, zf + 0.024), (hw - 0.09, 1.93, zf + 0.03), "plastic_old")  # thermometer window
+    for (y0, y1) in ((0.10, 0.97), (0.99, 1.76)):
+        p.box((-hw + 0.008, y0 - 0.004, zf), (hw - 0.008, y1 + 0.004, zf + 0.008), "plastic_old")  # gasket
+        p.box((-hw + 0.012, y0, zf + 0.008), (hw - 0.012, y1, zf + 0.04), "steel_kitchen", bevel=0.006)
+        x = hw - 0.07
+        p.tube([(x, y0 + 0.12, zf + 0.04), (x, y0 + 0.12, zf + 0.06), (x, y1 - 0.12, zf + 0.06), (x, y1 - 0.12, zf + 0.04)], 0.01,
+               "steel_kitchen", segs=8)
+    return p, [], []
+
+
+def laundry_machine(kind):
+    """Coin-op hotel laundry machine: recessed plinth, bevelled cabinet, fascia with knobs and a coin box, a porthole
+    door standing proud (chrome drum dish, two chrome rings, dirty glass dome, hinge, handle). The washer has a
+    smaller door low and a detergent drawer; the dryer a big door high, a lint slot and top vents."""
+    w, h, d = S(kind)
+    p = C.Part()
+    hw = w / 2
+    zf = d - 0.07
+    dryer = kind == "dryer"
+    p.box((-hw + 0.02, 0.0, 0.02), (hw - 0.02, 0.08, zf - 0.02), "plastic_white")
+    p.box((-hw, 0.08, 0.0), (hw, h - (0.003 if dryer else 0.0), zf), "plastic_white", bevel=0.015, segs=2)  # dryer: vents on top
+    p.box((-hw + 0.012, h - 0.17, zf), (hw - 0.012, h - 0.02, zf + 0.02), "plastic_white", bevel=0.006)  # fascia
+    for x in ((0.18,) if dryer else (0.12, 0.24)):
+        p.cyl((x, h - 0.095, zf + 0.02), 0.028 if dryer else 0.022, 0.022, "metal_chrome", segs=12, axis="Z")
+    p.box((-0.27, h - 0.13, zf + 0.02), (-0.13, h - 0.05, zf + 0.03), "metal_chrome", bevel=0.003)  # coin box
+    p.box((-0.215, h - 0.1, zf + 0.03), (-0.185, h - 0.094, zf + 0.034), "plastic_white")  # coin slot
+    cy, R = (0.6, 0.23) if dryer else (0.5, 0.19)
+    p.cyl((0.0, cy, zf), R - 0.02, 0.012, "metal_chrome", segs=20, axis="Z")  # drum dish behind the glass
+    p.annulus((0.0, cy, zf), R - 0.03, R, 0.0, 0.045, "metal_chrome", segs=24)
+    p.annulus((0.0, cy, zf), R - 0.045, R - 0.02, 0.045, 0.055, "metal_chrome", segs=24)
+    p.sphere((0.0, cy, zf + 0.03), (R - 0.035, R - 0.035, 0.034), "glass_dirty", segs=20, rings=8)
+    p.box((-R - 0.03, cy - 0.06, zf), (-R + 0.01, cy + 0.06, zf + 0.035), "metal_chrome", bevel=0.004)  # hinge
+    p.box((R - 0.01, cy - 0.05, zf + 0.02), (R + 0.025, cy + 0.05, zf + 0.06), "metal_chrome", bevel=0.006)  # handle
+    if dryer:
+        p.box((-0.16, 0.2, zf), (0.16, 0.245, zf + 0.012), "metal_chrome", bevel=0.003)  # lint filter slot
+        p.box((-0.15, 0.214, zf + 0.012), (0.15, 0.231, zf + 0.013), "plastic_white")
+        for i in range(6):  # top vents
+            x = -0.2 + i * 0.08
+            p.box((x - 0.025, h - 0.006, 0.15), (x + 0.025, h, 0.45), "metal_chrome")
+    else:
+        p.box((-0.1, h - 0.155, zf + 0.02), (0.06, h - 0.105, zf + 0.026), "plastic_white", bevel=0.003)  # soap drawer
+        p.box((-0.08, h - 0.137, zf + 0.026), (0.04, h - 0.125, zf + 0.03), "metal_chrome")
+    return p, [], []
+
+
+def laundry_table():
+    """Folding table (hide: under it): steel table with stacks of folded linen on top and on the undershelf at the
+    ends, the middle kept clear of the hide eye."""
+    w, h, d = S("laundry_table")
+    p = C.Part()
+    top = h - 0.12
+    steel_table(p, w, d, top, 0.16)
+    k = 0
+    for (x, z, n) in ((-0.7, -0.12, 3), (-0.28, 0.1, 2), (0.15, -0.1, 3), (0.62, 0.08, 1)):
+        for i in range(n):
+            folded(p, x, top + i * 0.04, z, 0.34, 0.27, 0.04, "fabric_linen", k)
+            k += 1
+    for (x, n) in ((-0.72, 3), (0.72, 2)):
+        for i in range(n):
+            folded(p, x, 0.18 + i * 0.04, 0.0, 0.3, 0.42, 0.04, "fabric_linen", k)
+            k += 1
+    return p, [], []
+
+
+# ================================================================================================ wave 2: plant room
+
+def boiler():
+    """Old vertical hot-water boiler: riveted drum on a plinth, domed top and flue, burner with blower at the front,
+    manhole cover, pressure gauge and water-level glass, flow pipe over the top and down the right with a gate
+    valve, return pipe up the left to the back wall, safety valve and a control box."""
+    w, h, d = S("boiler")
+    p = C.Part()
+    hw, hd = w / 2, d / 2
+    cz = -0.05
+    R = 0.48
+    p.box((-0.55, 0.0, -0.55), (0.55, 0.2, 0.45), "metal_rust", bevel=0.01)
+    p.cyl((0.0, 0.2, cz), R, 1.45, "metal_painted", segs=24, caps=False)
+    for y in (0.3, 0.95, 1.56):
+        p.cyl((0.0, y, cz), R + 0.012, 0.05, "metal_rust", segs=24, caps=False)
+    p.lathe([(R, 1.65), (R - 0.04, 1.75), (R - 0.16, 1.83), (R - 0.34, 1.87), (0.0, 1.88)], "metal_painted", segs=24,
+            c=(0.0, 0.0, cz))
+    p.cyl((0.0, 1.8, cz), 0.11, h - 0.08 - 1.8, "metal_rust", segs=14, caps=False)  # flue
+    p.lathe([(0.0, h - 0.08), (0.13, h - 0.08), (0.13, h), (0.0, h)], "metal_rust", segs=14, c=(0.0, 0.0, cz))  # collar
+    p.box((-0.22, 0.24, 0.34), (0.22, 0.6, hd), "metal_painted", bevel=0.012)  # burner
+    p.cyl((0.22, 0.42, 0.5), 0.08, 0.14, "metal_painted", segs=12, axis="X")  # blower
+    p.cyl((-0.1, 0.42, hd - 0.004), 0.025, 0.004, "brass", segs=10, axis="Z")  # sight port
+    p.cyl((0.0, 1.2, R + cz - 0.03), 0.13, 0.05, "metal_rust", segs=16, axis="Z")  # manhole cover
+    p.tube([(0.25, 1.42, 0.34), (0.3, 1.47, 0.46), (0.3, 1.52, 0.46)], 0.008, "brass", segs=6)
+    p.cyl((0.3, 1.58, 0.44), 0.07, 0.04, "brass", segs=16, axis="Z")
+    p.cyl((0.3, 1.58, 0.48), 0.058, 0.003, "metal_painted", segs=16, axis="Z")
+    for y in (0.85, 1.35):
+        p.box((-0.33, y - 0.03, 0.33), (-0.27, y + 0.03, 0.43), "brass", bevel=0.004)
+    p.cyl((-0.3, 0.88, 0.40), 0.014, 0.44, "brass", segs=8)
+    pr = 0.06
+    p.tube([(0.2, 1.78, cz), (0.2, 2.0, cz), (hw - 0.07, 2.0, cz), (hw - 0.07, 0.75, cz), (hw - 0.07, 0.75, -hd)], pr,
+           "metal_painted", segs=12)  # flow: over the top, down the right side, back into the wall
+    for y in (1.75, 1.05):
+        p.cyl((hw - 0.07, y, cz), 0.075, 0.025, "metal_rust", segs=12)  # flanges
+    p.sphere((hw - 0.07, 1.45, cz), (0.075, 0.1, 0.075), "metal_rust", segs=12, rings=8)  # gate valve
+    p.cyl((hw - 0.07, 1.45, cz), 0.016, 0.2, "metal_rust", segs=8, axis="Z")
+    handwheel(p, (hw - 0.07, 1.45, cz + 0.21), 0.066, "brass", spokes=4)
+    p.tube([(-0.42, 0.42, cz), (-hw + 0.07, 0.42, cz), (-hw + 0.07, 1.95, cz), (-hw + 0.07, 1.95, -hd)], 0.05,
+           "metal_painted", segs=12)
+    p.cyl((-hw + 0.07, 1.2, cz), 0.07, 0.025, "metal_rust", segs=12)
+    p.cyl((-0.2, 1.82, 0.12), 0.03, 0.12, "brass", segs=10)  # safety valve
+    p.box((-0.2, 1.9, 0.11), (-0.06, 1.915, 0.13), "brass")
+    p.box((0.42, 1.0, 0.05), (0.6, 1.3, 0.3), "metal_painted", bevel=0.008)  # control box on the drum
+    return p, [], []
+
+
+def water_heater():
+    """Gas water heater: tank on three legs, domed top, rust round the base, burner and thermostat boxes on the
+    front, flow pipes up and back into the wall, relief valve with its discharge pipe down the side."""
+    w, h, d = S("water_heater")
+    p = C.Part()
+    hw = w / 2
+    R = hw - 0.005
+    cz = d / 2
+    for k in range(3):
+        a = 2 * math.pi * k / 3 + 0.5
+        p.cyl((0.24 * math.cos(a), 0.0, cz + 0.24 * math.sin(a)), 0.022, 0.1, "metal_rust", segs=8)
+    p.cyl((0.0, 0.1, cz), R, 1.5, "metal_painted", segs=20, caps=False)
+    p.lathe([(0.0, 0.1), (R, 0.1)], "metal_painted", segs=20, c=(0.0, 0.0, cz))
+    p.cyl((0.0, 0.1, cz), R + 0.004, 0.16, "metal_rust", segs=20, caps=False)
+    p.lathe([(R, 1.6), (R - 0.03, 1.66), (R - 0.15, 1.7), (0.0, 1.71)], "metal_painted", segs=20, c=(0.0, 0.0, cz))
+    for x in (-0.12, 0.12):
+        p.tube([(x, 1.69, cz), (x, h - 0.02, cz), (x, h - 0.02, 0.0)], 0.02, "metal_painted", segs=10)
+    p.box((-0.07, 0.15, d - 0.04), (0.07, 0.26, d), "metal_painted", bevel=0.006)  # burner control
+    p.box((-0.08, 0.3, d - 0.012), (0.08, 0.45, d), "metal_painted", bevel=0.003)  # thermostat plate
+    p.box((hw - 0.04, 1.46, cz - 0.04), (hw, 1.54, cz + 0.04), "metal_painted", bevel=0.005)  # relief valve
+    p.tube([(hw - 0.015, 1.46, cz), (hw - 0.015, 0.14, cz)], 0.012, "metal_painted", segs=8)
+    p.box((-hw, 0.18, cz - 0.02), (-R, 0.24, cz + 0.02), "metal_rust")  # drain cock
+    return p, [], []
+
+
+def pipe_run():
+    """Three pipes along the wall under the ceiling on two brackets: a big rusty main with flanges, a painted line
+    with a gate valve and handwheel, a thin painted line; U-bolts over each pipe."""
+    w, h, d = S("pipe_run")
+    p = C.Part()
+    hw = w / 2
+    lines = (((0.27, 0.215, 0.07), "metal_rust"), ((0.09, 0.20, 0.045), "metal_painted"), ((0.10, 0.07, 0.028), "metal_painted"))
+    for (y, z, r), mat in lines:
+        p.cyl((-hw, y, z), r, w, mat, segs=12, axis="X")
+    for x in (-0.9, 0.35):
+        p.cyl((x - 0.01, 0.27, 0.215), 0.08, 0.02, "metal_rust", segs=12, axis="X")
+    for x in (-0.75, 0.75):
+        p.box((x - 0.03, 0.0, 0.0), (x + 0.03, h, 0.008), "metal_painted")
+        p.box((x - 0.015, 0.183, 0.008), (x + 0.015, 0.198, 0.25), "metal_painted")
+        p.box((x - 0.015, 0.03, 0.008), (x + 0.015, 0.045, 0.24), "metal_painted")
+        for (y, z, r), _m in lines:
+            rr = r + 0.006
+            p.tube([(x, y - r * 0.2, z + rr)] + [(x, y + rr * math.sin(math.pi * i / 6), z + rr * math.cos(math.pi * i / 6))
+                                              for i in range(7)] + [(x, y - r * 0.2, z - rr)], 0.005, "metal_painted", segs=5)
+    vx, (vy, vz, vr) = -0.4, lines[1][0]
+    p.sphere((vx, vy, vz), (0.07, 0.06, 0.06), "metal_painted", segs=12, rings=6)
+    p.cyl((vx, vy, vz), 0.012, 0.06, "metal_painted", segs=8, axis="Z")
+    handwheel(p, (vx, vy, vz + 0.062), 0.048, "metal_rust")
+    return p, [], []
+
+
+def valve_panel():
+    """Manifold on a wall board: header with risers through the top edge, a supply from below, three gate valves with
+    brass handwheels, a pressure gauge and pipe clamps."""
+    w, h, d = S("valve_panel")
+    p = C.Part()
+    hw = w / 2
+    zp = 0.12
+    p.box((-hw, 0.0, 0.0), (hw, h, 0.015), "metal_painted")
+    p.cyl((-hw + 0.04, 0.32, zp), 0.045, w - 0.08, "metal_painted", segs=12, axis="X")
+    for x in (-hw + 0.04, hw - 0.04):
+        p.sphere((x, 0.32, zp), (0.012, 0.045, 0.045), "metal_painted", segs=10, rings=6)  # end caps
+    for x in (-0.24, 0.0, 0.24):
+        p.cyl((x, 0.32, zp), 0.028, h - 0.32, "metal_painted", segs=10)
+        p.sphere((x, 0.55, zp), (0.045, 0.05, 0.045), "metal_rust", segs=10, rings=6)
+        p.cyl((x, 0.55, zp), 0.014, 0.11, "metal_rust", segs=8, axis="Z")
+        handwheel(p, (x, 0.55, zp + 0.12), 0.055, "brass")
+        p.box((x - 0.035, 0.7, 0.015), (x + 0.035, 0.73, zp + 0.03), "metal_painted")  # clamp
+    p.cyl((0.33, 0.0, zp), 0.035, 0.32, "metal_painted", segs=10)
+    p.cyl((-0.33, 0.36, zp), 0.008, 0.07, "brass", segs=6)
+    p.cyl((-0.33, 0.47, zp - 0.02), 0.05, 0.04, "brass", segs=16, axis="Z")
+    p.cyl((-0.33, 0.47, zp + 0.02), 0.042, 0.003, "metal_painted", segs=16, axis="Z")
+    p.box((-0.333, 0.47, zp + 0.023), (-0.327, 0.505, zp + 0.025), "metal_rust")  # needle
+    return p, [], []
+
+
+def mop_bucket():
+    """Janitor's bucket on casters with a wringer box and its lever, the mop standing in it."""
+    w, h, d = S("mop_bucket")
+    p = C.Part()
+    hw, hd = w / 2, d / 2
+    y0, y1 = 0.06, 0.38
+    p.loft([rrect(0, 0, hw - 0.04, hd - 0.04, 0.07, 3, y0), rrect(0, 0, hw - 0.008, hd - 0.008, 0.09, 3, y1 - 0.02),
+            rrect(0, 0, hw, hd, 0.1, 3, y1), rrect(0, 0, hw - 0.02, hd - 0.02, 0.09, 3, y1),
+            rrect(0, 0, hw - 0.055, hd - 0.055, 0.06, 3, y0 + 0.03)], "plastic_old", cap0=True, cap1=True)
+    for x in (-hw + 0.07, hw - 0.07):
+        for z in (-hd + 0.07, hd - 0.07):
+            p.cyl((x - 0.012, 0.03, z), 0.03, 0.024, "plastic_old", segs=10, axis="X")
+            p.box((x - 0.02, 0.03, z - 0.02), (x + 0.02, y0 + 0.01, z + 0.02), "plastic_old")
+    p.box((-hw + 0.04, y1 - 0.02, -hd + 0.04), (hw - 0.04, y1 + 0.15, -0.03), "plastic_old", bevel=0.02, segs=2)  # wringer
+    p.tube([(hw - 0.05, y1 + 0.12, -0.1), (hw - 0.03, y1 + 0.3, -0.12), (hw - 0.03, 0.88, -0.14)], 0.014, "plastic_old", segs=8)
+    p.sphere((0.0, y1 - 0.02, 0.07), (0.12, 0.07, 0.1), "fabric_linen", segs=12, rings=6)  # mop head in the water
+    for k in range(5):
+        a = -0.9 + k * 0.45
+        p.tube([(0.02 * math.cos(a), y1 + 0.02, 0.07 + 0.02 * math.sin(a)), (0.1 * math.cos(a), y1 + 0.03, 0.07 + 0.09 * math.sin(a)),
+                (0.14 * math.cos(a), y1 - 0.01, 0.07 + 0.12 * math.sin(a))], 0.012, "fabric_linen", segs=5, r_end=0.008)
+    piv = (0.0, 0.2, 0.07)  # handle: one straight stick from the mop head, leaning back against the wringer
+    p.cyl(piv, 0.012, 1.12, "wood_dark", segs=8, xf=rot("Z", 4, piv) @ rot("X", -12, piv))
+    return p, [], []
+
+
+# ================================================================================================ wave 2: pool, spa
+
+def lifeguard_chair():
+    """Tall pool-side chair: two splayed chrome A-frames (front legs carry the ladder steps), braces, seat,
+    backrest slats and armrests; foot pads keep the slanted tubes above the floor."""
+    w, h, d = S("lifeguard_chair")
+    p = C.Part()
+    r, pad = 0.022, 0.026
+    ys = 1.46
+
+    def leg(sx, zb, zt, ytop=ys, xt=0.31):
+        return [(sx * (w / 2 - pad), 0.012, zb), (sx * xt, ytop, zt)]
+    for sx in (-1, 1):
+        f, b = leg(sx, d / 2 - pad, 0.08), leg(sx, -d / 2 + pad, -0.17)
+        p.tube(f, r, "metal_chrome", segs=10)
+        p.tube(b + [(sx * 0.30, h - r - 0.01, -0.24)], r, "metal_chrome", segs=10)
+        p.sphere((sx * 0.30, h - r - 0.01, -0.24), r * 1.05, "metal_chrome", segs=8, rings=5)
+        for (x, z) in (f[0][::2], b[0][::2]):  # foot pads: the slanted tube ends stay above the floor
+            p.cyl((x, 0.0, z), pad, 0.012, "metal_chrome", segs=10)
+        for t in (0.34, 0.68):  # side braces
+            pa = [f[0][k] + (f[1][k] - f[0][k]) * t for k in range(3)]
+            pb = [b[0][k] + (b[1][k] - b[0][k]) * t for k in range(3)]
+            p.tube([pa, pb], 0.014, "metal_chrome", segs=8)
+        p.tube([(sx * 0.31, ys + 0.06, 0.12), (sx * 0.32, ys + 0.24, 0.1), (sx * 0.305, ys + 0.26, -0.21)], 0.016, "metal_chrome",
+               segs=8)  # armrest
+    p.tube([(-0.34, 0.75, -0.3), (0.34, 0.75, -0.3)], 0.014, "metal_chrome", segs=8)
+    for t in (0.24, 0.48, 0.72):  # steps between the front legs
+        y = 0.012 + (ys - 0.012) * t
+        x = (w / 2 - pad) + (0.31 - (w / 2 - pad)) * t
+        z = (d / 2 - pad) + (0.08 - (d / 2 - pad)) * t
+        p.box((-x + 0.01, y - 0.015, z - 0.06), (x - 0.01, y + 0.015, z + 0.06), "plastic_white", bevel=0.006)
+    p.box((-0.32, ys, -0.21), (0.32, ys + 0.06, 0.15), "plastic_white", bevel=0.012, segs=2)
+    for y in (1.66, 1.78, 1.9):
+        z = -0.17 - (y - ys) * 0.15
+        p.box((-0.3, y, z - 0.012), (0.3, y + 0.08, z + 0.012), "plastic_white", bevel=0.005, xf=rot("X", -8, (0.0, y, z)))
+    return p, [], []
+
+
+def shower_head():
+    """Wall shower: mixer with escutcheon and two lever handles, riser pipe, top wall bracket, arm and rose."""
+    w, h, d = S("shower_head")
+    p = C.Part()
+    my = 0.065
+    p.cyl((0.0, my, 0.0), 0.065, 0.008, "metal_chrome", segs=16, axis="Z")
+    p.cyl((0.0, my, 0.008), 0.03, 0.045, "metal_chrome", segs=12, axis="Z", r2=0.026)
+    for sx in (-1, 1):
+        p.tube([(sx * 0.02, my, 0.035), (sx * 0.085, my, 0.035)], 0.01, "metal_chrome", segs=8)
+        xa, xb = sorted((sx * 0.08, sx * w / 2))
+        p.box((xa, my - 0.012, 0.025), (xb, my + 0.012, 0.045), "metal_chrome", bevel=0.004)  # lever handle
+    p.cyl((0.0, my + 0.03, 0.03), 0.011, 0.44, "metal_chrome", segs=10)
+    p.cyl((0.0, h - 0.03, 0.0), 0.03, 0.03, "metal_chrome", segs=12, axis="Z")
+    p.tube([(0.0, h - 0.03, 0.03), (0.0, h - 0.03, 0.12), (0.0, h - 0.06, 0.18), (0.0, h - 0.115, 0.193)], 0.011, "metal_chrome",
+           segs=10)
+    p.lathe([(0.0, 0.0), (0.07, 0.0), (0.07, 0.012), (0.03, 0.05), (0.012, 0.062), (0.0, 0.064)], "metal_chrome", segs=16,
+            xf=move(0.0, h - 0.17, d - 0.07) @ rot("X", -35))
+    return p, [], []
+
+
+def sauna_bench():
+    """Sauna bench against the wall (hide: under it): slatted seat on four frames, three backrest boards on the back
+    posts, a wooden bucket with hoops and a ladle on the seat end."""
+    w, h, d = S("sauna_bench")
+    p = C.Part()
+    hw = w / 2
+    m = "sauna_wood"
+    seat = 0.45
+    for x in (-hw + 0.04, -0.36, 0.36, hw - 0.04):
+        p.box((x - 0.022, 0.0, d - 0.09), (x + 0.022, seat - 0.03, d - 0.045), m, bevel=0.004)
+        p.box((x - 0.022, 0.0, 0.0), (x + 0.022, h - 0.002, 0.045), m, bevel=0.004)
+        p.box((x - 0.022, seat - 0.075, 0.045), (x + 0.022, seat - 0.03, d - 0.02), m, bevel=0.004)
+    for i in range(5):
+        z0 = 0.075 + i * 0.11
+        p.box((-hw, seat - 0.03, z0), (hw, seat, z0 + 0.085), m, bevel=0.005)
+    for y in (0.56, 0.69, 0.82):
+        p.box((-hw, y, 0.045), (hw, y + 0.08, 0.07), m, bevel=0.005, xf=rot("X", -4, (0.0, y, 0.045)))
+    bc = (0.72, 0.0, 0.32)
+    p.lathe([(0.0, seat), (0.1, seat), (0.12, seat + 0.17), (0.11, seat + 0.17), (0.09, seat + 0.015), (0.0, seat + 0.015)], m, segs=14,
+            c=bc)
+    for (yy, rr) in ((0.04, 0.109), (0.13, 0.12)):
+        p.cyl((bc[0], seat + yy, bc[2]), rr, 0.02, m, segs=14, caps=False)
+    p.tube([(bc[0] + 0.02, seat + 0.06, bc[2]), (bc[0] + 0.09, seat + 0.17, bc[2] + 0.02), (bc[0] + 0.26, seat + 0.26, bc[2] + 0.05)],
+           0.008, m, segs=6)
+    p.lathe([(0.0, seat + 0.03), (0.035, seat + 0.03), (0.04, seat + 0.07), (0.0, seat + 0.065)], m, segs=10,
+            c=(bc[0] + 0.0, 0.0, bc[2]))
+    return p, [], []
+
+
+def towel_rack():
+    """Chrome ladder towel rail on four wall posts, a towel draped over one rung."""
+    w, h, d = S("towel_rack")
+    p = C.Part()
+    zr, r = d - 0.025, 0.016
+    for sx in (-1, 1):
+        x = sx * (w / 2 - r)
+        p.cyl((x, r, zr), r, h - 2 * r, "metal_chrome", segs=10)
+        for y in (r, h - r):
+            p.sphere((x, y, zr), r, "metal_chrome", segs=10, rings=6)
+        for y in (0.12, h - 0.12):
+            p.cyl((x, y, 0.0), 0.011, zr, "metal_chrome", segs=8, axis="Z")
+            p.cyl((x, y, 0.0), 0.024, 0.006, "metal_chrome", segs=12, axis="Z")
+    for k in range(7):
+        p.cyl((-w / 2 + 0.03, 0.1 + k * 0.13, zr), 0.01, w - 0.06, "metal_chrome", segs=8, axis="X")
+    yr, rr = 0.62, 0.016
+
+    def towel(u, v):
+        x = -0.2 + 0.4 * u
+        wav = 0.003 * math.sin(u * 9.0 + v * 2.0)
+        if v < 0.45:
+            t = v / 0.45
+            return (x, 0.3 + (yr - 0.3) * t, zr + rr + 0.006 * (1 - t) + wav)
+        if v < 0.55:
+            a = math.pi * (v - 0.45) / 0.1
+            return (x, yr + rr * math.sin(a), zr + rr * math.cos(a))
+        t = (v - 0.55) / 0.45
+        return (x, yr - (yr - 0.4 - 0.03 * math.sin(u * 7)) * t, zr - rr - 0.005 * t + wav)
+    p.sheet(towel, 8, 14, "fabric_linen", thick=0.004)
+    return p, [], []
+
+
+# ================================================================================================ wave 2: penthouse
+
+def _piano_outline():
+    """Grand piano case outline (x, z), keyboard toward +Z: front edge at z = 0.31 (the front lid hinge line),
+    straight bass side on -X, S-shaped bentside on +X, rounded tail at z = -0.95. Counter-clockwise from above."""
+    def bez(p0, p1, p2, p3, n):
+        out = []
+        for i in range(1, n + 1):
+            t = i / n
+            a, b, c_, e = (1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t * t * (1 - t), t ** 3
+            out.append((a * p0[0] + b * p1[0] + c_ * p2[0] + e * p3[0], a * p0[1] + b * p1[1] + c_ * p2[1] + e * p3[1]))
+        return out
+    pts = [(-0.75, 0.31), (0.75, 0.31), (0.75, 0.15)]
+    pts += bez((0.75, 0.15), (0.75, -0.25), (0.22, -0.42), (0.08, -0.86), 10)
+    pts += bez((0.08, -0.86), (0.02, -1.0), (-0.62, -0.98), (-0.75, -0.62), 8)
+    return pts
+
+
+def grand_piano():
+    """Black lacquered grand, lid closed: case (rim) and lid as extrusions of the outline (a seam between them),
+    front lid flap, keybed with cheek blocks, 52 ivory and 36 black keys, name board, three tapered legs on casters,
+    pedal lyre with three pedals."""
+    w, h, d = S("grand_piano")
+    p = C.Part()
+    m, iv = "wood_lacquer_black", "ivory"
+    out = _piano_outline()
+    p.extrude(out, 0.62, 0.975, m, axis="Y")
+    p.extrude(out, 0.978, h, m, axis="Y")
+    p.extrude([(-0.75, 0.31), (0.75, 0.31), (0.75, 0.5), (-0.75, 0.5)], 0.62, 0.975, m, axis="Y")
+    p.extrude([(-0.75, 0.313), (0.75, 0.313), (0.75, 0.5), (-0.75, 0.5)], 0.978, h, m, axis="Y")
+    p.box((-0.75, 0.6, 0.5), (0.75, 0.68, 0.93), m)  # keybed
+    for sx in (-1, 1):
+        xa, xb = sorted((sx * 0.75, sx * 0.69))
+        p.box((xa, 0.6, 0.5), (xb, 0.8, d / 2), m, bevel=0.008)
+    p.box((-0.69, 0.66, 0.925), (0.69, 0.71, d / 2), m)  # key slip
+    p.box((-0.69, 0.72, 0.5), (0.69, 0.83, 0.66), m, bevel=0.004)  # name board / fallboard folded back
+    kw = 1.38 / 52
+    for i in range(52):
+        x0 = -0.69 + i * kw
+        p.box((x0 + 0.0006, 0.70, 0.66), (x0 + kw - 0.0006, 0.722, 0.92), iv)
+        if "ABCDEFG"[i % 7] in "ACDFG" and i < 51:
+            xc = x0 + kw
+            p.box((xc - 0.0065, 0.722, 0.66), (xc + 0.0065, 0.735, 0.80), m)
+    for (x, z) in ((-0.66, 0.42), (0.66, 0.42), (-0.25, -0.78)):
+        p.loft([[(x - 0.045, 0.6, z - 0.045), (x + 0.045, 0.6, z - 0.045), (x + 0.045, 0.6, z + 0.045), (x - 0.045, 0.6, z + 0.045)],
+                [(x - 0.032, 0.07, z - 0.032), (x + 0.032, 0.07, z - 0.032), (x + 0.032, 0.07, z + 0.032), (x - 0.032, 0.07, z + 0.032)]],
+               m, cap0=True, cap1=True)
+        p.cyl((x - 0.012, 0.035, z), 0.035, 0.024, m, segs=10, axis="X")
+        p.box((x - 0.02, 0.035, z - 0.012), (x + 0.02, 0.07, z + 0.012), m)
+    for sx in (-1, 1):
+        p.box((sx * 0.07 - 0.014, 0.1, 0.6), (sx * 0.07 + 0.014, 0.6, 0.63), m, bevel=0.004)  # lyre posts
+    p.box((-0.15, 0.05, 0.57), (0.15, 0.12, 0.68), m, bevel=0.008)  # pedal box
+    for x in (-0.06, 0.0, 0.06):
+        p.box((x - 0.012, 0.075, 0.66), (x + 0.012, 0.088, 0.75), iv, bevel=0.003)
+    return p, [], []
+
+
+def bar_counter():
+    """Hotel bar: panelled wood front with raised fields, brass foot rail on brackets, end panels, marble top with a
+    brass nosing; staff side with a work shelf, a lower shelf and dividers, open for hiding behind."""
+    w, h, d = S("bar_counter")
+    p = C.Part()
+    hw, hd = w / 2, d / 2
+    fz = hd - 0.09
+    p.box((-hw + 0.04, 0.10, fz - 0.04), (hw - 0.04, h - 0.05, fz), "wood_panel")
+    p.box((-hw + 0.05, 0.0, fz - 0.06), (hw - 0.05, 0.10, fz - 0.02), "wood_panel")
+    n = 6
+    fw = (w - 0.08 - 0.08 * (n + 1)) / n
+    for i in range(n):
+        x0 = -hw + 0.04 + 0.08 + i * (fw + 0.08)
+        p.box((x0, 0.2, fz), (x0 + fw, h - 0.2, fz + 0.012), "wood_panel", bevel=0.015)
+    p.tube([(-hw + 0.12, 0.17, hd - 0.04), (hw - 0.12, 0.17, hd - 0.04)], 0.022, "brass", segs=10)
+    for x in (-hw + 0.25, -0.4, 0.4, hw - 0.25):
+        p.tube([(x, 0.17, fz), (x, 0.17, hd - 0.04)], 0.012, "brass", segs=8)
+    for x in (-hw + 0.12, hw - 0.12):
+        p.sphere((x, 0.17, hd - 0.04), 0.026, "brass", segs=10, rings=6)
+    for sx in (-1, 1):
+        xa, xb = sorted((sx * hw, sx * (hw - 0.04)))
+        p.box((xa, 0.0, -hd + 0.02), (xb, h - 0.05, fz), "wood_panel", bevel=0.006)
+    p.box((-hw, h - 0.05, -hd), (hw, h, hd), "marble_top", bevel=0.006)
+    p.box((-hw + 0.005, h - 0.065, hd - 0.012), (hw - 0.005, h - 0.05, hd - 0.002), "brass")
+    p.box((-hw + 0.04, 0.78, -hd + 0.02), (hw - 0.04, 0.80, fz - 0.04), "wood_panel")
+    p.box((-hw + 0.04, 0.35, -hd + 0.06), (hw - 0.04, 0.37, fz - 0.04), "wood_panel")
+    p.box((-hw + 0.04, 0.0, -hd + 0.06), (hw - 0.04, 0.10, fz - 0.04), "wood_panel")
+    for x in (-0.6, 0.0, 0.6):
+        p.box((x - 0.01, 0.10, -hd + 0.06), (x + 0.01, 0.78, fz - 0.04), "wood_panel")
+    return p, [], []
+
+
+def bar_stool():
+    """Brass bar stool: domed base, column, foot ring on three spokes, brass seat pan, padded leather cushion."""
+    w, h, d = S("bar_stool")
+    p = C.Part()
+    r = w / 2
+    p.lathe([(0.0, 0.0), (r, 0.0), (r, 0.012), (r - 0.04, 0.03), (0.04, 0.05), (0.03, 0.06), (0.0, 0.06)], "brass", segs=24)
+    p.cyl((0.0, 0.06, 0.0), 0.026, 0.64, "brass", segs=12)
+    ring = [(0.16 + 0.011 * math.cos(2 * math.pi * i / 6), 0.3 + 0.011 * math.sin(2 * math.pi * i / 6)) for i in range(6)]
+    p.lathe(ring, "brass", segs=20, loop=True)
+    for k in range(3):
+        a = 2 * math.pi * k / 3
+        p.tube([(0.02 * math.cos(a), 0.3, 0.02 * math.sin(a)), (0.152 * math.cos(a), 0.3, 0.152 * math.sin(a))], 0.008, "brass", segs=6)
+    p.lathe([(0.0, 0.69), (0.15, 0.69), (0.172, 0.708), (0.0, 0.708)], "brass", segs=20)
+    p.lathe([(0.0, 0.704), (0.178, 0.704), (0.192, 0.72), (0.197, 0.745), (0.192, 0.77), (0.172, 0.79), (0.12, 0.798), (0.0, h)],
+            "leather_old", segs=24)
+    return p, [], []
+
+
+def floor_lamp():
+    """Brass standard lamp: stepped base, pole with two collars, socket, harp and finial, linen drum shade (a closed
+    thin shell, seen from inside and out)."""
+    w, h, d = S("floor_lamp")
+    p = C.Part()
+    p.lathe([(0.0, 0.0), (0.14, 0.0), (0.14, 0.012), (0.12, 0.025), (0.05, 0.04), (0.03, 0.06), (0.0, 0.06)], "brass", segs=20)
+    p.cyl((0.0, 0.06, 0.0), 0.011, 1.22, "brass", segs=10)
+    for y in (0.5, 0.9):
+        p.lathe([(0.0, y - 0.015), (0.016, y - 0.015), (0.02, y), (0.016, y + 0.015), (0.0, y + 0.015)], "brass", segs=10)
+    p.lathe([(0.0, 1.28), (0.02, 1.28), (0.022, 1.36), (0.0, 1.36)], "brass", segs=10)
+    for sx in (-1, 1):
+        p.tube([(sx * 0.02, 1.3, 0.0), (sx * 0.06, 1.36, 0.0), (sx * 0.06, 1.52, 0.0), (sx * 0.01, h - 0.04, 0.0)], 0.004, "brass",
+               segs=5)
+    p.sphere((0.0, h - 0.02, 0.0), 0.02, "brass", segs=10, rings=6)
+    r0, r1, y0, y1, t = w / 2, 0.15, 1.24, 1.6, 0.004
+    p.lathe([(r0, y0), (r1, y1), (r1 - t, y1), (r0 - t, y0)], "fabric_linen", segs=24, loop=True)
+    return p, [], []
+
+
+def bed_king():
+    """Penthouse king bed against the wall: the double bed's base, spread and pillows (bed()) with a tall tufted
+    velvet headboard between wooden posts, plus a velvet bolster; shifted so the headboard back is on the wall."""
+    w, h, d = S("bed_king")
+    p, _c, _a = bed("bed_king", velvet=True)
+    for v in p.bm.verts:
+        v.co.z += d / 2
+    return p, [], []
+
+
+def bookshelf():
+    """Hotel office bookcase: carcass with crown and plinth, four shelves, rows of ledgers and paperbacks (some
+    leaning, one horizontal stack per shelf), archive boxes on the top shelf, a framed photo of the hotel."""
+    w, h, d = S("bookshelf")
+    p = C.Part()
+    hw = w / 2
+    m = "wood_dark"
+    p.box((-hw, 0.0, 0.0), (-hw + 0.025, h - 0.04, d - 0.01), m)
+    p.box((hw - 0.025, 0.0, 0.0), (hw, h - 0.04, d - 0.01), m)
+    p.box((-hw, h - 0.04, 0.0), (hw, h, d), m, bevel=0.01, segs=2)
+    p.box((-hw + 0.025, 0.0, 0.03), (hw - 0.025, 0.08, d - 0.03), m)
+    p.box((-hw + 0.025, 0.08, 0.0), (hw - 0.025, h - 0.04, 0.012), m)
+    shelves = [0.08, 0.46, 0.84, 1.22, 1.6]
+    p.box((-hw + 0.025, 0.06, 0.012), (hw - 0.025, 0.08, d - 0.015), m)
+    for y in shelves[1:]:
+        p.box((-hw + 0.025, y - 0.022, 0.012), (hw - 0.025, y, d - 0.015), m, bevel=0.003)
+    k = 0
+    for si, y in enumerate(shelves):
+        lim = (shelves[si + 1] - 0.022 if si + 1 < len(shelves) else h - 0.04) - y - 0.012
+        x = -hw + 0.03
+        if si == len(shelves) - 1:  # archive boxes
+            while x < hw - 0.3:
+                bw = 0.26 + 0.06 * hash01(si, x)
+                p.box((x, y, 0.03), (x + bw, y + min(0.27, lim), d - 0.03), "cardboard", bevel=0.004,
+                      xf=rot("Y", (hash01(x, 2.0) - 0.5) * 5, (x + bw / 2, y, d / 2)))
+                x += bw + 0.02
+            continue
+        stack_at, stacked = -0.3 + 0.5 * hash01(si, 9.0), False
+        while x < hw - 0.03:
+            if si == 2 and 0.2 < x < 0.46:  # the framed photo's place
+                x = 0.46
+                continue
+            if not stacked and x >= stack_at:
+                stacked = True
+                for j in range(4):  # horizontal stack
+                    th = 0.025 + 0.015 * hash01(k, j)
+                    p.box((x, y + j * 0.04, d - 0.05 - 0.21), (x + 0.2, y + j * 0.04 + th, d - 0.05), "cardboard",
+                          xf=rot("Y", (hash01(k, j, 1.0) - 0.5) * 10, (x + 0.1, y, d - 0.15)))
+                x += 0.21
+                k += 1
+                continue
+            bw = 0.018 + 0.03 * hash01(k, 2.0)
+            bh = min(0.17 + 0.16 * hash01(k, 3.0), lim)
+            bd = 0.17 + 0.09 * hash01(k, 4.0)
+            if x + bw > hw - 0.03:
+                break
+            z1 = d - 0.025 - 0.02 * hash01(k, 5.0)
+            lean = 0.0
+            if hash01(k, 6.0) < 0.06 and x + bw + 0.09 < hw - 0.03:
+                lean = 12.0  # tipped to the right over its bottom-right corner, into a gap
+            p.box((x, y, z1 - bd), (x + bw, y + bh, z1), "cardboard",
+                  xf=rot("Z", -lean, (x + bw, y, z1)) if lean else None)
+            x += bw + 0.0015 + (bh * 0.22 + 0.01 if lean else 0.0)
+            k += 1
+    fx, fy, fz = 0.33, shelves[2], 0.2
+    tilt = rot("X", -12, (fx, fy, fz))
+    p.box((fx - 0.075, fy, fz - 0.012), (fx + 0.075, fy + 0.19, fz), "wood_dark", bevel=0.003, xf=tilt)
+    p.box((fx - 0.06, fy + 0.015, fz), (fx + 0.06, fy + 0.175, fz + 0.002), "paper_poster", xf=tilt)
+    return p, [], []
+
+
+def wall_safe():
+    """Small wall safe: steel body, door with hinge barrels, brass combination dial with a knurled ring, brass
+    T-handle."""
+    w, h, d = S("wall_safe")
+    p = C.Part()
+    hw = w / 2
+    zb = d - 0.022
+    p.box((-hw, 0.0, 0.0), (hw, h, zb), "metal_painted", bevel=0.01)
+    p.box((-hw + 0.03, 0.03, zb), (hw - 0.03, h - 0.03, zb + 0.012), "metal_painted", bevel=0.004)
+    for y in (0.08, h - 0.08):
+        p.cyl((-hw + 0.022, y - 0.03, zb + 0.006), 0.008, 0.06, "metal_painted", segs=8)
+    dc = (0.05, 0.27, zb + 0.012)
+    p.cyl(dc, 0.048, 0.004, "brass", segs=20, axis="Z")
+    p.lathe([(0.0, 0.0), (0.036, 0.0), (0.036, 0.007), (0.03, 0.01), (0.0, 0.01)], "brass", segs=20,
+            xf=move(dc[0], dc[1], dc[2] + 0.002) @ rot("X", 90))
+    p.box((dc[0] - 0.002, dc[1] + 0.036, dc[2]), (dc[0] + 0.002, dc[1] + 0.046, dc[2] + 0.006), "metal_painted")
+    p.cyl((0.05, 0.13, zb + 0.012), 0.012, 0.012, "brass", segs=10, axis="Z")
+    p.box((0.05 - 0.05, 0.13 - 0.008, d - 0.006), (0.05 + 0.05, 0.13 + 0.008, d), "brass", bevel=0.003)
+    return p, [], []
+
+
+def suite_wardrobe():
+    """Penthouse wardrobe in black lacquer: three bays, the side bays fixed panels with mirrors in brass frames, the
+    centre bay a door (child PROP_suite_wardrobe_door: hinge at its +X edge, extends to -X, opens with a POSITIVE
+    rotation about local Y like PROP_wardrobe_door) with a louvred upper part to see out of while hiding, a lower
+    panel with a brass inlay frame and a brass pull; rod, shelf and one hanger inside, clear of the hide eye."""
+    w, h, d = S("suite_wardrobe")
+    p = C.Part()
+    hw = w / 2
+    m, b = "wood_lacquer_black", "brass"
+    zf = d - 0.03
+    dx = 0.33
+    p.box((-hw, 0.08, 0.0), (-hw + 0.022, h - 0.06, zf), m)
+    p.box((hw - 0.022, 0.08, 0.0), (hw, h - 0.06, zf), m)
+    p.box((-hw + 0.022, 0.0, 0.0), (hw - 0.022, 0.012, zf), m)
+    p.box((-hw + 0.022, 0.08, 0.0), (hw - 0.022, 0.10, zf), m)
+    p.box((-hw + 0.022, h - 0.08, 0.0), (hw - 0.022, h - 0.06, zf), m)
+    p.box((-hw + 0.022, 0.10, 0.0), (hw - 0.022, h - 0.08, 0.012), m)
+    p.box((-hw + 0.012, 0.012, 0.04), (hw - 0.012, 0.08, zf - 0.03), m)
+    p.box((-hw, h - 0.06, 0.0), (hw, h, d - 0.004), m, bevel=0.012, segs=2)
+    p.box((-hw + 0.02, h - 0.036, d - 0.006), (hw - 0.02, h - 0.028, d), b)  # brass inlay line on the crown
+    for x in (-dx, dx):
+        p.box((x - 0.011, 0.10, 0.012), (x + 0.011, h - 0.08, zf), m)
+    p.box((-dx + 0.011, 1.98, 0.012), (dx - 0.011, 2.0, zf - 0.02), m)
+    p.tube([(-dx + 0.011, 1.92, 0.3), (dx - 0.011, 1.92, 0.3)], 0.012, b, segs=10)
+    x, hy = 0.17, 1.92
+    p.tube([(x, hy + 0.012, 0.30), (x, hy + 0.035, 0.30), (x + 0.02, hy + 0.04, 0.30), (x + 0.03, hy + 0.02, 0.30),
+            (x + 0.005, hy - 0.06, 0.30), (x - 0.2, hy - 0.2, 0.30), (x + 0.2, hy - 0.2, 0.30), (x + 0.005, hy - 0.06, 0.30)],
+           0.0025, b, segs=5)
+    for sx in (-1, 1):
+        xa, xb = sorted((sx * (dx + 0.011), sx * (hw - 0.022)))
+        p.box((xa, 0.10, zf), (xb, h - 0.08, zf + 0.02), m, bevel=0.004)
+        p.box((xa + 0.065, 0.35, zf + 0.02), (xb - 0.065, 1.95, zf + 0.023), "mirror_dirty")
+        p.frame((xa + xb) / 2, 1.15, (xb - xa) / 2 - 0.05, 0.815, [(0.0, zf + 0.02), (0.02, zf + 0.02), (0.02, zf + 0.025),
+                                                                   (0.004, zf + 0.026), (0.0, zf + 0.024)], b)
+    door = C.Part()
+    dw, dh, t = 2 * (dx + 0.009), (h - 0.08) - 0.10, 0.01
+    door.box((-dw, 0.0, -t), (-dw + 0.06, dh, t), m, bevel=0.003)
+    door.box((-0.06, 0.0, -t), (0.0, dh, t), m, bevel=0.003)
+    door.box((-dw + 0.06, 0.0, -t), (-0.06, 0.1, t), m, bevel=0.003)
+    door.box((-dw + 0.06, 0.1, -0.006), (-0.06, 0.82, 0.006), m)
+    door.box((-dw + 0.06, 0.82, -t), (-0.06, 0.9, t), m, bevel=0.003)
+    door.box((-dw + 0.06, dh - 0.1, -t), (-0.06, dh, t), m, bevel=0.003)
+    louvers(door, -dw + 0.06, -0.06, 0.9, dh - 0.1, 0.0, m)
+    door.frame(-dw / 2, 0.46, (dw - 0.12) / 2 - 0.04, 0.32, [(0.0, 0.006), (0.008, 0.006), (0.008, 0.009), (0.0, 0.009)], b)
+    xh = -dw + 0.035
+    door.tube([(xh, 0.86, t), (xh, 0.86, 0.016), (xh, 1.26, 0.016), (xh, 1.26, t)], 0.006, b, segs=8)
+    for y in (0.15, dh - 0.15):
+        door.cyl((0.0, y, 0.0), 0.006, 0.07, b, segs=8)
+    return p, [("PROP_suite_wardrobe_door", door, (dx + 0.009, 0.10, zf + 0.01))], []
+
+
+# ================================================================================================ wave 2: items
+
+def _digit_strokes(ch):
+    """Glyph strokes of a digit as rectangles (gx0, gy0, gx1, gy1) in a 1 x 1.6 box, x right, y up."""
+    s = 0.24
+    return {
+        "2": [(0, 1.6 - s, 1, 1.6), (1 - s, 0.8, 1, 1.6), (0, 0.8 - s / 2, 1, 0.8 + s / 2), (0, 0, s, 0.8), (0, 0, 1, s)],
+        "1": [(0.5 - s / 2, 0, 0.5 + s / 2, 1.6), (0.15, 1.25, 0.5, 1.6 - 0.02), (0.15, 0, 0.85, s)],
+        "4": [(0, 0.6, s, 1.6), (0, 0.6, 1, 0.6 + s), (0.62, 0, 0.62 + s, 1.6)],
+    }[ch]
+
+
+def item_room_key():
+    """The key of room 214: an old brass bit key on a split ring through a big turned-wood fob with '214' inlaid in
+    brass on top. Lying flat; the number reads upright from the +Z side (its up is -Z, like ITEM_note)."""
+    w, h, d = S("room_key", "items")
+    p = C.Part()
+    tx, tz0, tz1 = -0.018, -0.02, d / 2  # fob: hole end toward -Z
+    th = h - 0.004  # fob thickness; the split ring rises to h over the hole
+    tw, tl = 0.054, tz1 - tz0
+    cz = (tz0 + tz1) / 2
+    p.loft([rrect(tx, cz, tw / 2 - 0.004, tl / 2 - 0.004, 0.02, 3, 0.0), rrect(tx, cz, tw / 2, tl / 2, 0.024, 3, 0.004),
+            rrect(tx, cz, tw / 2, tl / 2, 0.024, 3, th - 0.004), rrect(tx, cz, tw / 2 - 0.005, tl / 2 - 0.005, 0.019, 3, th)],
+           "wood_dark", cap0=True, cap1=True)
+    hz = tz0 + 0.011
+    p.annulus((tx, th, hz), 0.0045, 0.0075, 0.0, 0.0012, "brass", segs=12, axis="Y")  # grommet round the hole
+    # '214' inlaid in brass, read from the +Z side looking down: the reader's right is +X and up is -Z (right = up x
+    # front with front +Y, as for ITEM_note), so glyph (gx right, gy up) -> node x = tx + gx, z = ztext - gy.
+    # Checked on a top-down render with screen-up = -Z (it read rotated 180 deg with x = tx - gx).
+    gw, gh, gap = 0.0105, 0.0168, 0.0035
+    sc = gh / 1.6
+    gx0s = [-(3 * gw + 2 * gap) / 2 + i * (gw + gap) for i in range(3)]
+    ztext, gy0 = cz + 0.008, -gh / 2
+    for gx0, ch in zip(gx0s, "214"):
+        for (a, b_, c, e) in _digit_strokes(ch):
+            p.box((tx + gx0 + a * gw, th - 0.0004, ztext - (gy0 + e * sc)), (tx + gx0 + c * gw, th + 0.001, ztext - (gy0 + b_ * sc)),
+                  "brass")
+    # split ring through the hole, tilted down from the fob top to the table
+    rc_x, rc_z, rr = tx, hz - 0.0145, 0.0145
+    ring = []
+    for i in range(15):
+        a = 2 * math.pi * i / 14
+        z = rc_z + rr * math.cos(a)
+        ring.append((rc_x + rr * math.sin(a), 0.0026 + th * (z - (rc_z - rr)) / (2 * rr), z))
+    p.tube(ring, 0.0016, "brass", segs=5, caps=False)
+    # the key: flat bow on the ring's low side, shank toward +X / -Z, bit sticking out toward -Z
+    bow = (rc_x + 0.004, rc_z - rr - 0.001)  # the ring's low side passes through the bow's eye
+    p.annulus((bow[0], 0.0, bow[1]), 0.0055, 0.0095, 0.0, 0.003, "brass", segs=14, axis="Y")
+    n_ = math.hypot(1.0, 0.3)
+    ux, uz = 1.0 / n_, -0.3 / n_
+    s0 = (bow[0] + ux * 0.009, 0.0018, bow[1] + uz * 0.009)
+    s1 = (s0[0] + ux * 0.05, 0.0018, s0[2] + uz * 0.05)
+    p.tube([s0, s1], 0.0018, "brass", segs=6)
+    p.sphere((s0[0], 0.0028, s0[2]), 0.0028, "brass", segs=8, rings=4)  # collar, resting on the table (was 1 mm under)
+    p.box((s1[0] - 0.008, 0.0, s1[2] - 0.012), (s1[0], 0.0036, s1[2]), "brass",
+          xf=rot("Y", math.degrees(math.atan2(-uz, ux)), (s1[0], 0.0, s1[2])))
+    return p, [], []
+
+
 # ================================================================================================ registry + build
 
 PROP_BUILDERS = {
@@ -1166,9 +2056,18 @@ PROP_BUILDERS = {
     "filing_cabinet": filing_cabinet, "rug": rug, "poster": poster, "mannequin": mannequin, "sun_lounger": sun_lounger,
     "pool_ladder": pool_ladder, "suitcase": suitcase, "crt_tv_floor": crt_tv_floor, "ceiling_fluo": ceiling_fluo,
     "ceiling_bulb": ceiling_bulb, "wall_sconce": wall_sconce, "chandelier": chandelier, "exit_sign": exit_sign,
+    # wave 2 (M5 floors)
+    "ice_machine": ice_machine, "room_service_tray": room_service_tray, "minibar": minibar,
+    "stove_industrial": stove_industrial, "counter_steel": counter_steel, "sink_steel": sink_steel, "fridge_tall": fridge_tall,
+    "washing_machine": lambda: laundry_machine("washing_machine"), "dryer": lambda: laundry_machine("dryer"),
+    "laundry_table": laundry_table, "boiler": boiler, "water_heater": water_heater, "pipe_run": pipe_run,
+    "valve_panel": valve_panel, "mop_bucket": mop_bucket, "lifeguard_chair": lifeguard_chair, "shower_head": shower_head,
+    "sauna_bench": sauna_bench, "towel_rack": towel_rack, "grand_piano": grand_piano, "bar_counter": bar_counter,
+    "bar_stool": bar_stool, "bed_king": bed_king, "floor_lamp": floor_lamp, "bookshelf": bookshelf, "wall_safe": wall_safe,
+    "suite_wardrobe": suite_wardrobe,
 }
 ITEM_BUILDERS = {"fuse": item_fuse, "keycard": item_keycard, "manager_key": item_manager_key, "fuel_can": item_fuel_can,
-                 "battery": item_battery, "note": item_note}
+                 "battery": item_battery, "note": item_note, "room_key": item_room_key}
 HELD_BUILDERS = {"flashlight": held_flashlight, "camcorder": held_camcorder}
 GROUPS = {"props": ("props", PROP_BUILDERS), "items": ("items", ITEM_BUILDERS), "held": ("handheld", HELD_BUILDERS)}
 
@@ -1244,8 +2143,8 @@ def build_group(name):
             C.context_plane("CTX_wall_%s" % kind, (sx - m, 0.0, sz - 0.05), (sx + m, H_ROOM, sz), coll)
         if pl == "ceiling":
             C.context_plane("CTX_ceil_%s" % kind, (sx - m, H_ROOM, sz - m), (sx + m, H_ROOM + 0.05, sz + m), coll)
-    size, dist = AO[name]
-    img = C.bake_ao(meshes, size, "AO_" + name, dist)
+    size, dist, samples = AO[name]
+    img = C.bake_ao(meshes, size, "AO_" + name, dist, samples=samples)
     for ob in roots.values():
         ob.location = (0.0, 0.0, 0.0)
     for o in [o for o in bpy.data.objects if o.name.startswith("CTX_")]:

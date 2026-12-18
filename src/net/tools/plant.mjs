@@ -2,6 +2,7 @@
 // and is not a check). Run from the repo root:
 //   node src/net/tools/plant.mjs            run every plant
 //   node src/net/tools/plant.mjs --restore  only put back sources left mutated by an interrupted run
+//   PLANT_ONLY=<text> node src/net/tools/plant.mjs   only the plants whose description contains <text>
 // Crash safety: before a file is mutated its original is saved to <os tmp>/ektos-net-plant/ with a manifest. The
 // original is put back after each plant, on SIGINT/SIGTERM/SIGHUP/exit, and, if the process was killed hard (no
 // handler runs), at the start of the next run (or --restore). Do not run it while someone else edits src/net.
@@ -25,7 +26,7 @@ const M = [
   ['src/net/session.ts', "if (this.role === 'client' && now - this.lastHeard > TIMEOUT_MS - CHECK_MS) {", 'if (false) {', 'src/net/session.test.ts', 'client heartbeat timeout disabled'],
   ['src/net/session.ts', "if (this.role === 'client' && now - this.lastHeard > TIMEOUT_MS - CHECK_MS) {", "if (this.role === 'client' && now - this.lastHeard > TIMEOUT_MS + 2000) {", 'src/net/session.test.ts', 'client heartbeat 2 s too slow'],
   ['src/net/session.ts', 'if (m.k !== this.epoch || m.snap.tick <= this.lastTick)', 'if (m.snap.tick <= this.lastTick)', 'src/net/session.test.ts', 'epoch gate removed'],
-  ['src/net/session.ts', "s.link.send('rel', encodeHost({ t: 'ev', k: this.epoch, events }));", "s.link.send('rel', encodeHost({ t: 'ev', k: this.epoch, events: [...events].reverse() }));", 'src/net/session.test.ts', 'event batch order reversed'],
+  ['src/net/session.ts', "let data = encodeHost({ t: 'ev', k: this.epoch, events });", "let data = encodeHost({ t: 'ev', k: this.epoch, events: [...events].reverse() });", 'src/net/session.test.ts', 'event batch order reversed'],
   ['src/net/session.ts', 'for (let i = 1; i <= NET.maxPlayers; i++) {', 'for (let i = 1; i <= NET.maxPlayers + 1; i++) {', 'src/net/session.test.ts', '5th player admitted'],
   ['src/net/session.ts', "if (msg.version !== PROTOCOL_VERSION) { this.reject(link, 'version_mismatch'); return; }", '', 'src/net/session.test.ts', 'version check removed'],
   ['src/net/session.ts', 'if (this.snapRate.step()) snapDue = true;', 'snapDue = true;', 'src/net/session.test.ts', 'snapshot every step (30 Hz)'],
@@ -47,6 +48,39 @@ const M = [
   ['src/net/peer.ts', '    gone?.();\n', '', 'src/net/peer.test.ts', 'a closed PeerLink is never forgotten by its transport'],
   ['src/net/roomcode.json', '"generate": "ABGDEZHKLMNXPSTFW"', '"generate": "ABGDEZHKLMNXPSTFWR"', 'src/net/roomcode.test.ts', 'R (Rho looks like P) allowed in codes'],
   ['src/net/roomcode.ts', ".normalize('NFD').replace(/[\\u0300-\\u036F]/g, '')", '', 'src/net/roomcode.test.ts', 'accents not stripped'],
+  ["src/net/codec.ts", "  if (hasV || d !== undefined) a.push(hasV ? m.variant : null);\n", "", "src/net/codec.test.ts", "monster variant not encoded"],
+  ["src/net/codec.ts", "  if (d !== undefined) a.push(d === null ? 0 : [d.outfit, d.name]);", "  if (d) a.push([d.outfit, d.name]);", "src/net/codec.test.ts", "disguise null not encoded"],
+  ["src/net/codec.ts", "const rqp = (v: number) => Math.round(fin(v) * RQ.pos);", "const rqp = (v: number) => Math.round(fin(v) * RQ.pos / 10) * 10;", "src/net/codec.test.ts", "reel positions at 1 cm (not exact for replay frames)"],
+  ["src/net/codec.ts", "    if (Array.isArray(result.reel)) {", "    if (Array.isArray(result.reel) && false) {", "src/net/codec.test.ts", "packed reel never unpacked"],
+  ["src/net/codec.ts", "      if (!reel) console.warn('[net] RoundResult.reel is malformed; roundEnd delivered without it');", "      if (!reel) fail();", "src/net/codec.test.ts", "a malformed reel throws away the whole event batch"],
+  ["src/net/codec.ts", "    return { ...ev, result: { ...ev.result, reel: packReel(ev.result.reel) } };", "    return { ...ev, result: { ...ev.result, reel: packReel(ev.result.reel) } }; // eslint-disable-line\n  } finally { /* planted */ }\n  try {", "src/net/codec.test.ts", "an unpackable reel aborts the roundEnd at the host"],
+  ["src/net/session.ts", "if (!sim || this.simEnded || this.pausedFlag) return; // paused", "if (!sim || this.simEnded) return; // paused", "src/net/session.wave2.test.ts", "pause does not stop the Sim"],
+  ["src/net/session.ts", "if (!sim || this.simEnded || this.pausedFlag) return; // paused", "if (!sim || this.simEnded) return; if (this.pausedFlag) { this.acc += elapsed; return; } // paused", "src/net/session.wave2.test.ts", "paused time piles up and is caught up on resume"],
+  ["src/net/session.ts", "    if (this.pausedFlag) return this.steps * DT + Math.min(this.acc, DT * NET.maxCatchUpSteps);\n", "", "src/net/session.wave2.test.ts", "host clock keeps running while paused"],
+  ["src/net/session.ts", "    if (this.slots.some((s) => !s.local && s.connected)) return false; // a remote player is here (in the round or waiting)\n", "", "src/net/session.wave2.test.ts", "pause allowed with other players in the round"],
+  ["src/net/session.ts", "if (this.slots.some((s) => !s.local && s.connected)) return false;", "if (this.slots.some((s) => !s.local && s.connected && s.inRound)) return false;", "src/net/session.wave2.test.ts", "pause allowed while a player waits in the lobby"],
+  ["src/net/session.ts", "      inRound: this.sim !== null,\n", "      inRound: false,\n", "src/net/session.wave2.test.ts", "LobbyState.inRound never set"],
+  ["src/net/session.ts", "seed = Math.trunc(opts.seed) >>> 0;", "void opts.seed;", "src/net/session.wave2.test.ts", "hostStart seed ignored"],
+  ["src/net/session.ts", "if (!this.depsReady) { this.startQueued = { ...opts }; return; }", "if (!this.depsReady) { this.startQueued = {}; return; }", "src/net/session.wave2.test.ts", "a queued hostStart loses its options"],
+  ["src/net/session.ts", "        if (m.snap.phase === 'ended' && this.roundActive) this.roundOver = true;\n", "", "src/net/session.wave2.test.ts", "an 'ended' snapshot does not mark the result as due"],
+  ["src/net/session.ts", "    return this.roundOver || (this.link.pendingRel?.() ?? 0) > 0;", "    return this.roundOver;", "src/net/session.wave2.test.ts", "a half-received chunked roundEnd is not reel_lost"],
+  ["src/net/session.ts", "      else core.onNotice('broker_lost', 'lost the broker; reconnecting (players in the room stay connected)');", "      else core.onError('broker_unreachable', 'lost the broker');", "src/net/session.wave2.test.ts", "broker loss on a running host reported as an 'error'"],
+  ["src/net/session.ts", "      for (const s of this.recipients(to)) {\n", "      for (const s of this.recipients(to)) {\n        if (ev.e === 'ping' && ev.from === s.id) continue;\n", "src/net/session.wave2.test.ts", "a player's own (mimicked) ping filtered out by the net layer"],
+  ["src/net/interp.ts", "if (recvMs - this.lateSince >= confirmMs) {", "if (false) {", "src/net/interp.test.ts", "arrival clock never rebuilt (a pause or host stall holds every remote entity ~2 s)"],
+  ["src/net/interp.ts", "NET.interpClockLateS * 1000, NET.interpClockConfirmS * 1000", "500, NET.interpClockConfirmS * 1000", "src/net/interp.test.ts", "arrival clock late threshold back at 0.5 s (a 0.3 s sim gap holds ~2 s)"],
+  ["src/net/interp.ts", "if (recvMs - this.lateSince >= confirmMs) {", "if (true) {", "src/net/interp.test.ts", "arrival clock rebuilt on the first late snapshot (a receiving-tab stall drops the view behind)"],
+  ["src/net/interp.ts", "      } else if (this.late.length > 0) this.late = [];", "      }", "src/net/interp.test.ts", "an on-time arrival does not end a run of late ones (jitter spikes rebuild the clock)"],
+  ["src/net/session.ts", "const code = fixed ?? makeRoomCode();", "const code = makeRoomCode();", "src/net/session.wave2.test.ts", "roomCode option ignored"],
+  ["src/net/session.ts", "if (e instanceof RoomTakenError && !fixed) continue;", "if (e instanceof RoomTakenError) continue;", "src/net/session.wave2.test.ts", "a taken fixed roomCode ends as broker_unreachable, not RoomTakenError"],
+  ["src/net/session.ts", "    if (!id) throw new RangeError(", "    if (!id && false) throw new RangeError(", "src/net/session.wave2.test.ts", "a roomCode that is not a code is not refused"],
+  ["src/net/session.ts", "      if (data.length > maxRelChars()) data = this.withoutReels(events, data.length);\n", "", "src/net/session.wave2.test.ts", "an 'ev' message over the rel limit is sent as is (its roundEnd never arrives over PeerJS)"],
+  ["src/net/peer.ts", "if (parts.length > NET.relMaxChunks) {", "if (false) {", "src/net/peer.test.ts", "PeerLink sends a message its receiver will drop"],
+  ["src/net/protocol.ts", "reel: { rev: REEL_REV, opt: REEL_OPT }, ", "", "src/net/codec.test.ts", "reel layout outside the version hash"],
+  ["src/net/codec.ts", "  let mask = 0;\n  REEL_OPT.forEach((k, b) => {", "  let mask = 0;\n  [...REEL_OPT].reverse().forEach((k, b) => {", "src/net/codec.test.ts", "codec packs reel fields in another bit order than WIRE_SHAPE hashes"],
+  ["src/net/session.ts", "const shut = () => { transport?.farewell?.(); for", "const shut = () => { for", "src/net/session.wave2.test.ts", "host leaves without the broker farewell (a lost connection close costs the players the 7.9 s heartbeat)"],
+  ["src/net/peer.ts", "peer.socket.send({ ...FAREWELL_MSG, dst: l.remote });", "peer.socket.send({ type: 'LEAVE', dst: l.remote });", "src/net/peer.test.ts", "farewell sent as a PeerJS LEAVE (the PeerServer drops the host instead of telling the player)"],
+  ["src/net/peer.ts", "o.type === FAREWELL_MSG.type && o.src === hostPeerId && o.payload?.ektosFarewell === 1", "o.type === FAREWELL_MSG.type && o.payload?.ektosFarewell === 1", "src/net/peer.test.ts", "a farewell from any host closes the link (src not checked)"],
+  ["src/net/peer.ts", "if (!peer || peer.destroyed || peer.disconnected) return 0;", "if (!peer || peer.destroyed) return 0;", "src/net/peer.test.ts", "farewell counted as sent while the broker is gone"],
 ];
 
 const BAK = join(tmpdir(), 'ektos-net-plant');
@@ -78,7 +112,9 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => onSigna
 process.on('exit', () => restoreLeftovers('exit'));
 
 let bad = 0;
+const ONLY = process.env.PLANT_ONLY ?? ''; // run only the plants whose description contains this
 for (const [file, from, to, test, what] of M) {
+  if (ONLY && !what.includes(ONLY)) continue;
   const orig = readFileSync(file, 'utf8');
   if (!orig.includes(from)) { console.log(`PLANT MISSING  ${what} (pattern not found in ${file})`); bad++; continue; }
   if (to && orig.replace(from, to) === orig) { console.log(`PLANT NO-OP  ${what}`); bad++; continue; }
@@ -95,5 +131,6 @@ for (const [file, from, to, test, what] of M) {
   }
 }
 // sources are byte-identical to before the run
-console.log(bad ? `PLANT=FAIL (${bad})` : `PLANT=OK (${M.length} planted, all caught)`);
-process.exit(bad ? 1 : 0);
+const ran = ONLY ? M.filter((m) => m[4].includes(ONLY)).length : M.length;
+console.log(ran === 0 ? 'PLANT=FAIL (NOT EXERCISED: no plant matched)' : bad ? `PLANT=FAIL (${bad})` : `PLANT=OK (${ran} planted, all caught)`);
+process.exit(bad || ran === 0 ? 1 : 0);

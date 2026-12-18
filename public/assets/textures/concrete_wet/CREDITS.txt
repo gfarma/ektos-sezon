@@ -1,0 +1,17 @@
+asset: polyhaven:garage_floor
+page: https://polyhaven.com/a/garage_floor
+download: https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/garage_floor/garage_floor_diff_1k.jpg
+author: Jenelle van Heerden
+licence: CC0 1.0 Universal (public domain)
+date: 2026-12-13
+materials: concrete_wet
+maps: color, normal, orm
+process: {"modulate":{"saturation":0.45}}
+orm_sources: ao=map roughness=map metalness=map
+hash: 9d61c9c3923932ca
+file: color.ktx2 184860
+file: normal.ktx2 611168
+file: orm.ktx2 188174
+file: color_512.ktx2 63594
+file: normal_512.ktx2 151537
+file: orm_512.ktx2 65613

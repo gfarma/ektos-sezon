@@ -3,22 +3,28 @@
 Written by `tools/fetch_audio.mjs` when it downloads (do not edit by hand; edit `src/config/audio.json` `assets`/`sources` and re-run).
 Every source page was checked at download time: its licence field lists CC0 and it names the author below; where the archive
 carries a licence file (Kenney packs, Thwack Sounds) that file was checked for CC0 too. CC0 needs no credit; we credit anyway.
-Procedural sounds (ids with `synth` in audio.json: static, hums, stingers, beeps, buzz, ticks, drips, ambience beds) are generated
-in code (`src/audio/procedural.ts`) and have no external source.
+Procedural sounds (ids with `synth` in audio.json: static, hums, stingers, beeps, buzz, ticks, drips, the piano note, the music box,
+ambience beds and room reverbs) are generated in code (`src/audio/procedural.ts`) and have no external source. Ids with `mix`
+(e.g. `power_down` = recorded breaker clunk + synthesized hum) are layered at load from the ids they name.
 
 Override seam: a file in `public/assets/audio/override/` replaces the built-in one when its id is listed in
 `public/assets/audio/override/manifest.json` (static hosting cannot list a folder). The game logs `[audio] overrides: N found`.
-The ambience beds have ids too (`amb_rain`, `amb_sea`, `amb_wind`, `amb_hiss`): listing one replaces that procedural loop with
+The ambience beds have ids too (every `amb_*` id in audio.json, e.g. `amb_rain`, `amb_boiler`, `amb_lapping`): listing one replaces that procedural loop with
 the file (looped with a crossfade, scaled to the RMS of the procedural bed it replaces, then through the same bed filters).
+An override plays as it is: it also replaces built entries whole (a `mix` such as `power_down` is not layered, a `compose`
+entry such as `knock` or `bell_hunt` is not re-assembled into several hits). If every file of an override fails to load,
+the built-in sound plays instead and the console names the id (a typo in the manifest must not silence a sound).
 
 | File | Used by | Source | Author | Licence | Download | Path in archive | Bytes | sha256 |
 |---|---|---|---|---|---|---|---|---|
-| `bell_1.wav` | bell | [Bell dings/chimes](https://opengameart.org/content/bell-dingschimes) | PWL | CC0 1.0 | https://opengameart.org/sites/default/files/bell_ding2.wav | - | 254020 | e4a764a1e0a6 |
-| `bell_2.ogg` | bell | [4 Metal Dings/Rings](https://opengameart.org/content/4-metal-dingsrings) | StarNinjas | CC0 1.0 | https://opengameart.org/sites/default/files/ding_-_starninjas.zip | ding.4.ogg | 9273 | 8cd7b35ceb7d |
-| `bell_3.ogg` | bell | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | bell_02.ogg | 18962 | ea47ae29d3fe |
+| `bell_1.wav` | bell, bell_hunt | [Bell dings/chimes](https://opengameart.org/content/bell-dingschimes) | PWL | CC0 1.0 | https://opengameart.org/sites/default/files/bell_ding2.wav | - | 254020 | e4a764a1e0a6 |
+| `bell_2.ogg` | bell, bell_hunt | [4 Metal Dings/Rings](https://opengameart.org/content/4-metal-dingsrings) | StarNinjas | CC0 1.0 | https://opengameart.org/sites/default/files/ding_-_starninjas.zip | ding.4.ogg | 9273 | 8cd7b35ceb7d |
+| `bell_3.ogg` | bell, bell_hunt | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | bell_02.ogg | 18962 | ea47ae29d3fe |
 | `body_fall_1.ogg` | body_fall | [75 CC0 breaking / falling / hit sfx](https://opengameart.org/content/75-cc0-breaking-falling-hit-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/sfx_breaking_and_falling.zip | bfh1_hit_02.ogg | 30619 | a3bd154c391e |
 | `body_fall_2.ogg` | body_fall | [100 CC0 SFX #2](https://opengameart.org/content/100-cc0-sfx-2) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/sfx_100_v2.zip | sfx100v2_wood_hit_01.ogg | 7629 | 84abc80d9301 |
 | `body_fall_3.ogg` | body_fall | [100 CC0 metal and wood SFX](https://opengameart.org/content/100-cc0-metal-and-wood-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip | wood_hit_07.ogg | 14805 | 80176bf1f0a5 |
+| `breaker_1.ogg` | breaker | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | metal_06.ogg | 29683 | 5409b5a3a21e |
+| `breaker_2.ogg` | breaker | [100 CC0 SFX #2](https://opengameart.org/content/100-cc0-sfx-2) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/sfx_100_v2.zip | sfx100v2_switch_02.ogg | 7760 | 4ea2e80d7b9b |
 | `breath.ogg` | breath_hold, breath_release | [Breathing Tired](https://opengameart.org/content/breathing-tired) | mikeask | CC0 1.0 | https://opengameart.org/sites/default/files/breathing%20tired.ogg | - | 46106 | ee7b1e1f6308 |
 | `clerk_step.ogg` | clerk_step | [Steps in wood floor](https://opengameart.org/content/steps-in-wood-floor) | mikeask | CC0 1.0 | https://opengameart.org/sites/default/files/steps%20in%20wood%20floor.ogg | - | 33862 | 72646ecfdb54 |
 | `cloth_1.ogg` | cloth | [50 RPG sound effects](https://opengameart.org/content/50-rpg-sound-effects) | Kenney (www.kenney.nl) | CC0 1.0 | https://opengameart.org/sites/default/files/RPGsounds_Kenney.zip | OGG/cloth1.ogg | 16508 | ddb93a367123 |
@@ -41,6 +47,10 @@ the file (looped with a crossfade, scaled to the RMS of the procedural bed it re
 | `door_slam_2.ogg` | door_slam | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | slam_05.ogg | 18245 | 3b796f84c86e |
 | `door_slam_3.ogg` | door_slam | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | slam_06.ogg | 23331 | 46852b923324 |
 | `door_slam_4.ogg` | door_slam | [4 Door Closes](https://opengameart.org/content/4-door-closes) | StarNinjas | CC0 1.0 | https://opengameart.org/sites/default/files/door_close_-_starninjas.zip | door.2.ogg | 13395 | 3061482b8a26 |
+| `door_slam_hunt_1.ogg` | door_slam_hunt | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | slam_02.ogg | 28190 | a81f7be947b0 |
+| `door_slam_hunt_2.ogg` | door_slam_hunt | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | slam_03.ogg | 27735 | 55ffcee85bae |
+| `door_slam_hunt_3.ogg` | door_slam_hunt | [100 CC0 metal and wood SFX](https://opengameart.org/content/100-cc0-metal-and-wood-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip | wood_slam_04.ogg | 17868 | a1b97f2f3821 |
+| `door_slam_hunt_4.ogg` | door_slam_hunt | [100 CC0 metal and wood SFX](https://opengameart.org/content/100-cc0-metal-and-wood-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip | metal_slam_01.ogg | 24256 | a335ccf20257 |
 | `door_unlock.ogg` | door_unlock | [Door Lock Sounds](https://opengameart.org/content/door-lock-sounds) | Cough-E | CC0 1.0 | https://opengameart.org/sites/default/files/DoorLockSounds.zip | DoorLockSounds/UnlockDoor.ogg | 23154 | 0226b35f0615 |
 | `elevator_ding.ogg` | elevator_ding | [Elevator ding](https://opengameart.org/content/elevator-ding) | fvcalderan | CC0 1.0 | https://opengameart.org/sites/default/files/elevatording.ogg | - | 11949 | 04b9e67aa1e5 |
 | `elevator_move.ogg` | elevator_move | [100 CC0 SFX #2](https://opengameart.org/content/100-cc0-sfx-2) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/sfx_100_v2.zip | sfx100v2_loop_machine_01.ogg | 83979 | 18aa96bda8fe |
@@ -65,6 +75,11 @@ the file (looped with a crossfade, scaled to the RMS of the procedural bed it re
 | `knock_hit_5.ogg` | knock | [100 CC0 SFX #2](https://opengameart.org/content/100-cc0-sfx-2) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/sfx_100_v2.zip | sfx100v2_wood_hit_02.ogg | 8233 | 7ff0c18fafb7 |
 | `mannequin_creak_1.ogg` | mannequin_creak | [50 RPG sound effects](https://opengameart.org/content/50-rpg-sound-effects) | Kenney (www.kenney.nl) | CC0 1.0 | https://opengameart.org/sites/default/files/RPGsounds_Kenney.zip | OGG/creak3.ogg | 10408 | f9638787f950 |
 | `mannequin_creak_2.ogg` | mannequin_creak | [100 CC0 metal and wood SFX](https://opengameart.org/content/100-cc0-metal-and-wood-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip | wood_squeak_01.ogg | 21785 | c6c90e02993b |
+| `mannequin_creak_3.ogg` | mannequin_creak | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | door_01.ogg | 110059 | a1a7fd61ccd0 |
+| `mannequin_scrape_1.ogg` | mannequin_scrape | [100 CC0 metal and wood SFX](https://opengameart.org/content/100-cc0-metal-and-wood-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip | misc_04.ogg | 27244 | 97fad46cfefc |
+| `mannequin_scrape_2.ogg` | mannequin_scrape | [100 CC0 metal and wood SFX](https://opengameart.org/content/100-cc0-metal-and-wood-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip | misc_09.ogg | 32253 | e3de74b18749 |
+| `mannequin_scrape_3.ogg` | mannequin_scrape | [100 CC0 metal and wood SFX](https://opengameart.org/content/100-cc0-metal-and-wood-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip | wood_misc_06.ogg | 19364 | b0f0ec852dbb |
+| `mannequin_scrape_4.ogg` | mannequin_scrape | [100 CC0 metal and wood SFX](https://opengameart.org/content/100-cc0-metal-and-wood-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip | wood_misc_07.ogg | 20467 | 0868c3ad57a7 |
 | `panel_on_1.ogg` | panel_on | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | switch_02.ogg | 22050 | 769dca6ccbea |
 | `panel_on_2.ogg` | panel_on | [100 CC0 metal and wood SFX](https://opengameart.org/content/100-cc0-metal-and-wood-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip | metal_close_01.ogg | 29099 | f504b9127827 |
 | `pickup_1.ogg` | pickup | [50 RPG sound effects](https://opengameart.org/content/50-rpg-sound-effects) | Kenney (www.kenney.nl) | CC0 1.0 | https://opengameart.org/sites/default/files/RPGsounds_Kenney.zip | OGG/handleSmallLeather.ogg | 10492 | ae3cbf695aa0 |
@@ -72,6 +87,10 @@ the file (looped with a crossfade, scaled to the RMS of the procedural bed it re
 | `pickup_3.ogg` | pickup | [100 CC0 SFX #2](https://opengameart.org/content/100-cc0-sfx-2) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/sfx_100_v2.zip | sfx100v2_items_01.ogg | 13577 | 828940e6c04c |
 | `ping_1.ogg` | ping | [Interface Sounds](https://opengameart.org/content/interface-sounds) | Kenney (www.kenney.nl) | CC0 1.0 | https://opengameart.org/sites/default/files/kenney_interfaceSounds.zip | Audio/pluck_002.ogg | 6941 | c977fe249ff4 |
 | `ping_2.ogg` | ping | [Interface Sounds](https://opengameart.org/content/interface-sounds) | Kenney (www.kenney.nl) | CC0 1.0 | https://opengameart.org/sites/default/files/kenney_interfaceSounds.zip | Audio/pluck_001.ogg | 6317 | be97ec4893a0 |
+| `pipe_knock_1.ogg` | pipe_knock | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | metal_07.ogg | 30116 | 16b6d8272f13 |
+| `pipe_knock_2.ogg` | pipe_knock | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | metal_08.ogg | 34506 | e563b1e5b137 |
+| `pipe_knock_3.ogg` | pipe_knock | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | metal_09.ogg | 29385 | 0ac29c1f345c |
+| `pipe_knock_4.ogg` | pipe_knock | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | metal_10.ogg | 31011 | b11b6242c609 |
 | `slap_1.ogg` | slap | [Thwack Sounds](https://opengameart.org/content/thwack-sounds) | AntumDeluge (Jordan Irwin) | CC0 1.0 | https://opengameart.org/sites/default/files/thwack-1.0.zip | Vorbis/thwack-01.oga | 7694 | 0c82fc6046c4 |
 | `slap_2.ogg` | slap | [Thwack Sounds](https://opengameart.org/content/thwack-sounds) | AntumDeluge (Jordan Irwin) | CC0 1.0 | https://opengameart.org/sites/default/files/thwack-1.0.zip | Vorbis/thwack-04.oga | 9461 | d70f7aafc977 |
 | `slap_3.ogg` | slap | [Thwack Sounds](https://opengameart.org/content/thwack-sounds) | AntumDeluge (Jordan Irwin) | CC0 1.0 | https://opengameart.org/sites/default/files/thwack-1.0.zip | Vorbis/thwack-06.oga | 7455 | 43e11c0b95e7 |
@@ -108,6 +127,11 @@ the file (looped with a crossfade, scaled to the RMS of the procedural bed it re
 | `wardrobe_close_2.ogg` | wardrobe_close | [100 CC0 metal and wood SFX](https://opengameart.org/content/100-cc0-metal-and-wood-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip | wood_close_02.ogg | 17485 | 250275ce0710 |
 | `wardrobe_open_1.ogg` | wardrobe_open | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | wooded_box_open.ogg | 20092 | f564d93620fa |
 | `wardrobe_open_2.ogg` | wardrobe_open | [100 CC0 metal and wood SFX](https://opengameart.org/content/100-cc0-metal-and-wood-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-wood-metal-SFX.zip | wood_squeak_02.ogg | 19159 | 841793c92034 |
+| `water_plop_1.ogg` | water_plop | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | plop_02.ogg | 17177 | b4cbe7e0c49a |
+| `water_plop_2.ogg` | water_plop | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | splash_01.ogg | 27767 | 8d48e8da680f |
+| `water_plop_3.ogg` | water_plop | [100 CC0 SFX](https://opengameart.org/content/100-cc0-sfx) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/100-CC0-SFX_0.zip | splash_02.ogg | 29916 | e515b7da00b2 |
 | `wet_step_1.ogg` | wet_step | [100 CC0 SFX #2](https://opengameart.org/content/100-cc0-sfx-2) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/sfx_100_v2.zip | sfx100v2_footstep_wet_01.ogg | 8079 | c2663b62fc72 |
 | `wet_step_2.ogg` | wet_step | [100 CC0 SFX #2](https://opengameart.org/content/100-cc0-sfx-2) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/sfx_100_v2.zip | sfx100v2_footstep_wet_02.ogg | 9330 | b2cfbdd75ee9 |
 | `wet_step_3.ogg` | wet_step | [100 CC0 SFX #2](https://opengameart.org/content/100-cc0-sfx-2) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/sfx_100_v2.zip | sfx100v2_footstep_wet_03.ogg | 9029 | 4d475dd54d72 |
+| `whoosh_1.ogg` | lunge_whoosh | [100 CC0 SFX #2](https://opengameart.org/content/100-cc0-sfx-2) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/sfx_100_v2.zip | sfx100v2_air_03.ogg | 8034 | df32019155c3 |
+| `whoosh_2.ogg` | lunge_whoosh | [100 CC0 SFX #2](https://opengameart.org/content/100-cc0-sfx-2) | rubberduck | CC0 1.0 | https://opengameart.org/sites/default/files/sfx_100_v2.zip | sfx100v2_air_02.ogg | 18127 | c2d5d5f73b70 |

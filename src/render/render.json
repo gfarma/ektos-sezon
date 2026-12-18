@@ -133,7 +133,28 @@
       "staticGain": 1.4,
       "staticRowNoise": 0.25
     },
-    "brightness": { "min": 0.5, "max": 2.2, "default": 1.0 }
+    "brightness": { "min": 0.5, "max": 2.2, "default": 1.0 },
+    "playback": {
+      "_doc": "Camcorder PLAYBACK look for the highlight reel (PostChain.setPlayback / playbackCue). At each cue the tracking envelope (remaining/trackingS)^trackingShape drives the shared tape glitch (x trackingGlitch: warp, line jitter, tearing in the bands) and streak lines (density streakDensity, streakOutside of it outside the bands, streakPx tall, a random span of streakLen [min, max] of the width, broken into streakSegPx segments (a streakDark fraction of them left out: gaps), brightness streakMin..1; a streak fades in over streakEdge[0] and out over streakEdge[1] of the width). Always while playing: softPx horizontal 3-tap blur, head-switching skew in the bottom headSwitchH of the frame (shift headSwitchShift, jitter fraction headSwitchJitter reseeded at headSwitchHz), desaturate, lift.",
+      "trackingS": 0.75,
+      "trackingShape": 0.7,
+      "trackingGlitch": 0.9,
+      "streakDensity": 0.22,
+      "streakOutside": 0.15,
+      "streakPx": 2.0,
+      "streakSegPx": 4.0,
+      "streakLen": [0.15, 0.7],
+      "streakMin": 0.55,
+      "streakDark": 0.25,
+      "streakEdge": [0.02, 0.05],
+      "softPx": 1.1,
+      "headSwitchH": 0.035,
+      "headSwitchShift": 0.02,
+      "headSwitchJitter": 0.4,
+      "headSwitchHz": 30.0,
+      "desaturate": 0.18,
+      "lift": 0.025
+    }
   },
   "lights": {
     "assignIntervalS": 0.25,
@@ -142,9 +163,13 @@
     "fixtureDecay": 2.0,
     "fixtureDrop": 0.3,
     "occlusion": {
-      "_doc": "With LightPool.setOcclusion(collision): a fixture is eligible for a pool light only if a ray reaches its light point from the viewer's eye OR from the point at the light's height straight above the viewer (walls between rooms block both; furniture you hide behind blocks only the first). Unshadowed pool lights otherwise shine through walls into the next room. maxTests bounds the fixtures tested per reassign (nearest first).",
-      "maxTests": 16
+      "_doc": "With LightPool.setVisibility(visible, roomOf): a fixture is eligible for a pool light if it is in the viewer's room and within its range (no ray), or a ray reaches its light point from the viewer's eye OR from the point at the light's height straight above the viewer (walls between rooms block both; furniture you hide behind blocks only the first). Unshadowed pool lights otherwise shine through walls into the next room. maxTests bounds the fixtures ray-tested per reassign (nearest first, working kinds first).",
+      "maxTests": 16,
+      "_sameRoom": "a same-room fixture skips the ray only within sameRoomRangeFrac x its range (measured on lobby 4242: 5 of 87 held same-room fixtures were behind walls, at 0.59-1.2 x range: the corridor wraps around blocks of rooms)",
+      "sameRoomRangeFrac": 1.0
     },
+    "_minorKinds": "Fixture kinds that only get the pool slots eligible working fixtures leave free (dim, small: exit signs). Their emissive glow is drawn by the level view regardless.",
+    "minorKinds": ["exit_sign"],
     "flicker": {
       "_doc": "Per-fixture deterministic flicker. An episode (episodeS) is calm (steady on) or troubled (pTroubled); inside a troubled episode every cell (cellS) is off / stutter / buzz / on. After an off cell the tube restrikes for restrikeS.",
       "flicker": { "episodeS": 2.6, "pTroubled": 0.38, "cellS": 0.32, "pOff": 0.22, "pStutter": 0.33, "pBuzz": 0.2, "stutterHz": 13.0, "stutterDuty": 0.55, "buzzHz": 26.0, "buzzMin": 0.45, "offLevel": 0.0, "restrikeS": 0.16, "restrikeHz": 30.0, "restrikeDuty": 0.5 },
@@ -192,6 +217,72 @@
       "edgeFeather": 0.2
     },
     "cone": { "length": 5.5, "opacity": 0.08, "edgePower": 2.2, "nearFade": 0.35 }
+  },
+  "noiseRings": {
+    "_doc": "Hunt mode: noises the monster player hears, drawn through walls on LAYER.HUNTER_ONLY. Ring radius = min(noise radius x radiusScale, maxRadiusM), grows to it over expandFrac of lifeS (ease-out), fades as (1-age)^fadePow. strength = clamp(radius / loudRadiusM, minStrength, 1) scales opacity and the marker. intensity is linear HDR (additive): it must clear post.hunter.lightPierce to survive the hunter's distance fade.",
+    "max": 24,
+    "lifeS": 2.5,
+    "radiusScale": 0.6,
+    "maxRadiusM": 10.0,
+    "minRadiusM": 0.15,
+    "expandFrac": 0.45,
+    "fadePow": 1.6,
+    "loudRadiusM": 14.0,
+    "minStrength": 0.25,
+    "ringWidthM": 0.09,
+    "_ringShape": "Ring edge width = ringWidthM / radius as a fraction of the radius, clamped to ringWidthClamp (thin far rings stay visible, tiny rings stay a ring); the faint inner fill fades in over fillWidths edge widths inside the rim. expandPow: ease-out power of the growth. Marker: a core of markerCore plus markerPulses expanding halo rings per life, markerHaloWidth wide (fractions of the marker radius), at markerHalo of the core.",
+    "ringWidthClamp": [0.004, 0.5],
+    "fillWidths": 4.0,
+    "expandPow": 3.0,
+    "markerHaloWidth": 0.12,
+    "fill": 0.12,
+    "liftM": 0.03,
+    "markerHeightM": 1.1,
+    "markerM": 0.32,
+    "markerMinScale": 0.5,
+    "markerCore": 0.28,
+    "markerPulses": 2.0,
+    "markerHalo": 0.7,
+    "intensity": 2.2,
+    "renderOrder": 900,
+    "colors": { "default": "#dfe8f0", "step_run": "#ffe0b8", "door_slam": "#ffd0c0", "revive_hit": "#ffd0c0", "help_ping": "#f0d8ff", "breath": "#c8e0ff" }
+  },
+  "decals": {
+    "_doc": "DecalPool: fixed pools of surface decals, one draw call each. liftM: offset along the surface normal (never under the floor). Kinds: atlas tile (0 foot sole, 1 hand, 2 drips, 3 smear; tiles point along +V), sizeM [width, length] of the QUAD (the painted shape covers part of its tile: foot ~0.43 x 0.87, hand ~0.57 x 0.8, smear ~0.3 x 0.77), lifeS (0 = forever) with the last fadeS fading out, sideM: lateral offset of a footstep from the walking line (addStep). Looks: the material of a pool (wet = dark and glossy: catches the flashlight as a glint).",
+    "capacity": 64,
+    "atlasPx": 512,
+    "seed": 214,
+    "liftM": 0.001,
+    "polygonOffset": [-2, -2],
+    "renderOrder": 5,
+    "_shape": "Atlas painting. Every blob (heel, toe, palm, drop, smear dab) is an ellipse whose edge radius is 1 + rough x sum(edgeWeight[i] x sin(edgeFreq[i] x angle + random phase)) (edgeRough for wet soles and smears, x0.5 for toes, x0.4 for fingers, x0.6 for drops); its value ramps from 0 at the edge to full over 1/edgeSoft of the radius. Drips: `drops` drops of radius dropMin..dropMax (fraction of the tile). Smear: smearBlobs dabs smearStepV apart along the tile, each smearFade dimmer than the last.",
+    "shape": { "edgeRough": 0.12, "edgeFreq": [3, 7, 13], "edgeWeight": [0.5, 0.3, 0.2], "edgeSoft": 4, "drops": 14, "dropMin": 0.015, "dropMax": 0.045, "smearBlobs": 9, "smearStepV": 0.075, "smearFade": 0.06 },
+    "kinds": {
+      "wet_foot": { "tile": 0, "sizeM": [0.23, 0.3], "lifeS": 45, "fadeS": 20, "sideM": 0.09 },
+      "wet_drip": { "tile": 2, "sizeM": [0.45, 0.45], "lifeS": 60, "fadeS": 25, "sideM": 0 },
+      "wet_smear": { "tile": 3, "sizeM": [0.4, 0.52], "lifeS": 45, "fadeS": 20, "sideM": 0 },
+      "hand": { "tile": 1, "sizeM": [0.26, 0.24], "lifeS": 0, "fadeS": 0, "sideM": 0 }
+    },
+    "looks": {
+      "wet": { "color": "#07090a", "roughness": 0.14, "metalness": 0.0, "opacity": 0.82 },
+      "grime": { "color": "#2a2420", "roughness": 0.9, "metalness": 0.0, "opacity": 0.75 }
+    }
+  },
+  "water": {
+    "_doc": "Pool basin water (render/water.ts). Ripple normals: one tileable map (normalPx, `waves` integer-frequency sines up to maxFreq cycles per tile, slope = height-to-normal gain) sampled twice: layer scale = UV multiplier, dir x speed = UV drift per second. UV = world metres / tileM. Fresnel (Schlick f0, power): diffuse x mix(1, grazingDark, F), opacity = mix(opacityNear, 1, F): see into the water looking down, a dark mirror toward grazing. roughness: low = sharp flashlight glints.",
+    "color": "#0d2226",
+    "roughness": 0.16,
+    "normalScale": 1.0,
+    "normalPx": 256,
+    "seed": 1978,
+    "waves": 18,
+    "maxFreq": 6,
+    "slope": 6.0,
+    "tileM": 2.2,
+    "segmentM": 2.5,
+    "layerA": { "scale": 1.0, "dir": [0.8, 0.6], "speed": 0.035 },
+    "layerB": { "scale": 2.3, "dir": [-0.5, 0.86], "speed": 0.06 },
+    "fresnel": { "f0": 0.02, "power": 5.0, "grazingDark": 0.15, "opacityNear": 0.82 }
   },
   "atmosphere": {
     "fogColor": "#020203",

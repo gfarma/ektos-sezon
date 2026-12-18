@@ -10,9 +10,11 @@ import { parseGLB, setAvatarAssets } from './assets';
 import { HumanoidView, outfitTable } from './humanoid';
 import { MonsterView } from './clerk';
 import {
-  clerkStressCases, formatRows, fuzzClerkCase, fuzzSurvivorCase, runClerkCase, runSurvivorCase, survivorStressCases,
-  survivorTurnCases, sweepClerk, sweepSurvivor, type SweepRow,
+  clerkStressCases, formatRows, fuzzClerkCase, fuzzMonsterCase, fuzzSurvivorCase, monsterStressCases, runClerkCase,
+  runMonsterCase, runSurvivorCase, survivorStressCases, survivorTurnCases, sweepClerk, sweepMonster, sweepSurvivor,
+  type SweepRow,
 } from './floor';
+import type { MonsterKind } from '../../sim/types';
 import type { AvatarBody } from './body';
 
 // node:fs without @types/node in tsconfig: untyped dynamic import (vitest runs in Node)
@@ -63,7 +65,7 @@ describe('floor rule: lowest skinned vertex in [-0.005, +0.03] m in every frame'
     }
     console.log(`[floor] outfits checked: ${outfitTable().size}, failures: ${bad.length}`);
     expect(bad).toEqual([]);
-  });
+  }, 180_000); // 12 outfits x every state: about 15 s alone, past 30 s on a loaded machine
   it('clerk, every pose', () => {
     const rows = sweepClerk(new MonsterView('clerk'));
     report('clerk', rows);
@@ -109,7 +111,7 @@ describe('floor rule under snapshot jumps, pose/speed mismatch, speed steps and 
     expect(rows.length).toBe(want.length + cw.length);
     expect(rows.filter((r) => r.pass).map((r) => r.name)).toEqual([]);
   });
-  it('fuzz: seeded random sequences (every state, speeds beyond legal, turns, jumps, 10..144 fps)', () => {
+  it('fuzz: seeded random sequences (every state, speeds beyond legal, turns, jumps, 10..144 fps)', { timeout: 240000 }, () => {
     const N = 60, S = 20;
     const rows: SweepRow[] = [];
     for (let i = 0; i < N; i++) {
@@ -141,5 +143,39 @@ describe('planted feet do not slide while the body turns', () => {
     const r = runSurvivorCase(v, c);
     console.log(`[floor] PLANTED no anchoring: ${c.name} slide p95=${r.slideP95.toFixed(3)} max=${r.slideMax.toFixed(3)} (n=${r.slideSamples})`);
     expect(r.slideP95).toBeGreaterThan(SLIDE_P95);
+  });
+});
+
+// Wave 2 bodies: the Lady at the Pool, the Mannequins (8 frozen variant poses + the stop-motion glide) and the Guest
+// in 214 (a survivor body in a disguise). Same rule, same instrument, every state of each.
+const NEW_KINDS: MonsterKind[] = ['pool_lady', 'mannequins', 'guest214'];
+
+describe('floor rule: wave-2 monsters, every pose / variant / disguise', () => {
+  for (const kind of NEW_KINDS) {
+    it(`${kind}: every state`, { timeout: 120000 }, () => {
+      const rows = sweepMonster(new MonsterView(kind));
+      report(kind, rows);
+      expect(rows.filter((r) => r.samples > 0).length).toBeGreaterThan(8);
+      expect(failing(rows)).toEqual([]);
+    });
+  }
+  it('PLANTED: root 5 cm under the floor is caught in every state of every wave-2 kind', { timeout: 120000 }, () => {
+    const measured = NEW_KINDS.flatMap((k) => sweepMonster(new MonsterView(k), { plantRootDrop: 0.05 })).filter((r) => r.samples > 0);
+    const caught = measured.filter((r) => !r.pass);
+    console.log(`[floor] PLANTED root -0.05 (wave 2): ${caught.length}/${measured.length} states FAIL (expected all); ` +
+      `worst minY=${Math.min(...measured.map((r) => r.min)).toFixed(4)}`);
+    expect(caught.length).toBe(measured.length);
+  });
+  it('stress (jumps, pose/speed mismatch, stride hold, turns) and fuzz', { timeout: 300000 }, () => {
+    const rows: SweepRow[] = [];
+    for (const kind of NEW_KINDS) {
+      for (const c of monsterStressCases(kind)) rows.push(runMonsterCase(new MonsterView(kind), c));
+      for (let i = 0; i < 12; i++) rows.push(runMonsterCase(new MonsterView(kind), fuzzMonsterCase(7000 + i, 15, kind)));
+    }
+    report('wave-2 stress + fuzz', rows);
+    const bad = failing(rows);
+    console.log(`[floor] wave-2 stress+fuzz: ${rows.length} sequences, ${rows.reduce((a, r) => a + r.samples, 0)} frames, ${bad.length} FAIL, ` +
+      `min=${Math.min(...rows.map((r) => r.min)).toFixed(4)} max=${Math.max(...rows.map((r) => r.max)).toFixed(4)}`);
+    expect(bad).toEqual([]);
   });
 });
