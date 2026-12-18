@@ -94,3 +94,33 @@ export function speedAt(frames: readonly ReelFrame[], id: string, time: number, 
   if (!ea || !eb) return 0;
   return Math.hypot(eb.pos.x - ea.pos.x, eb.pos.z - ea.pos.z) / (b.t - a.t);
 }
+
+/**
+ * Who is inside which hide spot, from the reel's 'hide' events (GameEvent { e: 'hide', id, occupant }) applied in
+ * time order. ReelEntityFrame carries no hiddenIn: the reel needs this to film a clip from inside a wardrobe at the
+ * spot's eye (the Sim scores it there) and to keep hidden players out of the picture.
+ */
+export class HideTracker {
+  private byPlayer = new Map<string, string>();
+  private bySpot = new Map<string, string>();
+
+  /** A 'hide' event: `occupant` (null = the spot is empty now) is inside `spot`. */
+  apply(spot: string, occupant: string | null): void {
+    const prev = this.bySpot.get(spot);
+    if (prev !== undefined && this.byPlayer.get(prev) === spot) this.byPlayer.delete(prev);
+    if (occupant === null) { this.bySpot.delete(spot); return; }
+    // one body is in one place: a player seen in a new spot has left the old one
+    const old = this.byPlayer.get(occupant);
+    if (old !== undefined) this.bySpot.delete(old);
+    this.bySpot.set(spot, occupant);
+    this.byPlayer.set(occupant, spot);
+  }
+
+  /** The hide spot a player is in (null = not hidden). */
+  of(player: string): string | null { return this.byPlayer.get(player) ?? null; }
+
+  /** Spots occupied now (for the level view's occupied look). */
+  spots(): string[] { return [...this.bySpot.keys()]; }
+
+  clear(): void { this.byPlayer.clear(); this.bySpot.clear(); }
+}

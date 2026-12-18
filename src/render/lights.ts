@@ -62,15 +62,40 @@ export interface PoolPickStats {
   viewerRoom: string | null;
 }
 
-interface FixtureState { f: FixtureLike; seed: number; minor: boolean; room: string | null | undefined }
+interface FixtureState {
+  f: FixtureLike;
+  seed: number;
+  minor: boolean;
+  room: string | null | undefined;
+  /** f.pos and f.range copied into this one object shape: the per-reassign loop reads numbers from a single hidden
+   *  class whatever object shapes the caller's fixtures have (polymorphic double loads box: measured ~7 KB/reassign) */
+  px: number;
+  py: number;
+  pz: number;
+  range: number;
+  /** squared distance to the viewer at the last reassign (Infinity when off) */
+  d: number;
+  /** reassign generation in which this fixture was wanted / already given a slot (no per-reassign Sets) */
+  wantGen: number;
+  takenGen: number;
+}
 
 interface Slot {
   light: THREE.PointLight;
   cur: FixtureState | null;
   next: FixtureState | null;
+  /** the slot's `next` before this reassign (scratch of reassign) */
+  prevNext: FixtureState | null;
   /** cur is one of the desired fixtures and this slot is the one serving it (fade in / stay lit). */
   held: boolean;
   weight: number;
+}
+
+/** Candidate order: working kinds before minor kinds, then nearest, then id (stable across clients). */
+function before(a: FixtureState, b: FixtureState): boolean {
+  if (a.minor !== b.minor) return !a.minor;
+  if (a.d !== b.d) return a.d < b.d;
+  return a.f.id < b.f.id;
 }
 
 export interface PoolSlotInfo { slot: number; fixture: string | null; next: string | null; weight: number; intensity: number }
@@ -109,7 +134,15 @@ export class LightPool {
   private readonly scene: THREE.Scene;
   private readonly remotes: Flashlight[];
   private readonly slots: Slot[];
+  /** every light of the pool, fixed at construction (audit() walks it every reassign: no per-call array) */
+  private readonly owned: THREE.Light[];
   private fixtures = new Map<string, FixtureState>();
+  /** the fixtures in candidate order, re-sorted in place each reassign (insertion sort: nearly sorted between calls) */
+  private order: FixtureState[] = [];
+  /** wanted fixtures of the last reassign, in order: want[0 .. wantN) (fixed length = slot count) */
+  private readonly want: FixtureState[];
+  private wantN = 0;
+  private gen = 0;
   private assignTimer = 0;
   private clock = 0;
   private irOn = false;
@@ -164,8 +197,10 @@ export class LightPool {
       p.castShadow = quality.fixtureShadows;
       p.name = `PoolLight${i}`;
       scene.add(p);
-      this.slots.push({ light: p, cur: null, next: null, held: false, weight: 0 });
+      this.slots.push({ light: p, cur: null, next: null, prevNext: null, held: false, weight: 0 });
     }
+    this.want = new Array<FixtureState>(this.slots.length);
+    this.owned = [this.local.light, ...this.remotes.map((r) => r.light), this.ir, this.ambient, ...this.slots.map((s) => s.light)];
 
     // IR gate at render time (WebGLRenderer calls scene.onBeforeRender before it collects the lights), with the
     // camera the frame is actually rendered through: no frame of lag whatever order the caller sets modes in.
@@ -223,7 +258,7 @@ export class LightPool {
     this.setVisibility(test ? (a, b) => test.lineOfSight(a, b) : null, null);
   }
 
-  /** What the last reassign picked and why (debug overlay, tests). */
+  /** What the last reassign picked and why (debug overlay, tests). One object, updated in place: copy it to keep it. */
   get lastPicks(): Readonly<PoolPickStats> { return this.picks; }
 
   /** Line-of-sight rays cast by the last reassign (debug overlay / cost checks). */
@@ -243,10 +278,17 @@ export class LightPool {
         if (prev.f.room !== f.room || a.x !== b.x || a.y !== b.y || a.z !== b.z) prev.room = undefined;
         prev.f = f;
         prev.minor = minor;
+        prev.px = b.x; prev.py = b.y; prev.pz = b.z; prev.range = f.range;
         next.set(f.id, prev);
-      } else next.set(f.id, { f, seed: flickerSeed(f.id), minor, room: undefined });
+      } else {
+        next.set(f.id, {
+          f, seed: flickerSeed(f.id), minor, room: undefined, px: f.pos.x, py: f.pos.y, pz: f.pos.z, range: f.range,
+          d: Infinity, wantGen: 0, takenGen: 0,
+        });
+      }
     }
     this.fixtures = next;
+    this.order = [...next.values()];
     this.assignTimer = 0; // reassign on the next update
   }
 
@@ -271,7 +313,7 @@ export class LightPool {
   private reaches(viewer: THREE.Vector3, s: FixtureState): boolean {
     const vis = this.visible!;
     const t = this.target;
-    t.x = s.f.pos.x; t.y = s.f.pos.y - L.fixtureDrop; t.z = s.f.pos.z;
+    t.x = s.px; t.y = s.py - L.fixtureDrop; t.z = s.pz;
     const e = this.eye;
     e.x = viewer.x; e.y = viewer.y; e.z = viewer.z;
     this.losTests++;
@@ -283,73 +325,98 @@ export class LightPool {
   }
 
   /**
-   * Which fixtures the slots should serve: eligible ones (same room, or seen) nearest first, working kinds before
-   * minor kinds. Without setVisibility every fixture is eligible (wave-1 behaviour).
+   * Which fixtures the slots should serve (into want[0 .. wantN)): eligible ones (same room, or seen) nearest first,
+   * working kinds before minor kinds. Without setVisibility every fixture is eligible (wave-1 behaviour).
+   * Allocation-free (runs every lights.assignIntervalS): distances live on the fixture states, the candidate order is
+   * kept between calls and re-sorted in place.
    */
-  private pick(viewer: THREE.Vector3): FixtureState[] {
-    const cands: Array<{ s: FixtureState; d: number }> = [];
-    for (const s of this.fixtures.values()) {
-      if (s.f.mode === 'off') continue;
-      const dx = s.f.pos.x - viewer.x, dy = s.f.pos.y - viewer.y, dz = s.f.pos.z - viewer.z;
-      cands.push({ s, d: dx * dx + dy * dy + dz * dz });
+  private pick(viewer: THREE.Vector3): void {
+    const order = this.order;
+    let candidates = 0;
+    for (const s of order) {
+      if (s.f.mode === 'off') { s.d = Infinity; continue; }
+      const dx = s.px - viewer.x, dy = s.py - viewer.y, dz = s.pz - viewer.z;
+      s.d = dx * dx + dy * dy + dz * dz;
+      candidates++;
     }
-    cands.sort((a, b) => Number(a.s.minor) - Number(b.s.minor) || a.d - b.d || (a.s.f.id < b.s.f.id ? -1 : 1));
+    for (let i = 1; i < order.length; i++) {
+      const x = order[i];
+      let j = i - 1;
+      while (j >= 0 && before(x, order[j])) { order[j + 1] = order[j]; j--; }
+      order[j + 1] = x;
+    }
     const n = this.slots.length;
     const vRoom = this.roomOf ? this.roomOf(viewer) : null;
-    const st: PoolPickStats = { candidates: cands.length, sameRoom: 0, seen: 0, hidden: 0, untested: 0, minor: 0, viewerRoom: vRoom };
+    const st = this.picks;
+    st.candidates = candidates; st.sameRoom = 0; st.seen = 0; st.hidden = 0; st.untested = 0; st.minor = 0; st.viewerRoom = vRoom;
     this.losTests = 0;
-    const want: FixtureState[] = [];
+    let w = 0;
     let tested = 0;
-    for (const c of cands) {
-      if (want.length >= n) break;
+    for (const s of order) {
+      if (w >= n) break;
+      if (s.f.mode === 'off') continue;
       if (this.visible) {
-        const near = c.d <= (c.s.f.range * L.occlusion.sameRoomRangeFrac) ** 2;
-        if (vRoom !== null && near && this.fixtureRoom(c.s) === vRoom) st.sameRoom++;
+        const near = s.d <= (s.range * L.occlusion.sameRoomRangeFrac) ** 2;
+        if (vRoom !== null && near && this.fixtureRoom(s) === vRoom) st.sameRoom++;
         else if (tested >= L.occlusion.maxTests) { st.untested++; continue; }
         else {
           tested++;
-          if (this.reaches(viewer, c.s)) st.seen++;
+          if (this.reaches(viewer, s)) st.seen++;
           else { st.hidden++; continue; }
         }
       }
-      if (c.s.minor) st.minor++;
-      want.push(c.s);
+      if (s.minor) st.minor++;
+      this.want[w++] = s;
     }
-    this.picks = st;
-    return want;
+    this.wantN = w;
+  }
+
+  /** The first wanted fixture that no slot holds or heads for yet (in want order), marked as taken; null if none. */
+  private takePending(g: number): FixtureState | null {
+    for (let i = 0; i < this.wantN; i++) {
+      const s = this.want[i];
+      if (s.takenGen !== g) { s.takenGen = g; return s; }
+    }
+    return null;
   }
 
   private reassign(viewer: THREE.Vector3): void {
-    const want = this.pick(viewer);
-    const desired = new Set(want.map((s) => s.f.id));
+    this.pick(viewer);
+    const g = ++this.gen;
+    for (let i = 0; i < this.wantN; i++) this.want[i].wantGen = g;
 
     // 1. Every slot forgets its pending jump; a desired fixture is held by at most one slot (the first that has it).
     //    Stale `next` values from earlier reassigns were how one fixture ended up in two slots at double intensity.
-    const held = new Set<string>();
-    const prevNext = new Map<Slot, FixtureState>();
-    for (const sl of this.slots) {
-      if (sl.next) prevNext.set(sl, sl.next);
+    //    takenGen === g marks a wanted fixture as served (held, or the `next` of a slot).
+    let pending = this.wantN;
+    // indexed loops: for-of over the slots measured 200 B per reassign in some JIT states (iterator not elided)
+    const slots = this.slots, ns = slots.length;
+    for (let k = 0; k < ns; k++) {
+      const sl = slots[k];
+      sl.prevNext = sl.next;
       sl.next = null;
-      const id = sl.cur?.f.id;
-      sl.held = id !== undefined && desired.has(id) && !held.has(id);
-      if (sl.held) held.add(id!);
+      const c = sl.cur;
+      sl.held = c !== null && c.wantGen === g && c.takenGen !== g;
+      if (sl.held) { c!.takenGen = g; pending--; }
     }
     // 2. Fixtures without a slot go to free slots: a slot that was already heading for the same fixture first
     //    (stable), then empty slots (no fade-out needed), then slots fading out of an unwanted fixture.
-    const pending = want.filter((s) => !held.has(s.f.id));
-    if (pending.length === 0) return;
-    const take = (s: FixtureState): boolean => {
-      const i = pending.indexOf(s);
-      if (i < 0) return false;
-      pending.splice(i, 1);
-      return true;
-    };
-    for (const sl of this.slots) {
-      const pn = prevNext.get(sl);
-      if (!sl.held && pn && take(pn)) sl.next = pn;
+    if (pending > 0) {
+      for (let k = 0; k < ns; k++) {
+        const sl = slots[k];
+        const pn = sl.prevNext;
+        if (!sl.held && pn && pn.wantGen === g && pn.takenGen !== g) { pn.takenGen = g; sl.next = pn; pending--; }
+      }
+      for (let k = 0; k < ns && pending > 0; k++) {
+        const sl = slots[k];
+        if (!sl.held && !sl.next && sl.cur === null) { sl.next = this.takePending(g); pending--; }
+      }
+      for (let k = 0; k < ns && pending > 0; k++) {
+        const sl = slots[k];
+        if (!sl.held && !sl.next) { sl.next = this.takePending(g); pending--; }
+      }
     }
-    for (const sl of this.slots) if (pending.length && !sl.held && !sl.next && sl.cur === null) sl.next = pending.shift()!;
-    for (const sl of this.slots) if (pending.length && !sl.held && !sl.next) sl.next = pending.shift()!;
+    for (let k = 0; k < ns; k++) slots[k].prevNext = null;
   }
 
   private place(sl: Slot, s: FixtureState): void {
@@ -363,7 +430,7 @@ export class LightPool {
 
   /** The pool's own invariant (SPEC "Lights"): its lights stay in the scene and visible. Logged once, then repaired. */
   private audit(): void {
-    for (const l of this.lights()) {
+    for (const l of this.owned) {
       if (l.visible && l.parent === this.scene) continue;
       const key = `${l.name}:${l.visible ? 'parent' : 'visible'}`;
       if (!this.warned.has(key)) {
@@ -389,7 +456,8 @@ export class LightPool {
       this.audit();
     }
     const step = L.fadePerS * dt;
-    for (const sl of this.slots) {
+    for (let k = 0; k < this.slots.length; k++) {
+      const sl = this.slots[k];
       if (sl.next) {
         if (sl.cur === null || sl.weight <= 0) { this.place(sl, sl.next); sl.next = null; sl.weight = 0; }
         else sl.weight = Math.max(0, sl.weight - step);
@@ -404,7 +472,7 @@ export class LightPool {
     }
 
     this.local.update(dt, t);
-    for (const r of this.remotes) r.update(dt, t);
+    for (let k = 0; k < this.remotes.length; k++) this.remotes[k].update(dt, t);
 
     const E = TUNING.equipment.ir;
     if (this.irFollow) {
@@ -431,7 +499,7 @@ export class LightPool {
 
   /** All lights the pool owns (for tests: the count must never change during a round). */
   lights(): THREE.Light[] {
-    return [this.local.light, ...this.remotes.map((r) => r.light), this.ir, this.ambient, ...this.slots.map((s) => s.light)];
+    return this.owned.slice();
   }
 
   dispose(): void {

@@ -337,7 +337,8 @@
     "frameStatsMinSamples": 30,
     "navMaxCells": 20000,
     "noiseRingS": 2.5,
-    "fpsUpdateS": 0.5
+    "fpsUpdateS": 0.5,
+    "hitchMs": 33.4
   },
   "scareRepeat": {
     "knock": {
@@ -395,7 +396,7 @@
     "leadS": 0.5,
     "tailS": 0.5,
     "gapS": 0.35,
-    "loop": true,
+    "loop": false,
     "canvasMaxW": 960,
     "maxGapS": 0.5,
     "aspect": 1.7778,
@@ -408,5 +409,24 @@
     "kind": "wet_print",
     "look": "wet",
     "decal": "wet_foot"
+  },
+  "abilitySounds": {
+    "_doc": "Hunt mode: the world sound of an ability everyone is told about (hunt.json announce 'all'), played at the 'ability' event's pos for every player, the hunter included. Abilities missing here give the hunter only the plain confirmation click (sfx.ability).",
+    "cut_lights": "power_down",
+    "slam_door": "door_slam_hunt",
+    "lunge": "lunge_whoosh",
+    "bell": "bell_hunt"
+  },
+  "abilityReplacedSounds": {
+    "_doc": "Ability id -> the sound its own world change already queued in the same host tick (the door's slam, the bell scare's ring): dropped so the ability's sound (abilitySounds) is not doubled.",
+    "slam_door": "door_slam",
+    "bell": "bell"
+  },
+  "monsterCues": {
+    "_doc": "Per monster kind, heard by everyone but the body's own hunter. moveSounds: played at a body that starts moving after standing still (a pose in monsterAudio.stepPoses), or that turns up more than jumpM from where it was a frame ago (repositioned unseen). nearSounds: played at the body when the viewer is within distM, then not again for a random intervalS [min, max] seconds.",
+    "jumpM": 1.5,
+    "moveSounds": { "mannequins": "mannequin_scrape" },
+    "nearSounds": { "pool_lady": { "id": "lady_whisper", "distM": 3, "intervalS": [6, 10] } },
+    "spot": { "_doc": "The sting when a monster starts chasing YOU (monsters.json sounds.spot, survivors only, while alive): played when a body's ai turns to one of ais with targetId = the local player, then not again for cooldownS (a chase that drops and resumes does not sting twice).", "ais": ["chase"], "cooldownS": 12, "volume": 0.9 }
   }
 }

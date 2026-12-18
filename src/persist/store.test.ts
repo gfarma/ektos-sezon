@@ -132,8 +132,8 @@ describe('profile and progress', () => {
   it('the finale needs every note', () => {
     const p = loadProgress();
     expect(isOwned(p, 'floors', 'finale')).toBe(false);
-    // not in this build yet (floors.json available:false) and it needs every note
-    expect(buyUnlock('floors', 'finale')).toEqual({ ok: false, reason: 'unavailable' });
+    // it cannot be bought with points: it needs every note
+    expect(buyUnlock('floors', 'finale')).toEqual({ ok: false, reason: 'requirement' });
     p.notes = Array.from({ length: TOTAL_NOTES }, (_, i) => `note_${String(i + 1).padStart(2, '0')}`);
     saveProgress(p);
     expect(isOwned(loadProgress(), 'floors', 'finale')).toBe(true);

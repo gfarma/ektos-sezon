@@ -12,7 +12,7 @@ import {
   type BankJson, type BusId, type OverrideManifest, type SoundEntry, type VariantSpec,
 } from './bank';
 import { processVariant, compose, dbToGain, peakOf, softClipCurve, type ProcessParams, type ProcessReport } from './dsp';
-import { renderSynth } from './procedural';
+import { renderSynth, resolveSynthParams } from './procedural';
 
 export type { BusId } from './bank';
 export type BusName = 'master' | BusId;
@@ -41,6 +41,15 @@ export interface EngineStats {
 }
 
 type EngineCfg = typeof bankJson.engine;
+
+/** Give the main thread back (input, frames) between chunks of synchronous bank processing. A MessageChannel round trip
+ *  is not clamped in a background tab the way timers are; scheduler.yield() where the browser has it. */
+function yieldToMain(): Promise<void> {
+  const sch = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
+  if (sch?.yield) return sch.yield();
+  if (typeof MessageChannel === 'undefined') return Promise.resolve();
+  return new Promise((res) => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); res(); }; c.port2.postMessage(0); });
+}
 const BANK = bankJson as unknown as BankJson & { engine: EngineCfg };
 
 interface LoadedSound { entry: SoundEntry; buffers: AudioBuffer[]; last: number; overridden: boolean }
@@ -284,6 +293,9 @@ export class AudioEngine {
     }
     const extra = [...new Set(plan.flatMap((p) => p.r.urls))].filter((u) => !decoded.has(u));
     if (extra.length) { this.st.expectedFiles += extra.length; total += extra.length; await decodeAll(extra); }
+    // processing below is synchronous work per variant: hand the main thread back every loadSliceMs
+    let slice = performance.now();
+    const breathe = async (): Promise<void> => { if (performance.now() - slice >= this.cfg.loadSliceMs) { await yieldToMain(); slice = performance.now(); } };
 
     for (const { e, r } of plan) {
       if (!buildRecipe(e, r.overridden).fromFiles) continue; // a mix: built below, from the layers loaded here
@@ -299,13 +311,14 @@ export class AudioEngine {
       });
       if (buffers.length === 0 && e.synth) {
         if (r.variants.length > 0) this.warnOnce(`fallback:${e.id}`, `[audio] '${e.id}': recordings failed, using synth '${e.synth}'`);
-        this.renderSynthInto(e, buffers);
+        await this.renderSynthInto(e, buffers, breathe);
       }
       let out = buffers;
       if (buildRecipe(e, r.overridden).compose && buffers.length > 0) out = this.composeVariants(e, buffers);
       if (out.length === 0 && !e.bed) this.st.silentSounds.push(e.id);
       this.sounds.set(e.id, { entry: e, buffers: out, last: -1, overridden: r.overridden });
       tick();
+      await breathe();
     }
     for (const { e, r } of plan) {
       if (!buildRecipe(e, r.overridden).mix) continue;
@@ -313,6 +326,7 @@ export class AudioEngine {
       if (out.length === 0) this.st.silentSounds.push(e.id);
       this.sounds.set(e.id, { entry: e, buffers: out, last: -1, overridden: false });
       tick();
+      await breathe();
     }
     this.st.sounds = this.sounds.size;
     this.st.loadMs += performance.now() - t0;
@@ -352,9 +366,9 @@ export class AudioEngine {
     return b;
   }
 
-  private renderSynthInto(e: SoundEntry, out: AudioBuffer[]): void {
-    const params = BANK.synths?.[e.synth!];
-    if (!params) { this.warnOnce(`synth:${e.id}`, `[audio] '${e.id}': synth params '${e.synth}' missing`); return; }
+  private async renderSynthInto(e: SoundEntry, out: AudioBuffer[], breathe: () => Promise<void>): Promise<void> {
+    let params: Record<string, unknown>;
+    try { params = resolveSynthParams(e.synth!, BANK.synths ?? {}); } catch (err) { this.warnOnce(`synth:${e.id}`, `[audio] '${e.id}': ${String(err)}`); return; }
     const sr = this.ensure().sampleRate;
     for (let k = 0; k < e.synthVariants; k++) {
       const rng = new Rng(hashString(`${e.id}:${k}`));
@@ -366,6 +380,7 @@ export class AudioEngine {
       } catch (err) {
         this.warnOnce(`synth:${e.id}`, `[audio] '${e.id}': synth failed: ${String(err)}`);
       }
+      await breathe();
     }
     if (out.length) this.st.synthSounds++;
   }

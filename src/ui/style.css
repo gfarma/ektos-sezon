@@ -20,6 +20,8 @@
   --shadow: 0 0 calc(var(--u) * 0.35) rgba(0, 0, 0, 0.9), 0 1px 1px rgba(0, 0, 0, 0.9);
   /* behind small HUD text that can sit over a lit wall (hunter vision is bright): keeps it >= 4.5:1 over white */
   --plate: rgba(8, 7, 6, 0.74);
+  /* the same for the dimmer brass/italic lines under a note: brass stays >= 4.5:1 even over white */
+  --plate-strong: rgba(8, 7, 6, 0.86);
 
   position: fixed;
   inset: 0;
@@ -824,12 +826,17 @@
 @keyframes es-raise { from { transform: translate(-50%, -38%) rotate(2.5deg); opacity: 0; } to { transform: translate(-50%, -50%); opacity: 1; } }
 .es-reader-hold .es-note { max-height: 64vh; overflow: hidden; }
 .es-reader-meta { display: grid; justify-items: center; gap: calc(var(--u) * 0.35); text-shadow: var(--shadow); text-align: center; }
+/* the round goes on behind the paper (a lit counter, a torch beam): every line under it sits on a plate */
+.es-reader-meta > * { background: var(--plate-strong); padding: 0.12em 0.7em; border-radius: 2px; }
 .es-reader-line { display: flex; gap: calc(var(--u) * 1.2); align-items: baseline; font-size: calc(var(--u) * 0.95); color: var(--paper-2); }
-.es-reader-badge { font-style: italic; color: var(--faded); }
+.es-reader-badge { font-style: italic; color: var(--paper-2); }
 .es-reader-badge.is-new { font-style: normal; color: var(--brass); }
 .es-reader-badge.is-new::before { content: "\25C6\00a0"; }
 .es-reader-all { max-width: 30em; color: var(--brass); font-size: calc(var(--u) * 1.125); }
 .es-reader-hint { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 calc(var(--u) * 1.2); font-size: calc(var(--u) * 0.875); color: var(--paper-2); }
+.es-reader-hint .es-faded { color: var(--paper-2); font-style: italic; }
+/* a note is up: E closes it, so the interaction prompt under it would lie (it comes back when the note goes) */
+.es-root.is-reading .es-prompt { visibility: hidden; }
 
 /* ───────────── ending (true ending) ───────────── */
 

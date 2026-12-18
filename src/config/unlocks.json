@@ -3,66 +3,272 @@
   "gearSlots": 2,
   "availability": {
     "_doc": "What this build can really play; anything else shows 'coming soon' and cannot be bought or picked. Floors: floors.json floors.<id>.available (one source, not here). Monsters: monsters.json <id>.available when that field exists; until then the ids listed in monstersComingSoon (their brains are M5 stubs in src/sim/ai/brains.ts). Gear: sold only when every one of its effects is listed in effectsApplied, i.e. the game really multiplies those numbers. tools/rules/ui-gear.mjs fails when a listed effect has a target path that no game code (src/sim, src/client, src/render) names. Not listed yet: flashIntensityMult and flashRangeMult (the Sim uses the reach for visibility, but the client does not draw a brighter or longer beam yet, so the strong flashlight would only help the monster).",
-    "monstersComingSoon": ["mannequins", "guest214"],
-    "effectsApplied": ["flashBatteryMult", "camBatteryMult", "stepNoiseMult", "staminaMult", "bleedoutMult", "reviveHitsMult"]
+    "monstersComingSoon": [],
+    "effectsApplied": [
+      "flashBatteryMult",
+      "camBatteryMult",
+      "stepNoiseMult",
+      "staminaMult",
+      "bleedoutMult",
+      "reviveHitsMult"
+    ]
   },
-  "partNames": ["hood", "beanie", "backpack", "scarf", "cap"],
+  "partNames": [
+    "hood",
+    "beanie",
+    "backpack",
+    "scarf",
+    "cap"
+  ],
   "floors": [
-    { "id": "lobby", "nameKey": "lobby.floor.lobby", "descKey": "lobby.floor.lobby.desc", "cost": 0 },
-    { "id": "rooms", "nameKey": "lobby.floor.rooms", "descKey": "lobby.floor.rooms.desc", "cost": 1000 },
-    { "id": "basement", "nameKey": "lobby.floor.basement", "descKey": "lobby.floor.basement.desc", "cost": 2000 },
-    { "id": "pool", "nameKey": "lobby.floor.pool", "descKey": "lobby.floor.pool.desc", "cost": 3000 },
-    { "id": "penthouse", "nameKey": "lobby.floor.penthouse", "descKey": "lobby.floor.penthouse.desc", "cost": 4500 },
-    { "id": "finale", "nameKey": "notes:finale.title", "descKey": "notes:finale.intro", "cost": 0, "requiresAllNotes": true }
+    {
+      "id": "lobby",
+      "nameKey": "lobby.floor.lobby",
+      "descKey": "lobby.floor.lobby.desc",
+      "cost": 0
+    },
+    {
+      "id": "rooms",
+      "nameKey": "lobby.floor.rooms",
+      "descKey": "lobby.floor.rooms.desc",
+      "cost": 1000
+    },
+    {
+      "id": "basement",
+      "nameKey": "lobby.floor.basement",
+      "descKey": "lobby.floor.basement.desc",
+      "cost": 2000
+    },
+    {
+      "id": "pool",
+      "nameKey": "lobby.floor.pool",
+      "descKey": "lobby.floor.pool.desc",
+      "cost": 3000
+    },
+    {
+      "id": "penthouse",
+      "nameKey": "lobby.floor.penthouse",
+      "descKey": "lobby.floor.penthouse.desc",
+      "cost": 4500
+    },
+    {
+      "id": "finale",
+      "nameKey": "notes:finale.title",
+      "descKey": "notes:finale.intro",
+      "cost": 0,
+      "requiresAllNotes": true
+    }
   ],
   "outfits": [
-    { "id": "raincoat", "nameKey": "ui.outfit.raincoat", "cost": 0,
-      "colours": { "jacket": "#c9a227", "pants": "#2b3140", "shoes": "#3a3530", "hair": "#2a1d15", "accent": "#1f3b57" },
-      "parts": ["hood"] },
-    { "id": "bomber", "nameKey": "ui.outfit.bomber", "cost": 0,
-      "colours": { "skin": "#c68e6a", "jacket": "#4a5236", "pants": "#1f2430", "shoes": "#e4e0d6", "hair": "#16110d", "accent": "#b34a1f" },
-      "parts": [] },
-    { "id": "tracksuit", "nameKey": "ui.outfit.tracksuit", "cost": 300,
-      "colours": { "jacket": "#1d3f8a", "pants": "#1d3f8a", "shoes": "#e9e6df", "hair": "#5a3a22", "accent": "#f2efe6" },
-      "parts": ["cap"] },
-    { "id": "denim", "nameKey": "ui.outfit.denim", "cost": 500,
-      "colours": { "skin": "#e0b394", "jacket": "#3d5a80", "pants": "#2c3e5c", "shoes": "#5a3b26", "hair": "#8a6a42", "accent": "#a33a2a" },
-      "parts": ["backpack"] },
-    { "id": "fisherman", "nameKey": "ui.outfit.fisherman", "cost": 800,
-      "colours": { "jacket": "#d8cfb8", "pants": "#3a3328", "shoes": "#2a2622", "hair": "#3b2a1d", "accent": "#23395b" },
-      "parts": ["beanie"] },
-    { "id": "windbreaker", "nameKey": "ui.outfit.windbreaker", "cost": 1000,
-      "colours": { "skin": "#8d5a3b", "jacket": "#5b2a6e", "pants": "#222226", "shoes": "#dcdcdc", "hair": "#0f0d0c", "accent": "#1fa3a3" },
-      "parts": ["hood", "backpack"] },
-    { "id": "winter", "nameKey": "ui.outfit.winter", "cost": 1400,
-      "colours": { "jacket": "#2e2e33", "pants": "#4a3f35", "shoes": "#1f1a16", "hair": "#6b4a2b", "accent": "#9c2b2b" },
-      "parts": ["scarf", "beanie"] },
-    { "id": "staff", "nameKey": "ui.outfit.staff", "cost": 2000,
-      "colours": { "skin": "#f0c8a8", "jacket": "#6e1f24", "pants": "#1b1b1f", "shoes": "#0d0d0d", "hair": "#222222", "accent": "#b8963c" },
-      "parts": [] }
+    {
+      "id": "raincoat",
+      "nameKey": "ui.outfit.raincoat",
+      "cost": 0,
+      "colours": {
+        "jacket": "#c9a227",
+        "pants": "#2b3140",
+        "shoes": "#3a3530",
+        "hair": "#2a1d15",
+        "accent": "#1f3b57"
+      },
+      "parts": [
+        "hood"
+      ]
+    },
+    {
+      "id": "bomber",
+      "nameKey": "ui.outfit.bomber",
+      "cost": 0,
+      "colours": {
+        "skin": "#c68e6a",
+        "jacket": "#4a5236",
+        "pants": "#1f2430",
+        "shoes": "#e4e0d6",
+        "hair": "#16110d",
+        "accent": "#b34a1f"
+      },
+      "parts": []
+    },
+    {
+      "id": "tracksuit",
+      "nameKey": "ui.outfit.tracksuit",
+      "cost": 300,
+      "colours": {
+        "jacket": "#1d3f8a",
+        "pants": "#1d3f8a",
+        "shoes": "#e9e6df",
+        "hair": "#5a3a22",
+        "accent": "#f2efe6"
+      },
+      "parts": [
+        "cap"
+      ]
+    },
+    {
+      "id": "denim",
+      "nameKey": "ui.outfit.denim",
+      "cost": 500,
+      "colours": {
+        "skin": "#e0b394",
+        "jacket": "#3d5a80",
+        "pants": "#2c3e5c",
+        "shoes": "#5a3b26",
+        "hair": "#8a6a42",
+        "accent": "#a33a2a"
+      },
+      "parts": [
+        "backpack"
+      ]
+    },
+    {
+      "id": "fisherman",
+      "nameKey": "ui.outfit.fisherman",
+      "cost": 800,
+      "colours": {
+        "jacket": "#d8cfb8",
+        "pants": "#3a3328",
+        "shoes": "#2a2622",
+        "hair": "#3b2a1d",
+        "accent": "#23395b"
+      },
+      "parts": [
+        "beanie"
+      ]
+    },
+    {
+      "id": "windbreaker",
+      "nameKey": "ui.outfit.windbreaker",
+      "cost": 1000,
+      "colours": {
+        "skin": "#8d5a3b",
+        "jacket": "#5b2a6e",
+        "pants": "#222226",
+        "shoes": "#dcdcdc",
+        "hair": "#0f0d0c",
+        "accent": "#1fa3a3"
+      },
+      "parts": [
+        "hood",
+        "backpack"
+      ]
+    },
+    {
+      "id": "winter",
+      "nameKey": "ui.outfit.winter",
+      "cost": 1400,
+      "colours": {
+        "jacket": "#2e2e33",
+        "pants": "#4a3f35",
+        "shoes": "#1f1a16",
+        "hair": "#6b4a2b",
+        "accent": "#9c2b2b"
+      },
+      "parts": [
+        "scarf",
+        "beanie"
+      ]
+    },
+    {
+      "id": "staff",
+      "nameKey": "ui.outfit.staff",
+      "cost": 2000,
+      "colours": {
+        "skin": "#f0c8a8",
+        "jacket": "#6e1f24",
+        "pants": "#1b1b1f",
+        "shoes": "#0d0d0d",
+        "hair": "#222222",
+        "accent": "#b8963c"
+      },
+      "parts": []
+    }
   ],
   "gear": [
-    { "id": "big_battery", "nameKey": "ui.gear.big_battery", "descKey": "ui.gear.big_battery.desc", "cost": 600,
-      "effects": { "flashBatteryMult": 1.5 } },
-    { "id": "spare_cam_battery", "nameKey": "ui.gear.spare_cam_battery", "descKey": "ui.gear.spare_cam_battery.desc", "cost": 700,
-      "effects": { "camBatteryMult": 1.8 } },
-    { "id": "quiet_shoes", "nameKey": "ui.gear.quiet_shoes", "descKey": "ui.gear.quiet_shoes.desc", "cost": 800,
-      "effects": { "stepNoiseMult": 0.7 } },
-    { "id": "running_shoes", "nameKey": "ui.gear.running_shoes", "descKey": "ui.gear.running_shoes.desc", "cost": 900,
-      "effects": { "staminaMult": 0.75 } },
-    { "id": "strong_flashlight", "nameKey": "ui.gear.strong_flashlight", "descKey": "ui.gear.strong_flashlight.desc", "cost": 1100,
-      "effects": { "flashIntensityMult": 1.35, "flashRangeMult": 1.25, "flashBatteryMult": 0.85 } },
-    { "id": "first_aid", "nameKey": "ui.gear.first_aid", "descKey": "ui.gear.first_aid.desc", "cost": 1300,
-      "effects": { "bleedoutMult": 1.4, "reviveHitsMult": 0.7 } }
+    {
+      "id": "big_battery",
+      "nameKey": "ui.gear.big_battery",
+      "descKey": "ui.gear.big_battery.desc",
+      "cost": 600,
+      "effects": {
+        "flashBatteryMult": 1.5
+      }
+    },
+    {
+      "id": "spare_cam_battery",
+      "nameKey": "ui.gear.spare_cam_battery",
+      "descKey": "ui.gear.spare_cam_battery.desc",
+      "cost": 700,
+      "effects": {
+        "camBatteryMult": 1.8
+      }
+    },
+    {
+      "id": "quiet_shoes",
+      "nameKey": "ui.gear.quiet_shoes",
+      "descKey": "ui.gear.quiet_shoes.desc",
+      "cost": 800,
+      "effects": {
+        "stepNoiseMult": 0.7
+      }
+    },
+    {
+      "id": "running_shoes",
+      "nameKey": "ui.gear.running_shoes",
+      "descKey": "ui.gear.running_shoes.desc",
+      "cost": 900,
+      "effects": {
+        "staminaMult": 0.75
+      }
+    },
+    {
+      "id": "strong_flashlight",
+      "nameKey": "ui.gear.strong_flashlight",
+      "descKey": "ui.gear.strong_flashlight.desc",
+      "cost": 1100,
+      "effects": {
+        "flashIntensityMult": 1.35,
+        "flashRangeMult": 1.25,
+        "flashBatteryMult": 0.85
+      }
+    },
+    {
+      "id": "first_aid",
+      "nameKey": "ui.gear.first_aid",
+      "descKey": "ui.gear.first_aid.desc",
+      "cost": 1300,
+      "effects": {
+        "bleedoutMult": 1.4,
+        "reviveHitsMult": 0.7
+      }
+    }
   ],
   "effectTargets": {
-    "flashBatteryMult": ["equipment.flashBatterySeconds"],
-    "camBatteryMult": ["equipment.camBatterySeconds"],
-    "stepNoiseMult": ["noise.step_sneak", "noise.step_walk", "noise.step_run"],
-    "staminaMult": ["player.staminaRunDrain"],
-    "flashIntensityMult": ["equipment.flashlight.intensity", "equipment.flashlight.remoteIntensity"],
-    "flashRangeMult": ["equipment.flashlight.distance"],
-    "bleedoutMult": ["revive.bleedoutSeconds"],
-    "reviveHitsMult": ["revive.hitsPerDown"]
+    "flashBatteryMult": [
+      "equipment.flashBatterySeconds"
+    ],
+    "camBatteryMult": [
+      "equipment.camBatterySeconds"
+    ],
+    "stepNoiseMult": [
+      "noise.step_sneak",
+      "noise.step_walk",
+      "noise.step_run"
+    ],
+    "staminaMult": [
+      "player.staminaRunDrain"
+    ],
+    "flashIntensityMult": [
+      "equipment.flashlight.intensity",
+      "equipment.flashlight.remoteIntensity"
+    ],
+    "flashRangeMult": [
+      "equipment.flashlight.distance"
+    ],
+    "bleedoutMult": [
+      "revive.bleedoutSeconds"
+    ],
+    "reviveHitsMult": [
+      "revive.hitsPerDown"
+    ]
   }
 }

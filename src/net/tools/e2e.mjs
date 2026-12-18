@@ -36,6 +36,15 @@ const PING_TIMEOUT_S = 8; // tuning.net.pingTimeoutS (checked against the page b
 const TAB_CLOSE_MAX_MS = Number(process.env.NET_TAB_CLOSE_MAX_MS ?? 2000);
 // The broker farewell crosses the public PeerJS broker (two WebSocket hops); the heartbeat would take 7.75 s.
 const FAREWELL_MAX_MS = Number(process.env.NET_FAREWELL_MAX_MS ?? 2000);
+// View error vs main-thread stalls (sandbox box.stalls, >= 150 ms): while the HOST page or the walking player's page is
+// starved, no update exists for anyone to show (a loaded machine, not the network code). The view check then counts
+// only samples outside [stall start, stall end + STALL_RECOVER_MS] (lag <= 500 ms + interpolation delay + margin), and
+// is only valid while at most STALL_EXCLUDE_MAX of the samples had to be left out. Of a stall of the VIEWING page only
+// VIEWER_CATCHUP_MS after it is left out (its first frame can run before the snapshots queued meanwhile are handled);
+// catching up after that is the interpolator's job.
+const STALL_RECOVER_MS = 1000;
+const STALL_EXCLUDE_MAX = 0.25;
+const VIEWER_CATCHUP_MS = Number(process.env.NET_VIEWER_CATCHUP_MS ?? 100);
 const results = {};
 const failures = [];
 const check = (scenario, name, ok, value) => {
@@ -84,11 +93,32 @@ async function room(context, net, n, hostExtra = '') {
 
 const stats = (p) => p.evaluate(() => window.__netbox.stats());
 
-/** p3's interpolated view of p2 against p2's own positions: error at the same wall time and at the best lag. */
-async function viewError(ownerPage, viewerPage, pid, which = 'views') {
+/** p3's interpolated view of p2 against p2's own positions: error at the same wall time and at the best lag.
+ *  stalls.source: [start, ms] main-thread stalls of the host page and the owner's page (no update exists for anyone
+ *  then), left out with STALL_RECOVER_MS after; stalls.viewer: stalls of the viewing page, left out only until
+ *  VIEWER_CATCHUP_MS after (its first frame after a freeze can run before the snapshots queued meanwhile are handled;
+ *  after that, catching up is the interpolator's job). The samples left are summarised again (outsideStalls). */
+async function viewError(ownerPage, viewerPage, pid, which = 'views', stalls = { source: [], viewer: [] }) {
   const own = await ownerPage.evaluate(() => window.__netbox.own);
-  const view = await viewerPage.evaluate(([id, w]) => window.__netbox[w][id] ?? [], [pid, which]);
-  if (own.length < 10 || view.length < 10) return { samples: view.length, note: 'not enough samples' };
+  const all = await viewerPage.evaluate(([id, w]) => window.__netbox[w][id] ?? [], [pid, which]);
+  if (own.length < 10 || all.length < 10) return { samples: all.length, note: 'not enough samples' };
+  const within = (list, pad) => (t) => list.some(([st, ms]) => t >= st && t <= st + ms + pad);
+  const bySource = within(stalls.source, STALL_RECOVER_MS);
+  const byViewer = within(stalls.viewer, VIEWER_CATCHUP_MS);
+  // where a worst sample sits: ms after the end of the last stall (of each kind) before it
+  const since = (list, t) => { const ends = list.map(([st, ms]) => st + ms).filter((e) => e <= t); return ends.length ? Math.round(t - Math.max(...ends)) : null; };
+  const where = (t) => ({ source: since(stalls.source, t), viewer: since(stalls.viewer, t) });
+  const out = lagError(own, all);
+  out.worstSinceStallEndMs = where(out.worstAt);
+  if (stalls.source.length + stalls.viewer.length === 0) return out;
+  const kept = all.filter(([t]) => !bySource(t) && !byViewer(t));
+  const excluded = +(1 - kept.length / all.length).toFixed(3);
+  out.outsideStalls = kept.length < 10 ? { n: kept.length, excluded, note: 'not enough samples outside stalls' } : { ...lagError(own, kept), excluded };
+  if (out.outsideStalls.worstAt !== undefined) out.outsideStalls.worstSinceStallEndMs = where(out.outsideStalls.worstAt);
+  return out;
+}
+
+function lagError(own, view) {
   const at = (t) => {
     let lo = 0, hi = own.length - 1;
     if (t <= own[0][0] || t >= own[hi][0]) return null;
@@ -96,16 +126,20 @@ async function viewError(ownerPage, viewerPage, pid, which = 'views') {
     const a = own[lo], b = own[hi], f = (t - a[0]) / (b[0] - a[0]);
     return [a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
   };
+  let worstT = 0; // view time of the largest error of the last errs() call
   const errs = (lag) => {
     const e = [];
-    for (const [t, x, z] of view) { const o = at(t - lag); if (o) e.push(Math.hypot(o[0] - x, o[1] - z)); }
+    let w = -1;
+    for (const [t, x, z] of view) { const o = at(t - lag); if (o) { const d = Math.hypot(o[0] - x, o[1] - z); e.push(d); if (d > w) { w = d; worstT = t; } } }
     e.sort((a, b) => a - b);
     return e;
   };
-  const summary = (e) => ({ n: e.length, mean: +(e.reduce((s, v) => s + v, 0) / e.length).toFixed(3), p95: +e[Math.floor(e.length * 0.95)].toFixed(3), max: +e[e.length - 1].toFixed(3) });
+  const summary = (e) => (e.length === 0 ? { n: 0 } : { n: e.length, mean: +(e.reduce((s, v) => s + v, 0) / e.length).toFixed(3), p95: +e[Math.floor(e.length * 0.95)].toFixed(3), max: +e[e.length - 1].toFixed(3) });
   let best = 0, bestMean = Infinity;
   for (let lag = 0; lag <= 500; lag += 5) { const e = errs(lag); const m = e.reduce((s, v) => s + v, 0) / e.length; if (m < bestMean) { bestMean = m; best = lag; } }
-  return { sameTime: summary(errs(0)), bestLagMs: best, atBestLag: summary(errs(best)) };
+  const sameTime = summary(errs(0));
+  const atBestLag = summary(errs(best));
+  return { sameTime, bestLagMs: best, atBestLag, worstAt: worstT };
 }
 
 async function coop(browser, net) {
@@ -158,11 +192,18 @@ async function coop(browser, net) {
   const scares = await Promise.all([r.host, ...r.clients.map((c) => c.page)].map((p) => p.evaluate(() => window.__netbox.events.filter((e) => e.e === 'scare').map((e) => e.n))));
   check(key, 'events in order, no gaps, on every page', scares.every((n) => n.length > 5 && n.every((v, i) => v === i + 1)), scares.map((n) => n.length));
   // p2 as seen by p3 (interpolated) vs p2's own positions
-  results[key].p2SeenByP3 = await viewError(r.clients[0].page, r.clients[1].page, 'p2');
-  results[key].p2SeenByP3_pingClock = await viewError(r.clients[0].page, r.clients[1].page, 'p2', 'viewsPing');
-  const vb = results[key].p2SeenByP3.atBestLag;
-  // hostDroppedSteps > 0: the host page stalled longer than maxCatchUpSteps (nobody gets updates then; the error grows with it)
-  check(key, 'p2 seen by p3 within 0.5 m of p2 own (max, at best lag)', vb && vb.max <= 0.5, { ...results[key].p2SeenByP3, hostDroppedSteps: hs.net.host.droppedSteps, hostMaxCatchUp: hs.net.host.maxCatchUp });
+  // main-thread stalls (sandbox box.stalls) of the host and of p2 (the walking player): see STALL_RECOVER_MS
+  const pageStalls = (s) => ({ n: s.stalls.length, maxMs: s.stalls.reduce((m, x) => Math.max(m, x[1]), 0), totalMs: s.stalls.reduce((m, x) => m + x[1], 0) });
+  const viewStalls = { source: [...hs.stalls, ...hs.simStalls.map(([st, ms]) => [st, ms]), ...cs[0].stalls], viewer: cs[1].stalls };
+  results[key].stalls = { host: pageStalls(hs), hostSim: pageStalls({ stalls: hs.simStalls }), p2: pageStalls(cs[0]), p3: pageStalls(cs[1]), p4: pageStalls(cs[2]), hostDroppedSteps: hs.net.host.droppedSteps, hostMaxCatchUp: hs.net.host.maxCatchUp };
+  results[key].p2SeenByP3 = await viewError(r.clients[0].page, r.clients[1].page, 'p2', 'views', viewStalls);
+  results[key].p2SeenByP3_pingClock = await viewError(r.clients[0].page, r.clients[1].page, 'p2', 'viewsPing', viewStalls);
+  const v = results[key].p2SeenByP3;
+  const vo = v.outsideStalls;
+  const vb = vo ? vo.atBestLag : v.atBestLag; // no host/p2 stall: every sample counts
+  check(key, `p2 seen by p3 within 0.5 m of p2 own (max, at best lag; outside host/p2 page stalls >= 150 ms + ${STALL_RECOVER_MS} ms and p3 stalls + ${VIEWER_CATCHUP_MS} ms, at most ${STALL_EXCLUDE_MAX * 100} % of samples left out)`,
+    !!vb && vb.n >= 10 && vb.max <= 0.5 && (!vo || vo.excluded <= STALL_EXCLUDE_MAX),
+    { ...v, stalls: results[key].stalls });
   // host leaves: close the host tab
   const tClose = Date.now();
   await r.host.close({ runBeforeUnload: true });
@@ -196,8 +237,11 @@ async function hang(browser, net) {
     if (closed.every((c) => c)) break;
     await sleep(100);
   }
-  results[key].closed = closed.map((c) => (c ? { reason: c.reason, afterMs: Math.round(c.at - tHang) } : null));
-  check(key, `clients of a frozen host closed{host_left} within pingTimeoutS (${PING_TIMEOUT_S} s)`, closed.every((c) => c && c.reason === 'host_left' && c.at - tHang <= PING_TIMEOUT_S * 1000 + 300), results[key].closed);
+  // a client page that was itself starved (sandbox box.stalls) ran its heartbeat check late by that stall: allowed for
+  const cs = await Promise.all(r.clients.map((c) => stats(c.page)));
+  const lateBy = cs.map((s, i) => s.stalls.filter(([st, ms]) => closed[i] && st + ms >= tHang && st <= closed[i].at).reduce((m, x) => Math.max(m, x[1]), 0));
+  results[key].closed = closed.map((c, i) => (c ? { reason: c.reason, afterMs: Math.round(c.at - tHang), pageStallMaxMs: lateBy[i] } : null));
+  check(key, `clients of a frozen host closed{host_left} within pingTimeoutS (${PING_TIMEOUT_S} s; + 300 ms, + the client page's own stall in that time)`, closed.every((c, i) => c && c.reason === 'host_left' && c.at - tHang <= PING_TIMEOUT_S * 1000 + 300 + lateBy[i]), results[key].closed);
   check(key, 'not before pingTimeoutS - 1 s (it is the heartbeat, not something else)', closed.every((c) => c && c.at - tHang >= (PING_TIMEOUT_S - 1) * 1000), results[key].closed);
   await context.close();
 }

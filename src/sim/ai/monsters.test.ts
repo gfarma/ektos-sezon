@@ -1,7 +1,7 @@
 // M5 brains on the fixture level: the Mannequins (statue), the Lady at the Pool (hunter + wet prints), the Guest in 214
 // (mimic). Every criterion is a number; the ones that could pass by accident have a planted contrast that must fail.
 import { describe, expect, it } from 'vitest';
-import { AI, MIMIC, STATUE, TUNING } from '../params';
+import { AI, MIMIC, STATUE, TUNING, monsterConfig } from '../params';
 import type { GameEvent, MonsterKind, PlayerId, Vec3 } from '../types';
 import { SimCore, type SimFlags } from '../simcore';
 import { fixtureLevel } from '../testing/level';
@@ -9,9 +9,12 @@ import { IdleBot, ScriptBot, makeStart, memoryHost, runRound, type Bot } from '.
 import { skipArrival } from '../testing/scenarios';
 import { StatueBrain } from './statue';
 import { MimicBrain } from './mimic';
-import { observeRules } from './observe';
-import { dist2 } from '../geom';
+import { DEG, dist2, yawTo } from '../geom';
 import { forceShot } from '../testing/shots';
+import * as THREE from 'three';
+import CLIENT from '../../config/client.json';
+import PERSIST from '../../persist/defaults.json';
+import type { SurvivorView } from './world';
 
 const log = (...a: unknown[]) => console.log('[monsters]', ...a);
 const dt = 1 / TUNING.sim.hz;
@@ -36,7 +39,12 @@ const CORRIDOR_E: Vec3 = { x: 22, y: 0, z: 6.25 };
 function statueScene(bot: Bot, seed = 1): { s: SimCore; m: StatueBrain; run: (sec: number) => { path: number; net: number; caughtAt: number | null; frozenTicks: number; ticks: number } } {
   const s = sim('mannequins', { seed, flags: { monsterCount: 1, monsterSpawn: CORRIDOR_E, monsterYaw: Math.PI / 2, monsterNoBias: true, directorDisabled: true } });
   const m = s.monsters[0] as StatueBrain;
-  s.players.get('p1')!.pos = { ...CORRIDOR_W };
+  const p1 = s.players.get('p1')!;
+  p1.pos = { ...CORRIDOR_W };
+  // the survivor already looks the bot's way (no 180-degree snap of the view on the first intent: the statue rule
+  // reads a snap as a fast turn and holds the body for statue.turnWindowS)
+  const look = bot as Partial<{ yaw: number; lookAt: Vec3 | null }>;
+  if (look.lookAt) p1.yaw = yawTo(p1.pos, look.lookAt); else if (typeof look.yaw === 'number') p1.yaw = look.yaw;
   skipArrival(s);
   wake(s, m);
   const run = (sec: number) => {
@@ -88,7 +96,7 @@ describe('statue brain (the Mannequins)', () => {
     const a = statueScene(mk());
     const real = a.run(15);
     const b = statueScene(mk());
-    b.m.rules = observeRules(b.m.rules.rangeM, { camcorderObserves: true }); // PLANTED: the camera looks
+    b.m.rules = { ...b.m.rules, camcorderObserves: true }; // PLANTED: the camera looks
     const planted = b.run(15);
     log(`camcorder raised, flashlight off: path ${real.path.toFixed(2)} m, caught ${real.caughtAt?.toFixed(2)} s | planted camera-observes: path ${planted.path.toFixed(3)} m, caught ${planted.caughtAt}`);
     const criterion = (x: { path: number }) => x.path > 1; // it moves while filmed
@@ -142,7 +150,8 @@ describe('statue brain (the Mannequins)', () => {
       if (planted) {
         // the wave-1 rule: a door beside the way ahead is returned even when it is locked
         const AIc = AI as unknown as { doorDetectM: number; doorScanExtraM: number; doorPathM: number };
-        (m as unknown as { closedDoorAhead: (w: unknown, wp: Vec3) => unknown }).closedDoorAhead = function (this: StatueBrain, w: { doors(): Array<{ open: boolean; def: { pos: Vec3 } }> }, wp: Vec3) {
+        type PlantWorld = { doors(): Array<{ open: boolean; def: { pos: Vec3 } }> };
+        (m as unknown as { closedDoorAhead: (w: PlantWorld, wp: Vec3) => unknown }).closedDoorAhead = function (this: StatueBrain, w: PlantWorld, wp: Vec3) {
           const f = { x: wp.x - this.pos.x, z: wp.z - this.pos.z }; const l = Math.hypot(f.x, f.z) || 1;
           const probe = { x: this.pos.x + (f.x / l) * AIc.doorDetectM, y: 0, z: this.pos.z + (f.z / l) * AIc.doorDetectM };
           for (const d of w.doors()) {
@@ -203,8 +212,60 @@ describe('statue brain (the Mannequins)', () => {
     const seen = s.monsters.filter((m) => (m as StatueBrain).points().some((q) => eyes.some((e) => s.collision.lineOfSight(e, q))));
     log(`bodies ${ids.join(',')} min pair distance ${minPair.toFixed(2)} m, in sight of spawn: ${seen.length}`);
     expect(ids).toEqual(['m1', 'm2', 'm3', 'm4']);
-    expect(minPair).toBeGreaterThanOrEqual(STATUE.spawnSpacingM / 2);
+    expect(minPair).toBeGreaterThanOrEqual(STATUE.spawnRelax[0].spacingM);
     expect(seen.length).toBe(0);
+  });
+
+  it('gear flashRangeMult (strong_flashlight) reaches farther: a body 21.5 m down the corridor is held by that beam only (camcorder up, eyes do not count)', () => {
+    const run = (gear: string[]) => {
+      const s = new SimCore({
+        start: makeStart({ seed: 1, players: 1, monster: 'mannequins', gear: { p1: gear } }),
+        host: memoryHost(), level: fixtureLevel(), flags: { monsterCount: 1, monsterSpawn: { x: 31, y: 0, z: 6.25 }, monsterNoBias: true, directorDisabled: true },
+      });
+      const m = s.monsters[0] as StatueBrain;
+      s.players.get('p1')!.pos = { x: 9.5, y: 0, z: 6.25 };
+      skipArrival(s);
+      const bot = new IdleBot({ lookAt: { x: 31, y: 1.1, z: 6.25 }, flashlight: true });
+      bot.camcorder = true;
+      let observed = 0, ticks = 0;
+      runRound(s, { p1: bot }, { maxSeconds: 2, onTick: () => { ticks++; if (m.observed) observed++; } });
+      return { observed, ticks, range: s.debug().players.length ? (s as unknown as { survivorViews(): Array<{ flashRangeM: number }> }).survivorViews()[0].flashRangeM : 0 };
+    };
+    const plain = run([]), strong = run(['strong_flashlight']);
+    log(`beam at 21.5 m: plain flashlight (reach ${plain.range.toFixed(1)} m) observed ${plain.observed}/${plain.ticks} ticks | strong_flashlight (reach ${strong.range.toFixed(1)} m) observed ${strong.observed}/${strong.ticks}`);
+    expect(plain.observed).toBe(0);
+    expect(strong.observed).toBe(strong.ticks);
+  });
+
+  it('bodies never walk into each other: in the closing all four converge on one survivor (no catches), min pair distance >= the two radii; planted (no separation): they stack', () => {
+    const run = (planted: boolean) => {
+      // the hotel closes 1 s into play: relentless, every body goes for the survivor at once
+      const s = new SimCore({
+        start: makeStart({ seed: 5, players: 1, monster: 'mannequins', durationSeconds: TUNING.round.arrivalSeconds + 1 }),
+        host: memoryHost(), level: fixtureLevel(), flags: { noCatch: true, monsterNoBias: true, directorDisabled: true },
+      });
+      if (planted) for (const m of s.monsters) (m as unknown as { stepAllowed: () => boolean }).stepAllowed = () => true;
+      s.players.get('p1')!.pos = { x: 21.25, y: 0, z: 6.25 };
+      skipArrival(s);
+      let minPair = Infinity, ticks = 0;
+      runRound(s, { p1: new IdleBot({ yaw: Math.PI / 2 }) }, {
+        maxSeconds: 40,
+        onTick: (q) => {
+          ticks++;
+          const ms = q.monsters;
+          for (let i = 0; i < ms.length; i++) for (let j = i + 1; j < ms.length; j++) minPair = Math.min(minPair, dist2(ms[i].pos, ms[j].pos));
+        },
+      });
+      const near = s.monsters.filter((m) => dist2(m.pos, s.players.get('p1')!.pos) < 3).length;
+      return { minPair, ticks, near };
+    };
+    const want = 2 * monsterConfig('mannequins').radius;
+    const real = run(false), planted = run(true);
+    log(`4 bodies on one survivor in the closing (${TUNING.round.closingSeconds} s): min pair distance ${real.minPair.toFixed(3)} m (radii sum ${want.toFixed(2)} m), bodies within 3 m at the end ${real.near} | planted no separation: min ${planted.minPair.toFixed(3)} m`);
+    const criterion = (r: { minPair: number }) => r.minPair >= want - 1e-6;
+    expect(real.near).toBeGreaterThanOrEqual(2); // they did converge
+    expect(criterion(real)).toBe(true);
+    expect(criterion(planted)).toBe(false);
   });
 
   it('a body that stands unseen with nothing to chase relocates closer, out of sight (mannequins in new places)', () => {
@@ -403,5 +464,211 @@ describe('the Guest in 214 (mimic brain)', () => {
     expect(at2).not.toBeNull();
     expect((m2.debug().detail as { trigger: string }).trigger).toBe('face');
     expect(m2.targetId).toBe('p1');
+  });
+});
+
+// ───────────────────────────── the on-screen rule (review r3) ─────────────────────────────
+
+/** Client screens to check: the default (client.json camera.fov, 16:9), the widest FOV setting (persist/defaults.json
+ *  ranges.fov) at 16:9 and at 21:9. */
+const SCREENS: Array<{ name: string; fov: number; aspect: number }> = [
+  { name: `fov ${CLIENT.camera.fov} 16:9`, fov: CLIENT.camera.fov, aspect: 16 / 9 },
+  { name: `fov ${PERSIST.ranges.fov[1]} 16:9`, fov: PERSIST.ranges.fov[1], aspect: 16 / 9 },
+  { name: `fov ${PERSIST.ranges.fov[1]} 21:9`, fov: PERSIST.ranges.fov[1], aspect: 21 / 9 },
+];
+/** The wave-2 r2 rule, planted: a 100-degree cone (as a square frustum: vertical 100, aspect 1), no margin, no lead. */
+const OLD_CONE = { vFovDeg: 100, aspect: 1, marginDeg: 0, turnLeadS: 0, bodyRadiusM: 0 };
+
+/** Is any part of the body (its cylinder, 16 x 11 samples) on this client's screen with a clear line to the eye?
+ *  An independent oracle: three.js projects through the camera exactly as the client builds it. */
+function bodyOnScreen(s: SimCore, cam: THREE.PerspectiveCamera, eye: Vec3, yaw: number, pitch: number, m: StatueBrain): boolean {
+  cam.position.set(eye.x, eye.y, eye.z);
+  cam.rotation.set(pitch, yaw, 0, 'YXZ');
+  cam.updateMatrixWorld();
+  const v = new THREE.Vector3();
+  for (let k = 0; k < 16; k++) {
+    for (let j = 0; j <= 10; j++) {
+      const a = (k * Math.PI) / 8;
+      const q = { x: m.pos.x + Math.cos(a) * m.cfg.radius, y: m.pos.y + (m.cfg.height * j) / 10, z: m.pos.z + Math.sin(a) * m.cfg.radius };
+      v.set(q.x, q.y, q.z).project(cam);
+      if (v.z > -1 && v.z < 1 && Math.abs(v.x) <= 1 && Math.abs(v.y) <= 1 && s.collision.lineOfSight(eye, q)) return true;
+    }
+  }
+  return false;
+}
+
+describe('statue: a body that is ON SCREEN never moves (the client frustum, not a cone)', () => {
+  /** One body 10 m down the corridor (woken), one survivor looking (yaw offset, pitch); counts the ticks in which the
+   *  body moved although it was on that screen at the start of the tick. */
+  function sweep(screen: { fov: number; aspect: number }, view: { yawOff: number; pitch: number }, plant?: Partial<typeof OLD_CONE>): { onTicks: number; badTicks: number; badPath: number } {
+    const { s, m } = statueScene(new IdleBot({ yaw: -Math.PI / 2 + view.yawOff }));
+    if (plant) m.rules = { ...m.rules, ...plant };
+    const cam = new THREE.PerspectiveCamera(screen.fov, screen.aspect, CLIENT.camera.near, CLIENT.camera.far);
+    const bot = new IdleBot({ yaw: -Math.PI / 2 + view.yawOff });
+    bot.pitch = view.pitch;
+    let onTicks = 0, badTicks = 0, badPath = 0;
+    let wasOn = false, prev = { ...m.pos };
+    runRound(s, { p1: bot }, {
+      maxSeconds: 1.5,
+      onTick: (q) => {
+        const moved = dist2(prev, m.pos);
+        if (wasOn && moved > 0) { badTicks++; badPath += moved; }
+        prev = { ...m.pos };
+        const p = q.players.get('p1')!;
+        wasOn = bodyOnScreen(q, cam, { x: p.pos.x, y: p.pos.y + TUNING.player.eyeStand, z: p.pos.z }, p.yaw, p.pitch, m);
+        if (wasOn) onTicks++;
+      },
+    });
+    return { onTicks, badTicks, badPath };
+  }
+
+  it('yaw 0..89 degrees off the body and pitch -80..80: on every screen (default FOV, widest FOV at 16:9 and 21:9) it moves 0.000 m while on screen; planted old 100-degree cone: it walks on screen', () => {
+    const lines: string[] = [];
+    let realBad = 0, plantedBad = 0, onAll = 0;
+    for (const sc of SCREENS) {
+      let on = 0, bad = 0, path = 0, pBad = 0, pPath = 0, first = '';
+      const views: Array<{ yawOff: number; pitch: number }> = [];
+      for (let a = 0; a <= 89; a += 1) views.push({ yawOff: a * DEG, pitch: 0 }, { yawOff: -a * DEG, pitch: 0 });
+      for (let pt = -80; pt <= 80; pt += 4) views.push({ yawOff: 0, pitch: pt * DEG }, { yawOff: 40 * DEG, pitch: pt * DEG });
+      for (const v of views) {
+        const r = sweep(sc, v);
+        on += r.onTicks; bad += r.badTicks; path += r.badPath;
+        if (Math.abs(v.yawOff - 52 * DEG) < 1e-9 && v.pitch === 0) {
+          const pr = sweep(sc, v, OLD_CONE);
+          pBad += pr.badTicks; pPath += pr.badPath;
+          if (!first) first = `planted at 52 deg: on-screen ticks with movement ${pr.badTicks}, ${pr.badPath.toFixed(3)} m`;
+        }
+      }
+      lines.push(`${sc.name}: ${views.length} views, ${on} on-screen ticks, moved while on screen ${bad} ticks ${path.toFixed(3)} m | ${first} (planted total ${pPath.toFixed(3)} m)`);
+      realBad += bad; plantedBad += pBad; onAll += on;
+    }
+    log(`on-screen rule:\n  ${lines.join('\n  ')}`);
+    expect(onAll).toBeGreaterThan(1000); // the oracle sees the body in many views
+    expect(realBad).toBe(0);
+    expect(plantedBad).toBeGreaterThan(0); // the check can fail
+  }, 300_000);
+
+  it('a survivor turning toward a body freezes it before it reaches the screen: lead >= net.interpDelayMs (or, for a flick that reaches the screen sooner, all of the flick but its first tick) at 90-720 deg/s on every screen; planted turnLeadS 0: too late', () => {
+    const rates = [90, 180, 360, 720];
+    const minLead = TUNING.net.interpDelayMs / 1000;
+    const rows: string[] = [];
+    let short = 0, shortPlanted = 0;
+    for (const sc of SCREENS) {
+      for (const rate of rates) {
+        for (const plant of [false, true]) {
+          // start 170 deg away, turn toward the body at `rate`; the body is woken and wants the survivor
+          const yaw0 = -Math.PI / 2 + 170 * DEG;
+          const bot = new IdleBot({ yaw: yaw0 });
+          const { s, m } = statueScene(bot);
+          if (plant) m.rules = { ...m.rules, turnLeadS: 0 };
+          const cam = new THREE.PerspectiveCamera(sc.fov, sc.aspect, CLIENT.camera.near, CLIENT.camera.far);
+          let freezeT: number | null = null, screenT: number | null = null;
+          const t0 = s.time;
+          runRound(s, { p1: bot }, {
+            maxSeconds: 3,
+            onTick: (q) => {
+              const t = q.time - t0;
+              bot.yaw = Math.max(-Math.PI / 2, yaw0 - rate * DEG * t);
+              const p = q.players.get('p1')!;
+              if (freezeT === null && m.observed) freezeT = t;
+              if (screenT === null && bodyOnScreen(q, cam, { x: p.pos.x, y: p.pos.y + TUNING.player.eyeStand, z: p.pos.z }, p.yaw, p.pitch, m)) screenT = t;
+            },
+            stopWhen: () => screenT !== null,
+          });
+          const lead = freezeT !== null && screenT !== null ? screenT - freezeT : -Infinity;
+          // the host cannot know of a turn before its first intent: the most it can give is the flick minus one tick
+          const need = Math.min(minLead, (screenT ?? 0) - dt);
+          if (lead < need - 1e-9) { if (plant) shortPlanted++; else short++; }
+          if (!plant || rate >= 360) rows.push(`${sc.name} ${rate} deg/s${plant ? ' PLANTED lead 0' : ''}: frozen ${(lead * 1000).toFixed(0)} ms before on screen (the turn reached the screen after ${((screenT ?? NaN) * 1000).toFixed(0)} ms; needed ${(need * 1000).toFixed(0)} ms)`);
+        }
+      }
+    }
+    log(`turning toward a body (lead needed >= ${(minLead * 1000).toFixed(0)} ms):\n  ${rows.join('\n  ')}`);
+    expect(short).toBe(0);
+    expect(shortPlanted).toBeGreaterThan(0);
+  }, 300_000);
+
+  it('hidden and downed survivors look too: a hider watching from a wardrobe and a downed survivor watching down the corridor hold the body still; planted (their eyes ignored, the r2 rule): it walks', () => {
+    const ignore = (s: SimCore, what: 'hidden' | 'downed') => {
+      const w = (s as unknown as { aiWorld: { survivors: () => readonly SurvivorView[] } }).aiWorld;
+      const orig = w.survivors.bind(w);
+      w.survivors = () => orig().filter((v) => (what === 'hidden' ? !v.hiddenIn : v.life !== 'downed'));
+    };
+    // hidden: p1 in room 101's wardrobe (eye 11.1, 1.55, 0.4) looks at the body (12.5, 4.0); p2 in the room faces the wall
+    const hiddenRun = (plant: boolean) => {
+      const s = sim('mannequins', { players: 2, flags: { monsterCount: 1, monsterSpawn: { x: 12.5, y: 0, z: 4.0 }, monsterNoBias: true, directorDisabled: true, noCatch: true } });
+      const m = s.monsters[0] as StatueBrain;
+      const h = s.hides.find((q) => q.def.kind === 'wardrobe' && q.def.room === 'room:101')!;
+      s.players.get('p1')!.pos = { ...h.def.exit };
+      s.players.get('p2')!.pos = { x: 14.2, y: 0, z: 1.0 };
+      s.applyAction('p1', { a: 'use', id: h.def.id });
+      skipArrival(s);
+      wake(s, m);
+      if (plant) ignore(s, 'hidden');
+      const watcher = new IdleBot({ lookAt: { x: 12.5, y: 1.1, z: 4.0 } });
+      let path = 0, prev = { ...m.pos };
+      runRound(s, { p1: watcher, p2: new IdleBot({ yaw: -Math.PI / 2 }) }, { maxSeconds: 4, onTick: () => { path += dist2(prev, m.pos); prev = { ...m.pos }; } });
+      return { path, hidden: s.players.get('p1')!.hiddenIn === h.def.id };
+    };
+    // downed: p1 down at the west end of the corridor looks east at the body (10 m); p2 stands east of the body, facing away
+    const downedRun = (plant: boolean) => {
+      const s = sim('mannequins', { players: 2, flags: { monsterCount: 1, monsterSpawn: CORRIDOR_E, monsterNoBias: true, directorDisabled: true, noCatch: true } });
+      const m = s.monsters[0] as StatueBrain;
+      s.players.get('p1')!.pos = { ...CORRIDOR_W };
+      s.players.get('p2')!.pos = { x: 29, y: 0, z: 6.25 };
+      skipArrival(s);
+      wake(s, m);
+      s.test.down('p1');
+      s.step(dt);
+      s.drainEvents();
+      if (plant) ignore(s, 'downed');
+      let path = 0, prev = { ...m.pos };
+      runRound(s, { p1: new IdleBot({ lookAt: { x: CORRIDOR_E.x, y: 0.8, z: CORRIDOR_E.z } }), p2: new IdleBot({ yaw: -Math.PI / 2 }) }, { maxSeconds: 4, onTick: () => { path += dist2(prev, m.pos); prev = { ...m.pos }; } });
+      return { path, downed: s.players.get('p1')!.life === 'downed' };
+    };
+    const hr = hiddenRun(false), hp = hiddenRun(true), dr = downedRun(false), dp = downedRun(true);
+    log(`hidden watcher: body moved ${hr.path.toFixed(3)} m (hidden ${hr.hidden}) | planted: ${hp.path.toFixed(2)} m; downed watcher: ${dr.path.toFixed(3)} m (downed ${dr.downed}) | planted: ${dp.path.toFixed(2)} m`);
+    expect(hr.hidden && dr.downed).toBe(true);
+    expect(hr.path).toBe(0);
+    expect(dr.path).toBe(0);
+    expect(hp.path).toBeGreaterThan(1);
+    expect(dp.path).toBeGreaterThan(1);
+  });
+
+  it('relocation never lands in view of a hidden or downed survivor (and never next to one); planted (their eyes ignored): it does', () => {
+    const run = (plant: boolean) => {
+      const s = sim('mannequins', { players: 3, flags: { monsterCount: 1, monsterSpawn: { x: 23.75, y: 0, z: 17.5 }, monsterNoBias: true, directorDisabled: true, noCatch: true } });
+      const m = s.monsters[0] as StatueBrain;
+      // p1 hides in room 101's wardrobe, p2 lies downed in the corridor, p3 stands in the reception facing a wall
+      const h = s.hides.find((q) => q.def.kind === 'wardrobe' && q.def.room === 'room:101')!;
+      s.players.get('p1')!.pos = { ...h.def.exit };
+      s.applyAction('p1', { a: 'use', id: h.def.id });
+      s.players.get('p2')!.pos = { x: 20, y: 0, z: 6.25 };
+      s.players.get('p3')!.pos = { x: 2, y: 0, z: 6 };
+      skipArrival(s);
+      s.test.down('p2');
+      s.step(dt);
+      s.drainEvents();
+      const w = (s as unknown as { aiWorld: Parameters<StatueBrain['tryReposition']>[0] }).aiWorld;
+      const views = (s as unknown as { survivorViews(): SurvivorView[] }).survivorViews();
+      const given = plant ? views.filter((v) => !v.hiddenIn && v.life !== 'downed') : views;
+      const watchers = views.filter((v) => v.hiddenIn || v.life === 'downed');
+      const home = { ...m.pos };
+      let moved = 0, inView = 0, tooClose = 0;
+      for (let k = 0; k < 300; k++) {
+        m.pos = { ...home };
+        if (!m.tryReposition(w, given)) continue;
+        moved++;
+        if (m.points().some((q) => watchers.some((v) => dist2(v.eye, q) <= STATUE.repositionSightM && s.collision.lineOfSight(v.eye, q)))) inView++;
+        if (watchers.some((v) => Math.min(dist2(v.pos, m.pos), dist2(v.eye, m.pos)) < STATUE.repositionMinDistM)) tooClose++;
+      }
+      return { moved, inView, tooClose };
+    };
+    const real = run(false), planted = run(true);
+    log(`relocations from room 109 with a hider (room 101 wardrobe) and a downed survivor (corridor): ${real.moved} moved, ${real.inView} in their view, ${real.tooClose} too close | planted: ${planted.moved} moved, ${planted.inView} in view, ${planted.tooClose} too close`);
+    expect(real.moved).toBeGreaterThan(20);
+    expect(real.inView).toBe(0);
+    expect(real.tooClose).toBe(0);
+    expect(planted.inView + planted.tooClose).toBeGreaterThan(0);
   });
 });

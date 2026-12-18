@@ -1,5 +1,5 @@
 {
-  "_doc": "Round objectives (BRIEF §5): an exit kind (find the listed items, bring them to the exit's target, the exit opens) and a shot kind (film something). Both are chosen with the round seed from the pool of the round's floor (floors.<floor>: exits/shots weights; a kind missing from a floor's pool is not offered there; a floor without an entry uses the base 'weight's). Only kinds the layout can support are eligible: an exit needs its panelKind at layout.panel (or, with targetProp, a prop of that kind: the finale's reception bell) and at least 'count' items of every listed kind; a shot needs an achievable target and its monsterFilter to match the round's monster (brain / visibleTo from monsters.json). Exit items: count = needed, spare = extra real items spawned beyond count (all candidates up to count+spare are real, the rest are hidden as used); the exit state's itemKind is the first listed kind, required = the sum of counts. finale = completing this exit ends the round with outcome finale_complete (no escape needed); relentlessAfterPickup = once its item is picked up the monster hunts relentlessly (full knowledge, like closing). Shot 'target' selects a finder in sim/objective.ts (monster | monster_moving | room | elevator | bell | anomaly | zone). 'zones' limits a zone shot to rooms of those zones, zoneVariant = the text key gets the zone suffix. floors.<floor>.rooms.<shot> = preferred room numbers for a room shot (used when one of them is achievable). Shot 'params' are [min,max] ranges rolled per round. 'camcorder' is the frame used for shots and clip scoring: its vertical FOV is NOT here, it is client.json camera.fovCamcorder (the one value the client renders with), the aspect is fixed (the client should letterbox the camcorder view to it). shotEval: paramStep rounds rolled params (whole metres read naturally), film* = a reachable filming point with line of sight must exist for elevator/bell/anomaly targets (interactFineSampleM: the finer grid tried when no point to pick an item up from is found on the filmSampleM grid), anomalyMinSpawnPathM keeps anomaly shots away from the spawn, movingMinSpeed = a monster counts as moving above this speed (m/s) for monster_moving. scoring: teamShare of the objective and shot points goes to every survivor, the rest to who delivered the items (by share) / filmed the shot; finaleComplete = points per survivor still in the round when the finale completes (contract request: move to tuning.json scoring). reel: the Sim's replay recorder (hz, padding around each clip, decimals kept for positions and angles). rules.itemLosLiftM: picking up an item needs line of sight to this far above it (items lie on beds and shelves); 'rules' are round-rule numbers tuning.json does not carry yet (contract request: move to tuning.json). Units: metres, seconds.",
+  "_doc": "Round objectives (BRIEF §5): an exit kind (find the listed items, bring them to the exit's target, the exit opens) and a shot kind (film something). Both are chosen with the round seed from the pool of the round's floor (floors.<floor>: exits/shots weights; a kind missing from a floor's pool is not offered there; a floor without an entry uses the base 'weight's). Only kinds the layout can support are eligible: an exit needs its panelKind at layout.panel (or, with targetProp, a prop of that kind: the finale's reception bell) and at least 'count' items of every listed kind; a shot needs an achievable target and its monsterFilter to match the round's monster (brain / visibleTo from monsters.json). Exit items: count = needed, spare = extra real items spawned beyond count (all candidates up to count+spare are real, the rest are hidden as used); the exit state's itemKind is the first listed kind, required = the sum of counts. finale = completing this exit ends the round with outcome finale_complete (no escape needed); relentlessAfterPickup = once its item is picked up the monster hunts relentlessly (full knowledge, like closing), relentlessDelayS after the pickup (a head start: measured on the real finale floor with running bots, 16 seeds x 1-3 players: completed 5/48 with 0 s, 28/48 with 4 s, 32/48 with 8 s); a pickup during the arrival ends the arrival (no free finale while the monster sleeps); openTextKey = the HUD text once this exit is done (default obj.exit.open, 'get out'). Shot 'target' selects a finder in sim/objective.ts (monster | monster_moving | room | elevator | bell | anomaly | zone). 'zones' limits a zone shot to rooms of those zones, zoneVariant = the text key gets the zone suffix. floors.<floor>.rooms.<shot> = preferred room numbers for a room shot (used when one of them is achievable). Shot 'params' are [min,max] ranges rolled per round. 'camcorder' is the frame used for shots and clip scoring: its vertical FOV is NOT here, it is client.json camera.fovCamcorder (the one value the client renders with), the aspect is fixed (the client should letterbox the camcorder view to it). shotEval: paramStep rounds rolled params (whole metres read naturally), film* = a reachable filming point with line of sight must exist for elevator/bell/anomaly targets (at most filmPathTries route searches, at most filmRoomFailCap failed ones per room: a wall-mounted target is also 'seen' from behind its wall) (interactFineSampleM: the finer grid tried when no point to pick an item up from is found on the filmSampleM grid), anomalyMinSpawnPathM keeps anomaly shots away from the spawn, movingMinSpeed = a monster counts as moving above this speed (m/s) for monster_moving. scoring: teamShare of the objective and shot points goes to every survivor, the rest to who delivered the items (by share) / filmed the shot; finaleComplete = points per survivor still in the round when the finale completes (contract request: move to tuning.json scoring). reel: the Sim's replay recorder (hz, padding around each clip, decimals kept for positions and angles). rules.itemLosLiftM: picking up an item needs line of sight to this far above it (items lie on beds and shelves); rules.losBackTolM: for the camcorder (shots, clips, filming points) a line of sight that stops within camcorder.losSlackM of its target counts only if, from the target back toward the eye, the first solid is that same surface within this tolerance (the target is on the surface, not behind a wall); interactions keep the plain slack rule; rules.sweep*: the host validates the WAY of every accepted move (survivor and hunter intents), not only where it ends: a straight move longer than sweepMinM that crosses a closed door's leaf is refused, and one that a wall or solid prop blocks (a ray sweepHeightM above the feet) is accepted only if a walking route (route search bounded to sweepMaxExpand raster cells) no longer than the move x sweepPathFactor + sweepPathSlackM exists (a corner cut after a network hitch); 'rules' are round-rule numbers tuning.json does not carry yet (contract request: move to tuning.json). Units: metres, seconds.",
   "exits": {
     "fuses": { "weight": 1, "items": [{ "kind": "fuse", "count": 3, "spare": 1 }], "panelKind": "fuse_panel", "textKey": "obj.exit.fuses" },
     "keycards": { "weight": 1, "items": [{ "kind": "keycard", "count": 2, "spare": 1 }], "panelKind": "card_reader", "textKey": "obj.exit.keycards" },
@@ -11,7 +11,9 @@
       "targetProp": "bell",
       "finale": true,
       "relentlessAfterPickup": true,
-      "textKey": "obj.exit.checkout"
+      "relentlessDelayS": 5,
+      "textKey": "obj.exit.checkout",
+      "openTextKey": "obj.exit.checkout.done"
     }
   },
   "shots": {
@@ -83,6 +85,7 @@
     "interactFineSampleM": 0.25,
     "filmMinM": 1.5,
     "filmPathTries": 24,
+    "filmRoomFailCap": 2,
     "anomalyMinSpawnPathM": 15,
     "movingMinSpeed": 0.25
   },
@@ -92,6 +95,11 @@
   "reel": { "hz": 10, "padS": 1, "posDecimals": 2, "angleDecimals": 2 },
   "rules": {
     "validateRadiusFactor": 0.9,
+    "sweepMinM": 0.001,
+    "sweepHeightM": 0.9,
+    "sweepPathFactor": 1.5,
+    "sweepPathSlackM": 0.5,
+    "sweepMaxExpand": 400,
     "moveBudgetStartS": 0.25,
     "moveBudgetCapS": 0.4,
     "maxStepUpM": 0.3,
@@ -99,6 +107,7 @@
     "speedWindowS": 0.4,
     "interactSlackM": 0.6,
     "interactLosSlackM": 0.25,
+    "losBackTolM": 0.03,
     "interactTargetMinY": 0.4,
     "itemLosLiftM": 0.15,
     "hideViewPortFrac": 0.8,

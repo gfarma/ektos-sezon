@@ -7,6 +7,8 @@
 // sent (box.reelSent) and when its round ended (box.endedAt). ?dieOnEnd=1: the host drops every connection without a
 // word in a microtask right after the tick that sent it (a crashed tab mid-reel; a timer could run after the transfer). ?busyAfterEndMs=N: the host's main thread is busy N ms right after
 // the roundEnd went out, in &busyChunkMs=C chunks (default 250) with a free moment between (what a tab closed then meets).
+// Every page records its own main-thread stalls (box.stalls, ?stallMs=150); ?stallEveryMs/&stallLenMs/&stallId make one
+// player's page freeze periodically during a round (to check how the e2e test tells a starved tab from a network fault).
 
 import { TUNING } from '../core/config';
 import { SnapshotInterpolator, type InterpMode } from '../net/interp';
@@ -34,6 +36,18 @@ const BUSY_CHUNK_MS = Number(q.get('busyChunkMs') ?? 250); // in chunks of this 
 const reelHash = (r: ReelData) => protocolFingerprint(r);
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const abs = () => performance.timeOrigin + performance.now();
+
+// test only: ?muteWorker=1: no Worker made by this page ever delivers a message (a starved beat worker: the host loop
+// must keep its rate from the main-thread backup beat in src/net/ticker.ts)
+if (q.get('muteWorker') === '1' && typeof Worker !== 'undefined') {
+  const RealWorker = Worker;
+  window.Worker = class extends RealWorker {
+    constructor(url: string | URL, opts?: WorkerOptions) {
+      super(url, opts);
+      Object.defineProperty(this, 'onmessage', { get: () => null, set: () => { /* muted */ } });
+    }
+  };
+}
 
 type Sample = [number, number, number]; // [abs ms, x, z]
 const CAP = 4000;
@@ -72,6 +86,11 @@ const box = {
   died: false,
   /** when die() ran (page clock, like endedAt) */
   diedAt: 0,
+  /** main-thread stalls of this page of STALL_MS or more: [start (page clock, like `at`), length ms]. A starved tab
+   *  (a loaded machine) is not a network fault; the e2e test reads these to tell the two apart. */
+  stalls: [] as Array<[number, number]>,
+  /** host: windows in which its Sim made no step (STALL_MS or more, round running): [start, ms, droppedSteps after] */
+  simStalls: [] as Array<[number, number, number]>,
 
   opts(): SessionOptions {
     const broker = BROKER ? { host: BROKER.split(':')[0], port: Number(BROKER.split(':')[1] ?? 9000), secure: false } : undefined;
@@ -158,7 +177,7 @@ const box = {
   hang(ms: number) { const end = performance.now() + ms; while (performance.now() < end) { /* busy */ } },
   stats() {
     const s = box.session;
-    return { localId: s?.localId ?? null, role: s?.role ?? null, lobby: s?.lobby() ?? null, net: s?.netStats() ?? null, snaps: box.snaps, frames: box.frames, intents: box.intents, modes: { ...box.modes }, modesPing: { ...box.modesPing }, full: box.full, closed: box.closed, closedCode: box.closedCode, errors: box.errors, notices: box.notices, events: box.events.length, ticker: s?.netStats().host?.ticker ?? null, visibility: document.visibilityState, reel: box.reel, reelSent: box.reelSent, endedAt: box.endedAt, roundEndAt: box.roundEndAt, died: box.died, diedAt: box.diedAt };
+    return { localId: s?.localId ?? null, role: s?.role ?? null, lobby: s?.lobby() ?? null, net: s?.netStats() ?? null, snaps: box.snaps, frames: box.frames, intents: box.intents, modes: { ...box.modes }, modesPing: { ...box.modesPing }, full: box.full, closed: box.closed, closedCode: box.closedCode, errors: box.errors, notices: box.notices, events: box.events.length, ticker: s?.netStats().host?.ticker ?? null, visibility: document.visibilityState, reel: box.reel, reelSent: box.reelSent, endedAt: box.endedAt, roundEndAt: box.roundEndAt, died: box.died, diedAt: box.diedAt, stalls: [...box.stalls], simStalls: [...box.simStalls] };
   },
   async iceRtt(): Promise<number | null> {
     const s = box.session as (Session & { iceRtt?: () => Promise<number | null> }) | null;
@@ -271,6 +290,33 @@ const testReel: ReelData | null = REEL_KB > 0 ? (() => {
   box.reelSent = { hash: canonical ? reelHash(canonical) : 'unpackable', plainChars: JSON.stringify(r).length, packedChars: JSON.stringify(packReel(r)).length, frames: r.frames.length, buildMs };
   return r;
 })() : null;
+
+// main-thread stall monitor (box.stalls): a 16 ms timer that came back STALL_MS or more late = this tab was starved
+const STALL_MS = Number(q.get('stallMs') ?? 150);
+let stallLast = performance.now();
+// host: Sim steps that stopped for STALL_MS or more while a round ran (box.simStalls), whatever the main thread did
+let simSteps = -1;
+let simStepAt = 0;
+setInterval(() => {
+  const now = performance.now();
+  const gap = now - stallLast;
+  stallLast = now;
+  if (gap >= STALL_MS) { box.stalls.push([performance.timeOrigin + now - gap, Math.round(gap)]); if (box.stalls.length > 500) box.stalls.shift(); }
+  const h = box.session && box.session.role !== 'client' ? box.session.netStats().host : null;
+  if (!h || !intentTimer) { simSteps = -1; return; }
+  if (h.steps !== simSteps) {
+    if (simSteps >= 0 && now - simStepAt >= STALL_MS) { box.simStalls.push([performance.timeOrigin + simStepAt, Math.round(now - simStepAt), h.droppedSteps]); if (box.simStalls.length > 500) box.simStalls.shift(); }
+    simSteps = h.steps;
+    simStepAt = now;
+  }
+}, 16);
+
+// test only (checks of the e2e stall handling): ?stallEveryMs=N&stallLenMs=M&stallId=pK: while a round runs, the page of
+// player pK freezes its main thread for M ms every N ms (a starved tab on a loaded machine)
+const FREEZE_EVERY_MS = Number(q.get('stallEveryMs') ?? 0);
+const FREEZE_LEN_MS = Number(q.get('stallLenMs') ?? 0);
+const FREEZE_ID = q.get('stallId') ?? 'p1';
+if (FREEZE_EVERY_MS > 0 && FREEZE_LEN_MS > 0) setInterval(() => { if (box.session?.localId === FREEZE_ID && intentTimer) box.hang(FREEZE_LEN_MS); }, FREEZE_EVERY_MS);
 
 function profile(name: string) { return { name: q.get('name') ?? name, outfit: 'default', gear: [] as string[] }; }
 function say(s: string) { box.log.push(`${new Date().toISOString().slice(11, 23)} ${s}`); if (box.log.length > 200) box.log.shift(); $('log').textContent = box.log.slice(-40).join('\n'); }

@@ -509,6 +509,11 @@ export class ObjectiveBot extends BotBase {
   private skip = new Set<string>();
   private away: Vec3 | null = null;
   private goalItem: string | null = null;
+  /** Ticks spent at an item's pick-up point while the Sim refused the 'use' (the bot stands a little off the exact
+   *  point the finder checked: line of sight to an item tucked behind furniture differs over a few centimetres). */
+  private useTicks: Record<string, number> = {};
+  /** Seconds filming a static target (anomaly) from the spot without any progress. */
+  private stuckFilmT = 0;
   constructor(private readonly o: { shotPatienceS?: number } = {}) { super(); this.gait = 'walk'; this.aimPitch = true; }
   private shotT = 0;
 
@@ -545,9 +550,14 @@ export class ObjectiveBot extends BotBase {
     this.goalItem = t.def.id;
     const at = interactPoint(sim, t.pos);
     if (!at) { this.skip.add(t.def.id); return actions; } // nowhere to pick it up from: another one
-    const r = this.walkTo(ctx, at, actions, 0.3);
-    if (r === 'arrived' || (r === 'blocked' && dist2(p.pos, t.pos) <= TUNING.player.interactRange)) actions.push({ a: 'use', id: t.def.id });
-    else if (r === 'blocked') this.skip.add(t.def.id); // behind a locked door: another one
+    // refused a few times from near the point: walk onto the exact point; refused for a second more: another item
+    const n = this.useTicks[t.def.id] ?? 0;
+    const r = this.walkTo(ctx, at, actions, n > 3 ? 0.05 : 0.3);
+    if (r === 'arrived' || (r === 'blocked' && dist2(p.pos, t.pos) <= TUNING.player.interactRange)) {
+      this.useTicks[t.def.id] = n + 1;
+      if (n + 1 > 3 + 30) this.skip.add(t.def.id);
+      else actions.push({ a: 'use', id: t.def.id });
+    } else if (r === 'blocked') this.skip.add(t.def.id); // behind a locked door: another one
     return actions;
   }
 
@@ -616,8 +626,15 @@ export class ObjectiveBot extends BotBase {
         if (!t.pos) { this.shotGaveUp = true; return; }
         if (this.spot === undefined) this.spot = filmPoint(sim, t.pos, Math.max(2, Math.min(o.distM ?? 9, 9) - 1));
         if (!this.spot) { this.shotGaveUp = true; return; }
-        if (this.walkTo(ctx, this.spot, actions, 0.5) === 'moving') return;
+        // a static target (anomaly) that does not register from where it stands: onto the exact spot after 3 s, give up
+        // after 20 s (bell / elevator wait for the director's trigger: no such limit)
+        const exact = t.kind === 'anomaly' && this.stuckFilmT > 3;
+        if (this.walkTo(ctx, this.spot, actions, exact ? 0.05 : 0.5) === 'moving') return;
         this.film(t.pos);
+        if (t.kind === 'anomaly') {
+          this.stuckFilmT = (o.hold[ctx.pid] ?? 0) > 0 ? 0 : this.stuckFilmT + ctx.dt;
+          if (this.stuckFilmT > 20) this.shotGaveUp = true;
+        }
       }
     }
   }

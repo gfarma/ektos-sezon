@@ -79,6 +79,8 @@ export class UI {
     // the note reader closes on the keys bound to ui.json note.closeKeys actions (use, menu) and on clicks
     this.reader = new NoteReader(() => UI_CFG.note.closeKeys.flatMap((a) => this.bindings[a] ?? []));
     this.reader.keyName = () => this.key('use');
+    // while a note is up the use key closes it: the HUD's interaction prompt is hidden (CSS .is-reading)
+    this.reader.onOpenChange = (on) => this.root.classList.toggle('is-reading', on);
     this.overlayLayer.append(this.reader.el);
     parent.append(this.root);
     addEventListener('keydown', this.onKey, true);
@@ -215,7 +217,8 @@ export class UI {
   /**
    * The clips the reel really plays, in order (indices into DebriefModel.clips), e.g. replay/reel reelClips(...)
    * .map((c) => c.index): "Shot n/total", the strip and the clip index numbers then count only those. Call it once
-   * the reel exists (before or while it plays). Without it every listed clip is assumed to play, in list order.
+   * the reel exists (before, while or after it plays: the clip playing and an ended reel stay as they are). Without
+   * it every listed clip is assumed to play, in list order.
    */
   debriefPlaylist(indices: readonly number[] | null): void {
     if (this.current?.id === 'debrief') (this.current.s as DebriefScreen).setPlaylist(indices);

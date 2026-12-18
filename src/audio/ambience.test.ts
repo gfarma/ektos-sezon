@@ -9,7 +9,9 @@ import { validateBank, type BankJson } from './bank';
 
 const SR = 48000;
 const A = bankJson.ambience as unknown as {
-  floors: Record<string, { beds: Record<string, number>; events: Record<string, number>; loops: Record<string, number>; drone: number; reverb: string }>;
+  floors: Record<string, { beds: Record<string, number>; events: Record<string, number>; loops: Record<string, number>; phrases?: Record<string, number>; drone: number; reverb: string }>;
+  phrases: Record<string, { id: string; firstS: number[]; gapS: number[]; dist: number[]; height: number[]; volume: number[] }>;
+  ending: { id: string; volume: number; delayS: number; fadeInS: number; fadeOutS: number; reverb: string };
   beds: Record<string, SynthParams & { id: string; gen: string; synth?: string; gain: number; filters: Array<{ type: string; hz: number }>; mod: { kind: 'gust' | 'swell' | 'wander' | 'none' } }>;
   events: Record<string, { id: string; height: number[]; dist: number[] }>;
   reverbs: Record<string, SynthParams & { sends: Record<string, number>; decayS: number }>;
@@ -72,6 +74,45 @@ describe('per-floor ambience config', () => {
       expect(Math.min(...e.height), k).toBeGreaterThanOrEqual(0);
       expect(sounds[e.id], `${k} -> ${e.id}`).toBeDefined();
     }
+  });
+
+  it('phrases and the ending music: real ids (one-shot / looping), sane ranges, never below the floor; the finale has its music box', () => {
+    const problems: string[] = [];
+    const range = (k: string, r: number[], min: number) => { if (!(r.length === 2 && r[0] >= min && r[0] <= r[1])) problems.push(`${k}: bad range ${JSON.stringify(r)}`); };
+    for (const f of real(A.floors)) for (const k of real(A.floors[f].phrases ?? {})) if (!A.phrases[k]) problems.push(`${f}: phrase ${k} unknown`);
+    for (const k of real(A.phrases)) {
+      const c = A.phrases[k];
+      if (!sounds[c.id]) problems.push(`phrase ${k}: ${c.id} not in the bank`);
+      else if (sounds[c.id].loop) problems.push(`phrase ${k}: ${c.id} loops (a phrase is one pass)`);
+      range(`${k}.firstS`, c.firstS, 0); range(`${k}.gapS`, c.gapS, 1e-3); range(`${k}.dist`, c.dist, 1e-3); range(`${k}.height`, c.height, 0); range(`${k}.volume`, c.volume, 0);
+    }
+    const E = A.ending;
+    if (!sounds[E.id]?.loop) problems.push(`ending: ${E.id} is not a looping bank id`);
+    if (!A.reverbs[E.reverb]) problems.push(`ending: reverb ${E.reverb} unknown`);
+    if (!(E.volume > 0 && E.delayS >= 0 && E.fadeInS > 0 && E.fadeOutS > 0)) problems.push('ending: volume / delay / fades');
+    expect(problems).toEqual([]);
+    expect(real(A.floors.finale.phrases ?? {}).map((k) => A.phrases[k].id)).toContain('music_box_pass');
+  });
+
+  it("the Lady's drops sit well below the building's drips in pitch (her tell is not lost among them)", () => {
+    // energy-weighted mean frequency from zero crossings in 5 ms frames, 8 renders each. Criterion: her highest
+    // <= 2/3 of the building's lowest (more than a fifth apart).
+    const meanHz = (x: Float32Array) => {
+      const F = Math.round(0.005 * SR);
+      let sw = 0, swf = 0;
+      for (let a = 0; a + F <= x.length; a += F) {
+        let z = 0, e = 0;
+        for (let i = a + 1; i < a + F; i++) { if ((x[i - 1] < 0) !== (x[i] < 0)) z++; e += x[i] * x[i]; }
+        sw += e; swf += e * (z / (2 * 0.005));
+      }
+      return swf / Math.max(1e-12, sw);
+    };
+    const hz = (params: SynthParams) => Array.from({ length: 8 }, (_, k) => { const r = new Rng(k + 1); return meanHz(renderSynth('drip', params, SR, () => r.next())); });
+    const ratio = (her: SynthParams, building: SynthParams) => Math.max(...hz(her)) / Math.min(...hz(building));
+    const lady = (synths.drip_loop as { drop: SynthParams }).drop;
+    const r = ratio(lady, synths.drip);
+    expect(r, `her highest / building lowest = ${r.toFixed(2)}`).toBeLessThanOrEqual(2 / 3);
+    expect(ratio(synths.drip, synths.drip), 'planted: the same drop for both').toBeGreaterThan(2 / 3);
   });
 
   it('the bank validates (incl. mix entries) and a planted bad mix is caught', () => {
@@ -155,7 +196,15 @@ describe('one-shot synths of wave 2', () => {
       const rng = new Rng(seed);
       const x = renderSynth('piano', p, SR, () => rng.next());
       const a = Math.round(0.02 * SR), n = Math.round(0.5 * SR);
-      const mag = (f: number) => { const w = 2 * Math.PI * f / SR; let re = 0, im = 0; for (let i = 0; i < n; i++) { const h = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / n); re += x[a + i] * h * Math.cos(w * i); im -= x[a + i] * h * Math.sin(w * i); } return Math.hypot(re, im); };
+      // Hann-windowed Goertzel (the recurrence: no trig per sample; the scan used to take ~20 s with cos/sin per sample)
+      const xw = new Float64Array(n);
+      for (let i = 0; i < n; i++) xw[i] = x[a + i] * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / n));
+      const mag = (f: number) => {
+        const w = 2 * Math.PI * f / SR, k = 2 * Math.cos(w);
+        let s1 = 0, s2 = 0;
+        for (let i = 0; i < n; i++) { const s0 = xw[i] + k * s1 - s2; s2 = s1; s1 = s0; }
+        return Math.sqrt(Math.max(0, s1 * s1 + s2 * s2 - k * s1 * s2));
+      };
       const fs: number[] = [], ms: number[] = [];
       for (let f = notesHz[0] * 0.9; f < notesHz[notesHz.length - 1] * 1.1; f += 0.25) { fs.push(f); ms.push(mag(f)); }
       const top = Math.max(...ms);

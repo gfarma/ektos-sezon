@@ -26,9 +26,16 @@ Frames (three-space, node local, metres; GLB node frame == this frame):
   ANCHOR_call = centre of the call-button panel (x = elevatorW/2 + 0.20, y = 1.10, on its front face).
 - KIT_wall_exit carries ANCHOR_sign = the FINAL pose of PROP_exit_sign's origin (y already = props.json
   exit_sign.mount): parent the sign to it with an identity transform and do NOT add the mount again.
-- KIT_wall_stairs (wave 2): doorway opening in a heavy steel fire door frame; ANCHOR_hinge_L/R_stairs like the doorway,
-  ANCHOR_sign_stairs like the exit's ANCHOR_sign. Its leaf is KIT_door_fire_leaf (same frame as KIT_door_leaf; push
-  plates on both faces, so it may swing either way).
+- KIT_wall_stairs (wave 2): doorway opening in a steel fire door frame (7 cm face) whose legs run to the ceiling around
+  a steel transom panel 3 mm proud over x in [-doorW/2, doorW/2], y in [doorH + 0.07, wallH]: the level's sign above
+  the door (6 mm proud) and the exit sign go on it; no picture rail, plate or conduit crosses it (conduit and junction
+  box sit beside the frame at x = doorW/2 + 0.12). ANCHOR_hinge_L/R_stairs like the doorway; ANCHOR_sign_stairs =
+  the exit sign's final pose ON THE PANEL FACE (0, exit_sign.mount, wallT + 0.003). Its leaf is KIT_door_fire_leaf
+  (same frame as KIT_door_leaf; push plates on both faces, so it may swing either way).
+- Sign zones: nothing of a doorway-type piece stands in front of where the level hangs its plaques (generator.ts
+  placeSign: 6 mm proud; door_out beside the opening from opening/2 + 0.10; door_above_out centred above the door).
+  glb-props checks it from floors.json. Wave-1 doorway/double/exit pieces keep the picture rail (12 mm proud,
+  y 2.3875..2.4125) across the door_above_out band: a sign there must stand >= 1.9 cm proud (see above).
 - KIT_pool_basin (wave 2): water quad at kit.json poolWaterY over the basin floor at -poolDepth, x, z in
   [-cell/2, cell/2], placed at the cell centre like KIT_floor (the pool cell gets no KIT_floor).
 - KIT_pool_side (wave 2): placed like a half-wall on an edge between a pool cell (+Z side) and a non-pool cell:
@@ -230,7 +237,7 @@ def piece_window():
     """Window half-wall, built lean because a level holds about 60 of them (wave 1: 3,028 triangles, 2,080 of them in
     two 28 x 8 cloth sheets): one mitred frame sweep, two crossing glazing bars, panes without edge faces (the frame
     hides them; only the broken pane's jagged edge gets faces), chamfered extrusions instead of bevelled boxes, and two
-    pleated curtain strips (folds sampled at four phases, ragged hem) inside the reveal."""
+    pleated curtain strips (a fold under every ring sampled at six phases, a soft torn hem) inside the reveal."""
     p = C.Part()
     x0, x1, y0, y1 = -WW / 2, WW / 2, WSILL, WSILL + WH
     wall_slab(p, [(x0, x1, y0, y1)])
@@ -267,27 +274,59 @@ def piece_window():
     for k in range(7):
         p.cyl((x0 + 0.05 + k * 0.095 - 0.006, ry, rz), 0.011, 0.012, "brass", segs=6, axis="X", caps=False)
 
-    def curtain(xl, xr, top, length, rag, seed, n):
-        """Pleated strip: n columns sampling each fold at four phases (0, +amp, 0, -amp about z = 0.079; 11 mm, the
-        wave-1 sheet's fold depth), each column hanging to its own ragged hem height; front and back skins 3 mm apart,
-        closed by hem, top and side faces. Four phases, not a zigzag: smooth normals (common.SOFT_MATS) on a zigzag
-        average to +Z at EVERY vertex, and the folds vanished from the lighting (seen in game, 13 columns)."""
-        zc, amp, th = 0.079, 0.011, 0.003
+    ring_x0, fold = x0 + 0.05, 0.095  # first ring sleeve, ring spacing = fold period
+
+    def curtain(xl, xr, top, length, rag, seed):
+        """Pleated strip hanging from the rod. Folds of period `fold` with a crest (toward the room) under every ring,
+        sampled at six phases (columns 1.6 cm apart), so the smooth normals (common.SOFT_MATS) turn up to about 45 deg
+        and the folds read under a flashlight; each fold's depth varies (12..19 mm), relaxes to 70 % at the hem and
+        the folds drift sideways a little on the way down. The hem is torn cloth: tongues 6..14 cm wide with soft
+        bottoms (a slow wave, a 6 mm scallop per fold, 4 mm jitter) between narrow tears 5..20 cm deep whose tips sit
+        on a column, not per-column teeth. Front and back skins 3 mm apart, closed at the two side edges only: no top
+        face (hidden under the rod) and no hem face, whose smoothing tilted the front skin's normals (wave-2 review:
+        the folds shaded flat, the hem was a sawtooth)."""
+        zc, amp, th = 0.080, 0.016, 0.003
+        step = fold / 6
+        k = math.floor((xl - ring_x0) / step) + 1
+        xs = [xl]
+        while ring_x0 + k * step < xr - 0.25 * step:
+            if ring_x0 + k * step > xl + 0.25 * step:
+                xs.append(ring_x0 + k * step)
+            k += 1
+        xs.append(xr)
+        n = len(xs)
+
+        def depth(x):  # fold depth, varying smoothly from crest to crest
+            c = (x - ring_x0) / fold
+            j = math.floor(c)
+            t = c - j
+            t = t * t * (3 - 2 * t)
+            return amp * (0.75 + 0.45 * ((1 - t) * C.hash01(j, seed) + t * C.hash01(j + 1, seed)))
+        tears = {}  # column index -> (depth m, half-width in columns)
+        k = 2 + int(3 * C.hash01(seed, 7.0))
+        while k < n - 2:
+            tears[k] = (0.05 + 0.15 * C.hash01(k, seed + 1.3), 1.3 + 1.2 * C.hash01(k, seed + 2.7))
+            k += 4 + int(5 * C.hash01(k, seed + 4.1))
+
+        def tear_cut(i):
+            return max([d * max(0.0, 1.0 - abs(i - c) / hw) ** 1.3 for c, (d, hw) in tears.items()] + [0.0])
         verts, faces = [], []
-        for i in range(n):
-            u = i / (n - 1)
-            ln = length + rag * (math.sin(u * 23.1 + seed) * 0.5 + (C.hash01(i, seed) - 0.5))
-            s = (0.0, 1.0, 0.0, -1.0)[i % 4] * amp
-            x = xl + (xr - xl) * u
-            verts += [(x, top, zc + s), (x, top - ln, zc + 0.65 * s), (x, top, zc + s - th), (x, top - ln, zc + 0.65 * s - th)]
+        for i, x in enumerate(xs):
+            u = (x - xl) / (xr - xl)
+            ph = math.cos(2 * math.pi * (x - ring_x0) / fold)
+            s = depth(x) * ph
+            ln = (length + rag * (0.6 * math.sin(u * 5.3 + seed) + 0.4 * math.sin(u * 13.7 + 2.1 * seed))
+                  + 0.006 * ph + 0.004 * (2 * C.hash01(i, seed + 0.5) - 1) - tear_cut(i))
+            xb = x + 0.012 * math.sin(u * 4.1 + seed)  # folds drift sideways toward the hem
+            verts += [(x, top, zc + s), (xb, top - ln, zc + 0.7 * s), (x, top, zc + s - th), (xb, top - ln, zc + 0.7 * s - th)]
         for i in range(n - 1):
             a, b = 4 * i, 4 * (i + 1)
-            faces += [[a, a + 1, b + 1, b], [a + 2, b + 2, b + 3, a + 3], [a + 1, a + 3, b + 3, b + 1], [a, b, b + 2, a + 2]]
+            faces += [[a, a + 1, b + 1, b], [a + 2, b + 2, b + 3, a + 3]]  # front (+Z), back (-Z)
         e = 4 * (n - 1)
-        faces += [[0, 2, 3, 1], [e, e + 1, e + 3, e + 2]]
-        p.poly_faces(verts, faces, "curtain")
-    curtain(x0 + 0.03, -0.12, y1 - 0.035, 1.02, 0.22, 1.0, 19)
-    curtain(0.42, x1 - 0.03, y1 - 0.035, 0.55, 0.18, 4.0, 10)
+        faces += [[0, 2, 3, 1], [e, e + 1, e + 3, e + 2]]  # side edges (-X, +X)
+        p.poly_faces(verts, faces, "curtain", recalc=False)
+    curtain(x0 + 0.03, -0.12, y1 - 0.035, 1.02, 0.06, 1.0)
+    curtain(0.42, x1 - 0.03, y1 - 0.035, 0.55, 0.05, 4.0)
     cut = (x0 - 0.10, x1 + 0.10)
     trims(p, chair_cut=[cut])
     return p
@@ -354,13 +393,23 @@ def elevator_needle():
 POOL_D = K.get("poolDepth", 1.6)
 POOL_WATER_Y = K.get("poolWaterY", -0.35)
 POOL_COPING = K.get("poolCoping", 0.3)  # contract request: kit.json poolCoping (kit.json text says "0.3 m")
-FIRE_FW = 0.11  # fire door frame face width (the exit casing is 0.06, wood casings 0.07)
+# Fire door frame face width = the wood doorway casing's (CAS_W). The level hangs door_out plaques from doorW/2 + 0.10
+# (level/generator.ts placeSign), so the frame's outer edge (doorW/2 + FIRE_FW = 0.57) stays 3 cm clear of them (the
+# wave-2 0.11 face covered their inner centimetre).
+FIRE_FW = 0.07
+# Steel transom panel between the frame legs above the head, 3 mm proud: the level's door_above_out plaques (6 mm
+# proud, up to 0.75 wide over a stair door) and the exit sign sit on it, clear of the picture rail, which stops at the
+# frame legs. ANCHOR_sign_stairs is on its face.
+TRANSOM_P = 0.003
+STAIRS_JBOX_X = DW / 2 + FIRE_FW + 0.05  # conduit + junction box beside the frame, outside every sign zone
 
 
 def piece_stairs():
-    """Stairwell door: the doorway opening (doorW x doorH) in a heavy pressed-steel fire door frame (8.5 cm face with a
-    raised stop bead along the opening, 1.8 cm proud at most like every trim), steel lining in the reveal, a sign
-    plate + conduit above for the sign on ANCHOR_sign, hinge anchors like the doorway. Its leaf is KIT_door_fire_leaf."""
+    """Stairwell door: the doorway opening (doorW x doorH) in a heavy pressed-steel fire door frame (7 cm face with a
+    raised stop bead along the opening, 1.8 cm proud at most like every trim) whose legs run up to the ceiling around
+    a flush steel transom panel above the head (the level's sign above the door goes on it; no rail or plate crosses
+    it), steel lining in the reveal, a surface conduit to a junction box beside the frame, hinge anchors like the
+    doorway. Its leaf is KIT_door_fire_leaf."""
     p = C.Part()
     x0, x1 = -DW / 2, DW / 2
     wall_slab(p, [(x0, x1, 0.0, DH)], opening_mat="metal_painted")
@@ -371,16 +420,20 @@ def piece_stairs():
         edge, s = +1 when the face grows toward +across."""
         return [(e, T), (e + s * f, T), (e + s * f, T + 0.006), (e + s * (f - 0.006), T + 0.010), (e + s * 0.055, T + 0.010),
                 (e + s * 0.050, T + 0.014), (e + s * 0.032, T + 0.014), (e + s * 0.027, T + 0.018), (e, T + 0.018)]
-    for e, s in ((x0, -1), (x1, 1)):  # legs to the top of the head (the head butts in between them)
+    for e, s in ((x0, -1), (x1, 1)):  # legs, floor to ceiling (the head and the transom panel sit between them)
         poly = section(e, s)
-        p.extrude(poly if s < 0 else poly[::-1], 0.0, DH + f, "metal_painted", axis="Y")
+        p.extrude(poly if s < 0 else poly[::-1], 0.0, H, "metal_painted", axis="Y")
     p.extrude([(z, y) for (y, z) in section(DH, 1)], x0, x1, "metal_painted", axis="X")
-    # sign plate + surface conduit to the ceiling (like the exit piece)
-    p.box((-0.23, 2.32, T), (0.23, 2.58, T + 0.010), "metal_painted")
-    p.tube([(0.19, 2.58, T + 0.008), (0.19, H, T + 0.008)], 0.008, "metal_painted", segs=6, caps=False)
-    p.box((0.17, 2.70, T), (0.21, 2.74, T + 0.017), "metal_painted")
+    # transom panel: front face only (its edges are under the legs, the head and the ceiling)
+    zp = T + TRANSOM_P
+    p.poly_faces([(x0, DH + f, zp), (x1, DH + f, zp), (x1, H, zp), (x0, H, zp)], [[0, 1, 2, 3]], "metal_painted", recalc=False)
+    # surface conduit from the ceiling to a junction box beside the frame, above the picture rail
+    jx = STAIRS_JBOX_X
+    p.box((jx - 0.035, 2.45, T), (jx + 0.035, 2.53, T + 0.016), "metal_painted")
+    p.tube([(jx, 2.53, T + 0.008), (jx, H, T + 0.008)], 0.008, "metal_painted", segs=6, caps=False)
+    p.box((jx - 0.02, 2.68, T), (jx + 0.02, 2.72, T + 0.017), "metal_painted")  # conduit clamp
     cut = (x0 - f, x1 + f)
-    trims(p, base_cut=[cut], chair_cut=[cut], pic_cut=[(-0.25, 0.25)])
+    trims(p, base_cut=[cut], chair_cut=[cut], pic_cut=[cut])
     return p
 
 
@@ -660,7 +713,7 @@ def build():
         C.make_empty("ANCHOR_hinge_R_" + tag, ob, (ow / 2 - LEAF_GAP_W / 2, 0.0, 0.0), rot_three=("Y", 180))
     sign_mount = C.PROPS["props"]["exit_sign"].get("mount", 2.35)
     C.make_empty("ANCHOR_sign", ex, (0.0, sign_mount, T + 0.010))
-    C.make_empty("ANCHOR_sign_stairs", st, (0.0, sign_mount, T + 0.010))
+    C.make_empty("ANCHOR_sign_stairs", st, (0.0, sign_mount, T + TRANSOM_P))  # on the transom panel's face
     C.make_empty("ANCHOR_call", el, (CALL_X, CALL_Y, T + 0.006))
     C.make_empty("ANCHOR_plaque", leaf, ((DW - LEAF_GAP_W) / 2, 1.57, LEAF_T / 2 + 0.001))
     return roots

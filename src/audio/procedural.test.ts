@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import bankJson from '../config/audio.json';
 import { Rng } from '../core/rng';
 import { gainToDb, peakOf, rmsOf } from './dsp';
-import { noiseLoop, rainLoop, renderSynth, SYNTHS } from './procedural';
+import { noiseLoop, rainLoop, renderBed, renderSynth, resolveSynthParams, SYNTHS, type SynthParams } from './procedural';
 
 const SR = 48000;
 const synths = bankJson.synths as Record<string, Record<string, unknown>>;
@@ -10,9 +10,9 @@ const synths = bankJson.synths as Record<string, Record<string, unknown>>;
 describe('procedural generators', () => {
   it('every synth in audio.json renders finite, audible audio with peak <= 1', () => {
     const rows: string[] = [];
-    for (const [name, params] of Object.entries(synths)) {
+    for (const name of Object.keys(synths)) {
       const rng = new Rng(1);
-      const x = renderSynth(name, params, SR, () => rng.next());
+      const x = renderSynth(name, resolveSynthParams(name, synths), SR, () => rng.next());
       expect(x.length, name).toBeGreaterThan(SR * 0.02);
       let finite = true;
       for (let i = 0; i < x.length; i++) if (!Number.isFinite(x[i])) { finite = false; break; }
@@ -29,8 +29,7 @@ describe('procedural generators', () => {
   it('every bank synth entry names a params block whose generator exists', () => {
     for (const [id, s] of Object.entries(bankJson.sounds as Record<string, { synth?: string }>)) {
       if (!s.synth) continue;
-      const p = synths[s.synth];
-      expect(p, id).toBeDefined();
+      const p = resolveSynthParams(s.synth, synths);
       expect(SYNTHS[(p.gen as string) ?? s.synth], id).toBeDefined();
     }
   });
@@ -40,10 +39,17 @@ describe('procedural generators', () => {
     delete p.q;
     expect(() => renderSynth('whisper', p, SR, () => 0.5)).toThrow(/'q'/);
     // feel numbers that used to be literals in code are read from the config too
-    for (const [name, key] of [['whisper', 'formantGlideS'], ['fluo_buzz', 'crackleDecayS'], ['catch_sting', 'subDrop'], ['light_die', 'stutterChance'], ['tick', 'exciteS'], ['drip_loop', 'drop']] as const) {
+    for (const [name, key] of [['whisper', 'formantGlideS'], ['fluo_buzz', 'crackleDecayS'], ['catch_sting', 'subDrop'], ['light_die', 'stutterChance'], ['tick', 'exciteS'], ['drip_loop', 'drop'],
+      ['music_box', 'tailFadeS'], ['music_box', 'clickTailDecays'], ['music_box', 'wrap']] as const) {
       const q = { ...synths[name] };
       delete q[key];
       expect(() => renderSynth(name, q, SR, () => 0.5), `${name}.${key}`).toThrow(new RegExp(`'${key}'`));
+    }
+    const beds = bankJson.ambience.beds as unknown as Record<string, SynthParams>;
+    for (const [bed, key] of [['lapping', 'tailDecays'], ['clock', 'bodyQ'], ['clock', 'tailDecays']] as const) {
+      const q = { ...beds[bed] };
+      delete q[key];
+      expect(() => renderBed(q, SR, () => 0.5), `${bed}.${key}`).toThrow(new RegExp(`'${key}'`));
     }
   });
 
@@ -98,5 +104,72 @@ describe('procedural generators', () => {
     for (let i = 0; i + W <= x.length; i += W) w.push(gainToDb(rmsOf(x, i, i + W)));
     const med = [...w].sort((a, b) => a - b)[Math.floor(w.length / 2)];
     expect(Math.max(...w.slice(0, Math.ceil(p.xfadeS / 0.02) + 1)) - med).toBeLessThan(0.5);
+  });
+
+  it('synth params: a block may extend another through base; a missing base or a cycle throws', () => {
+    const t: Record<string, SynthParams> = { a: { gen: 'drip', durS: 1, x: 1 }, b: { base: 'a', x: 2 }, c: { base: 'b', durS: 3 }, d: { base: 'nope' }, e: { base: 'f' }, f: { base: 'e' } };
+    expect(resolveSynthParams('c', t)).toEqual({ gen: 'drip', durS: 3, x: 2 });
+    expect(() => resolveSynthParams('d', t)).toThrow(/base 'nope' missing/);
+    expect(() => resolveSynthParams('e', t)).toThrow(/cycle/);
+    expect(() => resolveSynthParams('zz', t)).toThrow(/'zz' missing/);
+    expect(resolveSynthParams('music_box_pass', synths).wrap).toBe(false);
+    expect(resolveSynthParams('music_box_pass', synths).notes).toEqual(synths.music_box.notes);
+  });
+
+  // The music box must never cut a ring (wave-2 review: every note was cut at tailS 2.6 s, ~26 clicks per loop). Same
+  // method as the review: at each place where a ring ends (onset + tailS), the HF transient (|2nd difference| peak in
+  // +-30 ms) of the config render vs the same seed rendered with rings that only stop at -100 dB (natural decay). A cut
+  // adds a broadband spike there; a faded ring adds nothing. Criterion: config <= natural + 3 dB at every ring end.
+  type MB = SynthParams & { bpm: number; notes: Array<[number | null, number]>; timingJitterS: number; tailS: number };
+  function ringEndExcessDb(p: MB, wrap: boolean, seed: number): number[] {
+    const r1 = new Rng(seed), r2 = new Rng(seed);
+    const A = renderSynth('music_box', p, SR, () => r1.next());
+    const B = renderSynth('music_box', { ...p, tailS: 120 }, SR, () => r2.next());
+    const beatS = 60 / p.bpm, pre = wrap ? 0 : Math.ceil(p.timingJitterS * SR), n = A.length;
+    const melodyN = Math.round(p.notes.reduce((q, z) => q + z[1], 0) * beatS * SR);
+    const len = wrap ? Math.min(melodyN, Math.round(p.tailS * SR)) : Math.round(p.tailS * SR);
+    const hf = (x: Float32Array, c: number) => {
+      let m = 0;
+      for (let i = c - Math.round(0.03 * SR); i <= c + Math.round(0.03 * SR); i++) {
+        const v = (k: number) => (wrap ? x[((k % x.length) + x.length) % x.length] : k >= 0 && k < x.length ? x[k] : 0);
+        m = Math.max(m, Math.abs(v(i + 1) - 2 * v(i) + v(i - 1)));
+      }
+      return gainToDb(m);
+    };
+    const out: number[] = [];
+    let t = 0;
+    for (const [semi, bt] of p.notes) {
+      if (semi !== null) { const end = pre + Math.round(t * SR) + len; if (wrap || end < n) out.push(hf(A, wrap ? end % n : end) - hf(B, wrap ? end % n : end)); }
+      t += bt * beatS;
+    }
+    return out;
+  }
+
+  it('music box: no ring is ever cut (loop and one pass); a planted cut is caught', () => {
+    const loop = resolveSynthParams('music_box', synths) as MB, pass = resolveSynthParams('music_box_pass', synths) as MB;
+    for (const [name, p, wrap] of [['loop', loop, true], ['pass', pass, false]] as const) {
+      for (const seed of [1, 2]) {
+        const ex = ringEndExcessDb(p, wrap, seed);
+        expect(ex.length, name).toBeGreaterThan(10);
+        expect(Math.max(...ex), `${name} seed ${seed}: worst ring end +${Math.max(...ex).toFixed(1)} dB over the natural ring`).toBeLessThanOrEqual(3);
+      }
+    }
+    // the wave-2 bug, planted: rings cut at 2.6 s with no fade
+    const ex = ringEndExcessDb({ ...loop, tailS: 2.6, tailFadeS: 0 }, true, 1);
+    expect(Math.max(...ex), 'planted cut').toBeGreaterThan(3);
+  });
+
+  it('music box pass: nothing wraps (silent before the first pluck), the rings die out, length = melody + ring', () => {
+    const p = resolveSynthParams('music_box_pass', synths) as SynthParams & { bpm: number; notes: Array<[number | null, number]>; timingJitterS: number; tailS: number };
+    const melodyS = (p.notes.reduce((a, q) => a + q[1], 0) * 60) / p.bpm;
+    const rng = new Rng(3);
+    const x = renderSynth('music_box', p, SR, () => rng.next());
+    const pre = Math.ceil(p.timingJitterS * SR);
+    expect(x.length / SR).toBeGreaterThan(melodyS);
+    expect(x.length / SR).toBeLessThanOrEqual(melodyS + p.tailS + 2 * p.timingJitterS + 0.01);
+    // before the earliest possible first pluck: digital silence (a wrapped tail would show here)
+    expect(peakOf(x.subarray(0, Math.max(1, pre - Math.ceil(p.timingJitterS * SR))))).toBe(0);
+    // the last 0.5 s: >= 60 dB under the peak (rings have faded, not stopped)
+    expect(gainToDb(rmsOf(x, x.length - SR / 2, x.length))).toBeLessThan(-60);
   });
 });

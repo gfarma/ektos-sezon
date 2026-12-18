@@ -92,6 +92,12 @@ export function check({ floors, props, materials, strings, notes, generatorSrc, 
       if (!(f.templates[panel.template]?.props ?? []).some((r) => r.name === panel.prop)) v.push(`${fid}.params.panel: template '${panel.template}' has no prop rule named '${panel.prop}'`);
     }
     for (const k of f.params.fuses.kinds ?? []) { checked++; if (!props.items[k.item]) v.push(`${fid}.params.fuses.kinds: no item '${k.item}' in props.json items`); }
+    for (const [from, to] of Object.entries(f.params.signKeys ?? {})) {
+      if (from.startsWith('_')) continue;
+      checked++;
+      if (!hasKey(from)) v.push(`${fid}.params.signKeys: no string '${from}'`);
+      if (!hasKey(to)) v.push(`${fid}.params.signKeys: no string '${to}'`);
+    }
   }
   // literal sign keys in the generator
   for (const m of generatorSrc.matchAll(/'(sign\.[a-z_.]+)'/g)) { checked++; if (!hasKey(m[1])) v.push(`generator.ts: no string '${m[1]}'`); }
@@ -133,8 +139,8 @@ function load() {
 
 export function run() { return check(load()); }
 
-/** Six planted violations, every one must be reported: a prop kind, a material, a sign key, a plan template, a panel
- *  template without its prop rule, a zone kit piece. */
+/** Seven planted violations, every one must be reported: a prop kind, a material, a sign key, a plan template, a panel
+ *  template without its prop rule, a zone kit piece, a sign key remap target. */
 export function selftest() {
   const d = load();
   d.floors.floors.lobby.templates.guest_room.props.push({ kind: 'no_such_prop', at: 'wall' });
@@ -143,8 +149,9 @@ export function selftest() {
   d.floors.floors.pool.params.plan.core.through[0].tpl = 'no_such_template';
   d.floors.floors.basement.params.panel.template = 'kitchen';
   d.floors.floors.lobby.zones.stair.pieces.leaf = 'KIT_no_such_leaf';
+  d.floors.floors.finale.params.signKeys = { 'sign.directory': 'sign.no_such_remap' };
   const r = check(d);
-  const want = ['no_such_prop', 'no_such_material', 'sign.no_such_key', 'no_such_template', "no prop rule named 'panel'", 'KIT_no_such_leaf'];
+  const want = ['no_such_prop', 'no_such_material', 'sign.no_such_key', 'no_such_template', "no prop rule named 'panel'", 'KIT_no_such_leaf', 'sign.no_such_remap'];
   const missed = want.filter((w) => !r.violations.some((x) => x.includes(w)));
   return { checked: r.checked, violations: missed.length ? [] : r.violations };
 }

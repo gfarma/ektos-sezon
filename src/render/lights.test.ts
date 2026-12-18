@@ -4,6 +4,7 @@
 //   - with setOcclusion, fixtures behind a wall get no pool light; furniture you hide behind does not black out a room
 //   - the camcorder IR illuminator only shines in camcorder/hunter camera mode, also at render time
 //   - a pool light hidden by someone else is reported and restored
+//   - reassign / audit (every lights.assignIntervalS) allocate nothing once optimised
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import { QUALITY, TUNING } from '../core/config';
@@ -302,6 +303,43 @@ describe('LightPool IR gate and audit', () => {
     expect(pool.ir.intensity).toBe(0);
     pool.dispose();
     expect(scene.onBeforeRender).toBe(own); // the scene's own hook is restored
+  });
+
+  it('reassign and audit allocate nothing (4 Hz all round long: no GC churn)', () => {
+    // Exact heap growth: collect, run K calls, read the heap; rounds with a collection inside are dropped (u1 < u0).
+    // The first version allocated 22-30 KB per reassign (candidate objects, a sort closure, Sets, a Map, filter).
+    // Node built-ins without @types/node (not in this project): process.getBuiltinModule (Node >= 22.3)
+    const nodeProcess = (globalThis as unknown as { process: { getBuiltinModule(id: string): unknown } }).process;
+    const v8 = nodeProcess.getBuiltinModule('node:v8') as { setFlagsFromString(f: string): void; getHeapStatistics(): { used_heap_size: number } };
+    const vm = nodeProcess.getBuiltinModule('node:vm') as { runInNewContext(code: string): unknown };
+    v8.setFlagsFromString('--expose-gc');
+    const gc = vm.runInNewContext('gc') as () => void;
+    const scene = new THREE.Scene();
+    const pool = new LightPool(scene, QUALITY.medium);
+    const list: FixtureLike[] = [];
+    for (let i = 0; i < 150; i++) list.push({ ...fx(`L${i}`, Math.floor(i / 15) * 3.3, i % 11 === 0 ? 'off' : 'on', (i % 15) * 3.1), kind: i % 13 === 0 ? 'exit_sign' : 'tube' });
+    pool.setFixtures(list);
+    const rooms = ['a', 'b', 'c', 'd'];
+    pool.setVisibility((a, b) => ((Math.floor(a.x) + Math.floor(b.z)) & 3) !== 0, (p) => rooms[(Math.floor(p.x / 6) + Math.floor(p.z / 6)) & 3]);
+    const priv = pool as unknown as { reassign(v: THREE.Vector3): void; audit(): void };
+    const v = new THREE.Vector3(10, 1.6, 10);
+    let i = 0;
+    const call = (): void => { v.set(5 + (i % 400) * 0.08, 1.6, 4 + ((i * 7) % 300) * 0.08); i++; priv.reassign(v); priv.audit(); };
+    for (let k = 0; k < 20000; k++) call(); // JIT warm-up (interpreted code boxes every double: ~1.4 KB per call)
+    const per: number[] = [];
+    const K = 100;
+    for (let round = 0; round < 30; round++) {
+      gc();
+      const u0 = v8.getHeapStatistics().used_heap_size;
+      for (let k = 0; k < K; k++) call();
+      const u1 = v8.getHeapStatistics().used_heap_size;
+      if (u1 >= u0) per.push((u1 - u0) / K);
+    }
+    per.sort((a, b) => a - b);
+    expect(per.length).toBeGreaterThan(10);
+    expect(per[per.length >> 1]).toBeLessThan(200); // bytes per reassign + audit (measured: at the empty-call floor)
+    expect(pool.lastPicks.candidates).toBeGreaterThan(100); // the calls did real work
+    pool.dispose();
   });
 
   it('a pool light hidden or removed by someone else is reported once and restored', () => {

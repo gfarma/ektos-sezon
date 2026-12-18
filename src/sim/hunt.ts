@@ -11,7 +11,7 @@ import type { AIWorld, MonsterBrain, SurvivorView } from './ai/world';
 import { AI, TUNING, abilityConfig, monsterConfig, type AbilityConfig } from './params';
 import { DEG, angleBetween, dist2, forward, withY } from './geom';
 import { losSlack } from './camview';
-import { bodyPoints, inAnySight } from './ai/observe';
+import { bodyPoints, inAnySight, watching } from './ai/observe';
 
 /** What an ability may read and change. Implemented by the Sim (closures over its state). */
 export interface HuntCtx {
@@ -24,8 +24,9 @@ export interface HuntCtx {
   setLight(l: LightRuntime, mode: LightRuntime['mode'], revertAfterS: number, revertMode: LightRuntime['mode']): void;
   /** Close (if open) and lock a door for lockS; door_slam noise. false = a body blocks the doorway. */
   slamDoor(d: DoorRuntime, by: EntityId, lockS: number): boolean;
-  /** Ring the reception bell (scare bell_ring for everyone); its position, or null when the floor has no bell. */
-  ringBell(seconds: number): Vec3 | null;
+  /** Ring the reception bell (scare bell_ring for everyone); its position. A floor without one: a bell rings at `at`
+   *  (scare params.phantom = 1). */
+  ringBell(seconds: number, at: Vec3): Vec3;
   flickerFlashlights(seconds: number): void;
   startLunge(seconds: number): void;
   /** Control passes to another body (the hunter's client gets a correct to the new body). */
@@ -44,12 +45,13 @@ type AbilityFn = (c: HuntCtx, m: MonsterBrain, cfg: AbilityConfig, aim: Vec3 | n
 
 const NO: AbilityResult = { ok: false };
 
-/** The aim point, clamped to aimMaxM from the body; the body itself without an aim. */
+/** The aim point on the floor (y 0 whatever the client sends: nothing is placed below the floor or in the air),
+ *  clamped to aimMaxM from the body; the body itself without an aim. */
 function aimAt(m: MonsterBrain, cfg: AbilityConfig, aim: Vec3 | null): Vec3 {
   if (!aim || !Number.isFinite(aim.x) || !Number.isFinite(aim.z)) return { x: m.pos.x, y: 0, z: m.pos.z };
   const max = cfg.aimMaxM ?? 0;
   const d = dist2(m.pos, aim);
-  if (d <= max) return { x: aim.x, y: Number.isFinite(aim.y) ? aim.y : 0, z: aim.z };
+  if (d <= max) return { x: aim.x, y: 0, z: aim.z };
   const f = max / d;
   return { x: m.pos.x + (aim.x - m.pos.x) * f, y: 0, z: m.pos.z + (aim.z - m.pos.z) * f };
 }
@@ -91,9 +93,8 @@ export const ABILITIES: Readonly<Record<string, AbilityFn>> = {
     c.startLunge(cfg.durationS ?? 0);
     return { ok: true, pos: { ...m.pos } };
   },
-  bell: (c, _m, cfg) => {
-    const pos = c.ringBell(cfg.flickerS ?? 0);
-    if (!pos) return NO;
+  bell: (c, m, cfg) => {
+    const pos = c.ringBell(cfg.flickerS ?? 0, m.pos);
     c.flickerFlashlights(cfg.flickerS ?? 0);
     return { ok: true, pos };
   },
@@ -124,7 +125,8 @@ export const ABILITIES: Readonly<Record<string, AbilityFn>> = {
     for (let k = 0; k < (cfg.tries ?? 0); k++) {
       const p = w.nav.randomPoint(c.rng, (q) => dist2(q, center) <= (cfg.searchRadiusM ?? 0));
       if (dist2(p, center) > (cfg.searchRadiusM ?? 0)) continue;
-      if (views.some((s) => s.life === 'alive' && dist2(s.pos, p) < (cfg.minSurvivorDistM ?? 0))) continue;
+      // never next to any survivor: alive, downed, or hidden (a hide spot's eye looks out)
+      if (views.some((s) => watching(s) && Math.min(dist2(s.pos, p), dist2(s.eye, p)) < (cfg.minSurvivorDistM ?? 0))) continue;
       if (others.some((q) => dist2(q.pos, p) < monsterConfig(q.kind).radius + monsterConfig(body.kind).radius)) continue;
       if (inAnySight(bodyPoints(p, h), views, w.collision, Infinity)) continue;
       c.relocate(body, p);

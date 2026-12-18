@@ -38,6 +38,8 @@ export interface EsHooks {
   fx(): unknown;
   /** hold the monster-proximity distortion at v (0..1), null = the game's own; returns the value in force */
   proximity(v?: number | null): number | null;
+  /** open (true) / leave (false) the pause menu as a player would; then: menu up, local flag, Sim stopped, sim time */
+  pause(on?: boolean): { menu: boolean; paused: boolean; simPaused: boolean; simTime: number } | null;
 }
 
 /**
@@ -208,7 +210,8 @@ export function installHooks(app: App): EsHooks {
         abilities: ['grab', ...h.abilities].map((id) => ({ id, left: +h.clock.left(id, now).toFixed(2) })),
         rings: h.rings?.count() ?? 0, ringsAdded: r.stats.noiseRings, reconciles: r.stats.reconciles, abilitiesSent: r.stats.abilitiesSent,
         pos: v(r.controller.pos), hostPos: v(body?.pos), pose: body?.pose ?? null, eye: v({ x: app.game!.camera.position.x, y: app.game!.camera.position.y, z: app.game!.camera.position.z }),
-        camMode: r.camMode,
+        camMode: r.camMode, useTarget: app.game!.hunterUseTarget(), uses: r.stats.hunterUses, heldDenied: r.stats.heldDenied,
+        phase: r.latest?.phase ?? r.model.phase, simTime: r.latest?.time ?? null,
       };
     },
     reel: () => {
@@ -219,8 +222,16 @@ export function installHooks(app: App): EsHooks {
       const r = app.game?.currentRound;
       return {
         decals: r?.decals?.count() ?? null, wetPrints: r?.stats.wetPrints ?? null, lastPrint: v(r?.lastPrint), printMinY: r?.decals?.lowestY() ?? null,
+        printSent: r?.decals ? r.decals.sentRange() : null,
         noiseRings: r?.hunter?.rings?.count() ?? null,
       };
+    },
+    pause: (on) => {
+      const g = app.game;
+      if (!g?.active) return null;
+      if (on === true) g.showPause();
+      else if (on === false) g.resumeForTest();
+      return { menu: app.ui.screen === 'pause', paused: g.isPaused, simPaused: app.session?.paused() ?? false, simTime: app.session?.serverTime() ?? 0 };
     },
     proximity: (val) => {
       const g = app.game;

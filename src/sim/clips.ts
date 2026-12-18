@@ -40,6 +40,11 @@ export class ClipRecorder {
   clipsSoFar(): ClipRef[] { return this.done.slice(); }
 }
 
+/** Points a clip earns its owner (tuning.scoring.clip per score point; RoundResult points add these up, then round). */
+export function clipPoints(c: Pick<ClipRef, 'score'>): number {
+  return c.score * TUNING.scoring.clip;
+}
+
 export function topClips(all: ClipRef[], n = TUNING.scoring.topClips): ClipRef[] {
   return all.slice().sort((a, b) => b.score - a.score || a.t0 - b.t0 || (a.player < b.player ? -1 : 1)).slice(0, n);
 }

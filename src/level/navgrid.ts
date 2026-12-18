@@ -1,13 +1,16 @@
 // Navigation grid (pure, Node + browser): the walkability raster of catalog.ts (NAV.res, solids in the height band
 // [bandMin, bandMax] inflated by NAV.inflate, void cells blocked) built from the same boxes as the CollisionWorld.
 // Doorways are gated cells: passable when the door is open or unlocked (the monster opens closed doors), a locked
-// door blocks unless allowLocked. A* (8-connected, octile heuristic, no corner cutting) + line-of-sight string pulling.
+// door blocks unless allowLocked. A* (8-connected, octile heuristic, no corner cutting) + line-of-sight string pulling
+// that also keeps every smoothed segment NAV.pathClearM from the solid boxes (raster LOS alone lets a shortcut pass a
+// corner or the pool's edge closer than an agent's radius): exact segment-to-box distances against the boxes listed
+// for the raster cells the segment crosses, no sampling.
 import type { Rng } from '../core/rng';
 import type { EntityId, Vec3 } from '../sim/types';
 import type { INavGrid } from './api';
 import type { CollisionWorld } from './collision';
 import type { LevelLayout } from './layout';
-import { CELL, Raster, cellAt, layoutRaster, stampGates, type SolidBox } from './catalog';
+import { CELL, NAV, Raster, architectureBoxes, basinBarrierBoxes, cellAt, dSinCos, layoutRaster, propBoxes, stampGates, type SolidBox } from './catalog';
 
 const SQRT2 = Math.SQRT2;
 
@@ -72,19 +75,52 @@ export class NavGrid implements INavGrid {
   private openList: Int32Array | null = null;
   /** expansions of the last findPath (debug / budget) */
   lastExpanded = 0;
+  /** solid boxes (walking band) as flat arrays [cx, cz, hx, hz, cos, sin] and, per raster cell, the indices of those
+   *  that come within clearM of some point of the cell (CSR lists) for the smoothing clearance test */
+  private readonly clearBox: Float64Array;
+  private readonly clearStart: Int32Array;
+  private readonly clearList: Int32Array;
+  private readonly clearSeen: Uint32Array;
+  private clearGen = 0;
+  /** clearance kept by smoothed path segments (NAV.pathClearM when built) */
+  readonly clearM: number;
+  /** smoothing keeps segments clearM from solids; tests set false to plant the raster-only smoothing */
+  clearanceSmoothing = true;
 
   /** Build from a layout; `collision` (optional) supplies the exact static boxes it collides with. */
   static fromLayout(layout: LevelLayout, collision?: CollisionWorld | null): NavGrid { return new NavGrid(layout, collision ?? null); }
 
   private constructor(layout: LevelLayout, collision: CollisionWorld | null) {
     this.layout = layout;
+    let solids: SolidBox[];
     if (collision && typeof collision.staticBoxes === 'function') {
       const r = new Raster(layout.w, layout.h);
       r.markVoid(layout);
-      for (const b of collision.staticBoxes()) r.stamp(b as SolidBox);
+      solids = collision.staticBoxes() as SolidBox[];
+      for (const b of solids) r.stamp(b);
       stampGates(r, layout);
       this.raster = r;
-    } else this.raster = layoutRaster(layout);
+    } else {
+      this.raster = layoutRaster(layout);
+      solids = [...architectureBoxes(layout), ...basinBarrierBoxes(layout), ...layout.props.flatMap((p) => propBoxes(p))].filter((b) => this.raster.inBand(b));
+    }
+    // for every raster cell, the solids that come within clearM of some point of it (CSR lists): the smoothing
+    // clearance test then only looks at the few boxes listed for the cells a segment crosses; open floor costs nothing
+    this.clearM = NAV.pathClearM;
+    this.clearBox = new Float64Array(solids.length * 6);
+    solids.forEach((b, k) => { const [sn, cs] = dSinCos(b.yaw); this.clearBox.set([b.cx, b.cz, b.hx, b.hz, cs, sn], k * 6); });
+    this.clearSeen = new Uint32Array(solids.length);
+    const reach = this.clearM + this.raster.res * Math.SQRT1_2 + 1e-3;
+    const per = solids.map((b) => this.raster.cellsNear(b, reach));
+    const nR = this.raster.nx * this.raster.nz;
+    const start = new Int32Array(nR + 1);
+    for (const cells of per) for (const i of cells) start[i + 1]++;
+    for (let i = 0; i < nR; i++) start[i + 1] += start[i];
+    const fill = start.slice(0, nR);
+    const list = new Int32Array(start[nR]);
+    per.forEach((cells, bi) => { for (const i of cells) list[fill[i]++] = bi; });
+    this.clearStart = start;
+    this.clearList = list;
     this.res = this.raster.res;
     const n = this.raster.nx * this.raster.nz;
     this.g = new Float64Array(n);
@@ -210,6 +246,89 @@ export class NavGrid implements INavGrid {
     return true;
   }
 
+  /** The straight segment between two raster cell centres keeps clearM from every solid box in the walking band. */
+  private segmentClear(a: number, b: number): boolean {
+    return this.pointsClear(this.raster.centre(a), this.raster.centre(b));
+  }
+
+  /** The straight segment pa-pb keeps clearM from every solid box in the walking band: walks the raster cells the
+   *  segment crosses (both side cells at a corner crossing) and measures the exact segment-to-box distance of every
+   *  box listed for them, once each. A box not listed for any crossed cell is farther than clearM from all of them. */
+  private pointsClear(pa: { x: number; z: number }, pb: { x: number; z: number }): boolean {
+    if (!this.clearanceSmoothing) return true;
+    const r = this.raster, res = r.res, nx = r.nx, nz = r.nz;
+    const gen = ++this.clearGen;
+    if (gen === 0xffffffff) { this.clearSeen.fill(0); this.clearGen = 1; }
+    const g = this.clearGen;
+    const m2 = this.clearM * this.clearM;
+    const st = this.clearStart, ls = this.clearList, seen = this.clearSeen;
+    const check = (ix: number, iz: number): boolean => {
+      if (ix < 0 || iz < 0 || ix >= nx || iz >= nz) return false;
+      const i = iz * nx + ix;
+      for (let j = st[i]; j < st[i + 1]; j++) {
+        const bi = ls[j];
+        if (seen[bi] === g) continue;
+        seen[bi] = g;
+        if (this.segBoxDist2(pa.x, pa.z, pb.x, pb.z, bi) < m2) return false;
+      }
+      return true;
+    };
+    // Amanatides-Woo grid walk from pa to pb
+    let ix = Math.floor(pa.x / res), iz = Math.floor(pa.z / res);
+    const jx = Math.floor(pb.x / res), jz = Math.floor(pb.z / res);
+    if (!check(ix, iz)) return false;
+    const dx = pb.x - pa.x, dz = pb.z - pa.z;
+    const sx = dx > 0 ? 1 : -1, sz = dz > 0 ? 1 : -1;
+    const tdx = dx !== 0 ? res / Math.abs(dx) : Infinity, tdz = dz !== 0 ? res / Math.abs(dz) : Infinity;
+    let tmx = dx !== 0 ? ((sx > 0 ? (ix + 1) * res : ix * res) - pa.x) / dx : Infinity;
+    let tmz = dz !== 0 ? ((sz > 0 ? (iz + 1) * res : iz * res) - pa.z) / dz : Infinity;
+    for (let guard = 0; guard < 2 * (nx + nz) && (ix !== jx || iz !== jz) && Math.min(tmx, tmz) <= 1 + 1e-9; guard++) {
+      if (Math.abs(tmx - tmz) < 1e-9) {
+        // through a cell corner: both side cells, then the diagonal one
+        if (!check(ix + sx, iz) || !check(ix, iz + sz)) return false;
+        ix += sx; iz += sz; tmx += tdx; tmz += tdz;
+      } else if (tmx < tmz) { ix += sx; tmx += tdx; } else { iz += sz; tmz += tdz; }
+      if (!check(ix, iz)) return false;
+    }
+    return check(jx, jz);
+  }
+
+  /** Squared XZ distance between the segment a-b and solid box k (0 when they cross): in the box frame, the distance
+   *  of two disjoint convex shapes is reached at a vertex of one of them (the segment's ends, the box corners). */
+  private segBoxDist2(ax: number, az: number, bx: number, bz: number, k: number): number {
+    const B = this.clearBox, o = k * 6;
+    const cx = B[o], cz = B[o + 1], hx = B[o + 2], hz = B[o + 3], c = B[o + 4], s = B[o + 5];
+    // into the box frame (the same rotation as catalog.pointBoxDistXZ)
+    const pax = (ax - cx) * c - (az - cz) * s, paz = (ax - cx) * s + (az - cz) * c;
+    const pbx = (bx - cx) * c - (bz - cz) * s, pbz = (bx - cx) * s + (bz - cz) * c;
+    // crossing: Liang-Barsky clip of the segment against the box
+    const ux = pbx - pax, uz = pbz - paz;
+    let t0 = 0, t1 = 1;
+    const clip = (pp: number, q: number): boolean => {
+      if (pp === 0) return q >= 0;
+      const t = q / pp;
+      if (pp < 0) { if (t > t1) return false; if (t > t0) t0 = t; } else { if (t < t0) return false; if (t < t1) t1 = t; }
+      return true;
+    };
+    if (clip(-ux, pax + hx) && clip(ux, hx - pax) && clip(-uz, paz + hz) && clip(uz, hz - paz)) return 0;
+    let ex = Math.max(Math.abs(pax) - hx, 0), ez = Math.max(Math.abs(paz) - hz, 0);
+    let d = ex * ex + ez * ez;
+    ex = Math.max(Math.abs(pbx) - hx, 0); ez = Math.max(Math.abs(pbz) - hz, 0);
+    if (ex * ex + ez * ez < d) d = ex * ex + ez * ez;
+    const ll = ux * ux + uz * uz;
+    if (ll > 0) {
+      for (let k2 = 0; k2 < 4; k2++) {
+        const qx = k2 === 0 || k2 === 3 ? -hx : hx, qz = k2 < 2 ? -hz : hz;
+        let t = ((qx - pax) * ux + (qz - paz) * uz) / ll;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const fx = pax + ux * t - qx, fz = paz + uz * t - qz;
+        const e = fx * fx + fz * fz;
+        if (e < d) d = e;
+      }
+    }
+    return d;
+  }
+
   findPath(from: Vec3, to: Vec3, opts: { allowLocked?: boolean; maxExpand?: number } = {}): Vec3[] | null {
     const allowLocked = !!opts.allowLocked;
     const maxExpand = opts.maxExpand ?? this.raster.block.length;
@@ -268,12 +387,20 @@ export class NavGrid implements INavGrid {
     const keep: number[] = [cells[0]];
     let anchor = 0;
     for (let k = 2; k < cells.length; k++) {
-      if (!this.gridLos(cells[anchor], cells[k], allowLocked)) { anchor = k - 1; keep.push(cells[anchor]); }
+      if (!this.gridLos(cells[anchor], cells[k], allowLocked) || !this.segmentClear(cells[anchor], cells[k])) { anchor = k - 1; keep.push(cells[anchor]); }
     }
     if (cells.length > 1) keep.push(cells[cells.length - 1]);
     const out: Vec3[] = keep.map((i) => { const c = r.centre(i); return { x: c.x, y: 0, z: c.z }; });
-    if (r.at(from.x, from.z) === s) out[0] = { x: from.x, y: 0, z: from.z };
-    if (r.at(to.x, to.z) === t) out[out.length - 1] = { x: to.x, y: 0, z: to.z };
+    // the caller's own end points replace the end cell centres when the first / last straight piece stays clear;
+    // otherwise the centre stays a waypoint and the end point is added beside it (a hop inside one raster cell)
+    if (r.at(from.x, from.z) === s) {
+      const p = { x: from.x, y: 0, z: from.z };
+      if (out.length < 2 || this.pointsClear(p, out[1])) out[0] = p; else out.unshift(p);
+    }
+    if (r.at(to.x, to.z) === t) {
+      const p = { x: to.x, y: 0, z: to.z }, n = out.length;
+      if (n < 2 || this.pointsClear(out[n - 2], p)) out[n - 1] = p; else out.push(p);
+    }
     return out;
   }
 

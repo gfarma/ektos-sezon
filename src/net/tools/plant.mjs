@@ -81,6 +81,7 @@ const M = [
   ["src/net/peer.ts", "peer.socket.send({ ...FAREWELL_MSG, dst: l.remote });", "peer.socket.send({ type: 'LEAVE', dst: l.remote });", "src/net/peer.test.ts", "farewell sent as a PeerJS LEAVE (the PeerServer drops the host instead of telling the player)"],
   ["src/net/peer.ts", "o.type === FAREWELL_MSG.type && o.src === hostPeerId && o.payload?.ektosFarewell === 1", "o.type === FAREWELL_MSG.type && o.payload?.ektosFarewell === 1", "src/net/peer.test.ts", "a farewell from any host closes the link (src not checked)"],
   ["src/net/peer.ts", "if (!peer || peer.destroyed || peer.disconnected) return 0;", "if (!peer || peer.destroyed) return 0;", "src/net/peer.test.ts", "farewell counted as sent while the broker is gone"],
+  ["src/net/ticker.ts", "      const backup = setInterval(fn, periodMs);\n", "      const backup = 0;\n", "src/net/ticker.test.ts", "worker ticker without the main-thread backup beat (a starved worker stops the host loop)"],
 ];
 
 const BAK = join(tmpdir(), 'ektos-net-plant');

@@ -195,9 +195,15 @@ export class App {
     };
   }
 
-  /** Every round this session starts: ?seed=N (tests) forces the seed; otherwise the host rolls a fresh one. */
+  /**
+   * Every round this session starts: ?seed=N (tests) forces the seed, otherwise the host rolls a fresh one; ?floor=
+   * (tests) forces the floor (the lobby's choice was set to it too, applyParamSetup).
+   */
   private startOpts(): HostStartOptions | undefined {
-    return this.params.seed !== null ? { seed: this.params.seed } : undefined;
+    const o: HostStartOptions = {};
+    if (this.params.seed !== null) o.seed = this.params.seed;
+    if (this.params.floor) o.floor = this.params.floor;
+    return Object.keys(o).length ? o : undefined;
   }
 
   // ───────────────────────────── menus ─────────────────────────────
@@ -440,6 +446,8 @@ export class App {
     const data = useHost ? host! : own;
     if (!mod.reelClips(clips, data).length) { this.reelNote = 'no frames for the clips'; stage.dispose(); return null; }
     this.reelNote = null;
+    // the caption and the clip index count only the clips the reel really plays (clips without frames are skipped)
+    this.ui.debriefPlaylist(mod.reelClips(clips, data).map((c) => c.index));
     return new mod.ReelPlayer(stage, data, clips, el, {
       onClip: (i, p) => this.ui.debriefClip(i, p),
       onDone: () => this.ui.debriefReelDone(),
@@ -467,6 +475,12 @@ export class App {
     // a more precise code when the UI has words for it (reel_lost: the host left before the round's result came)
     const code = netCode && hasString(`err.${netCode}`) ? netCode : byReason;
     this.lastError = code;
+    // the round's result is already here (the debrief, or the ending before it): the host leaving changes nothing
+    // the player is looking at; only 'again' / 'lobby' are gone, and those are the host's buttons anyway
+    if (code === 'host_left' && this.lastResult && (this.screen === 'debrief' || this.screen === 'other' || this.screen === 'round')) {
+      this.ui.toast(t('client.toast.host_left'), 'warn');
+      return;
+    }
     this.game?.endRound();
     this.showError(code);
   }

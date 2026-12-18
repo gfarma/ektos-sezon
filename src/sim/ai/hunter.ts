@@ -823,8 +823,11 @@ export class HunterBrain implements MonsterBrain {
     if (step <= 1e-6) { this.movedLast = 0; return 'moving'; }
     const dir = norm({ x: wp.x - this.pos.x, y: 0, z: wp.z - this.pos.z });
     const res = w.collision.moveCapsule(this.pos, { x: dir.x * step, y: 0, z: dir.z * step }, this.cfg.radius, this.cfg.height);
+    const next = { x: res.pos.x, y: Math.max(0, res.pos.y), z: res.pos.z };
+    // another body of the same monster in the way (the Mannequins): wait behind it, never walk into it
+    if (!this.stepAllowed(w, next)) { this.movedLast = 0; this.speedNow = 0; return 'moving'; }
     const moved = dist2(res.pos, this.pos);
-    this.pos = { x: res.pos.x, y: Math.max(0, res.pos.y), z: res.pos.z };
+    this.pos = next;
     this.movedLast = moved;
     if (moved > 0) this.leavePrints(w, moved);
     this.speedNow = dt > 0 ? moved / dt : 0;
@@ -837,6 +840,9 @@ export class HunterBrain implements MonsterBrain {
     }
     return 'moving';
   }
+
+  /** May the body step to `next`? Brains with several bodies refuse a step into another body (default: always). */
+  protected stepAllowed(_w: AIWorld, _next: Vec3): boolean { return true; }
 
   // ───────────────────────────── motion style ─────────────────────────────
 

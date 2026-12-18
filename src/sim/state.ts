@@ -19,6 +19,12 @@ export interface PlayerState {
   stepDist: number; breathT: number;
   /** Distance accepted from intents since the last step(), and the per-tick history over RULES.speedWindowS. */
   tickMoved: number; moveHist: number[]; moveHistI: number;
+  /** View yaw per tick over director.json statue.turnWindowS (ring) and the turn rate it gives (rad/s): the statue
+   *  rule looks ahead along a turn. */
+  yawHist: number[]; yawHistI: number; yawRate: number;
+  /** Feet positions per tick over hunt.json abilities.grab.rewindS (ring; hunt mode only): the hunter's grab is lag
+   *  compensated (the monster player sees survivors net.interpDelayMs late). */
+  posHist: Array<{ t: number; pos: Vec3 }>; posHistI: number;
   moveBudget: number; speed: number; moving: boolean; lastIntentT: number; intentSeq: number;
   reviveProgress: number; reviveNeeded: number; bleedout: number; downs: number; sinceHit: number;
   graceT: number; lastHitAt: Record<PlayerId, number>; pingAt: number;

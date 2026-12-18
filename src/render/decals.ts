@@ -133,6 +133,8 @@ const _f = new THREE.Vector3();
 const _r = new THREE.Vector3();
 const _p = new THREE.Vector3();
 const UP = { x: 0, y: 1, z: 0 };
+const _stepPos = { x: 0, y: 0, z: 0 };
+const _stepFwd = { x: 0, y: 0, z: 1 };
 
 export class DecalPool {
   /** Add to the round scene once (before PostChain.prewarm). */
@@ -249,7 +251,9 @@ export class DecalPool {
     // right of the walking direction on a floor: forward x up = (-fz, 0, fx) (facing +Z, right is -X)
     const rx = -fz, rz = fx;
     const side = (left ? -1 : 1) * (k?.sideM ?? 0);
-    return this.add(kind, { x: x + rx * side, y: floorY, z: z + rz * side }, { x: fx, y: 0, z: fz }, UP, left);
+    _stepPos.x = x + rx * side; _stepPos.y = floorY; _stepPos.z = z + rz * side;
+    _stepFwd.x = fx; _stepFwd.y = 0; _stepFwd.z = fz;
+    return this.add(kind, _stepPos, _stepFwd, UP, left);
   }
 
   /** Per frame: advance the clock by dt, or set it (`time`). */

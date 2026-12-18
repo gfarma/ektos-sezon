@@ -141,3 +141,32 @@ test('solo round: boot, light, HUD, walk, camcorder, F3', async ({ page }, info)
   for (const e of c.errors) console.log('  ' + e);
   expect(c.errors).toEqual([]);
 });
+
+// Solo pause (BRIEF: solo can pause): the pause menu stops the Sim through session.setPaused (the host clock stands
+// still), leaving the menu starts it again. The resumed clock advancing is the planted opposite: the measure can see
+// time move.
+test('solo pause: the menu stops the Sim, leaving it starts it again', async ({ page }, info) => {
+  const c = collect(page);
+  const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[pause] ${type}: ${description}`); };
+  await page.goto(URL);
+  await waitReady(page);
+  await sleep(1000);
+  const p0 = await es(page, 'ES.pause(true)');
+  await sleep(1500);
+  const p1 = await es(page, 'ES.pause()');
+  note('paused', `menu ${p0.menu} local ${p0.paused} sim ${p0.simPaused}; sim clock ${p0.simTime.toFixed(3)} -> ${p1.simTime.toFixed(3)} s over 1.5 s`);
+  await page.screenshot({ path: info.outputPath('pause.png') });
+  expect(p0.menu).toBe(true);
+  expect(p0.simPaused).toBe(true);
+  expect(Math.abs(p1.simTime - p0.simTime)).toBeLessThan(0.05);
+  const r0 = await es(page, 'ES.pause(false)');
+  await sleep(1500);
+  const r1 = await es(page, 'ES.pause()');
+  note('resumed', `menu ${r0.menu} local ${r0.paused} sim ${r0.simPaused}; sim clock ${r0.simTime.toFixed(3)} -> ${r1.simTime.toFixed(3)} s over 1.5 s`);
+  expect(r0.menu).toBe(false);
+  expect(r0.simPaused).toBe(false);
+  expect(r1.simTime - r0.simTime).toBeGreaterThan(1.0);
+  note('console errors', String(c.errors.length));
+  for (const e of c.errors) console.log('  ' + e);
+  expect(c.errors).toEqual([]);
+});

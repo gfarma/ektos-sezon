@@ -42,8 +42,8 @@ const spawnAtMonster: SpawnFn = (c) => {
 /**
  * Statue bodies: distinct places across the floor. Candidates are the patrol nodes (shuffled with the seed), then random
  * walkable points; each must be out of line of sight of every player spawn (at eye height), at least spawnMinPathM
- * walking from the spawn, and spawnSpacingM from the other bodies. The constraints relax (spacing, then path, then
- * sight) only when a floor cannot hold that many bodies.
+ * walking from the spawn, and spawnSpacingM from the other bodies. The constraints relax (director.json
+ * statue.spawnRelax, in order) only when a floor cannot hold that many bodies.
  */
 const spawnSpread: SpawnFn = (c) => {
   const h = monsterConfig(c.kind).height;
@@ -53,15 +53,13 @@ const spawnSpread: SpawnFn = (c) => {
   c.rng.shuffle(nodes);
   const out: Vec3[] = c.first ? [c.nav.nearestWalkable(c.first)] : [];
   const unseen = (p: Vec3) => !bodyPoints(p, h).some((q) => eyes.some((e) => c.collision.lineOfSight(e, q)));
-  const levels: Array<{ spacing: number; path: number; sight: boolean }> = [
-    { spacing: STATUE.spawnSpacingM, path: STATUE.spawnMinPathM, sight: true },
-    { spacing: STATUE.spawnSpacingM / 2, path: STATUE.spawnMinPathM, sight: true },
-    { spacing: STATUE.spawnSpacingM / 2, path: STATUE.spawnMinPathM / 2, sight: true },
-    { spacing: 1, path: 0, sight: false },
+  const levels: Array<{ spacingM: number; pathM: number; sight: boolean }> = [
+    { spacingM: STATUE.spawnSpacingM, pathM: STATUE.spawnMinPathM, sight: true },
+    ...STATUE.spawnRelax,
   ];
   for (const L of levels) {
-    const ok = (p: Vec3) => c.nav.isWalkable(p) && out.every((q) => dist2(q, p) >= L.spacing)
-      && (!L.sight || unseen(p)) && (L.path <= 0 || c.nav.pathDistance(sp, p) >= L.path);
+    const ok = (p: Vec3) => c.nav.isWalkable(p) && out.every((q) => dist2(q, p) >= L.spacingM)
+      && (!L.sight || unseen(p)) && (L.pathM <= 0 || c.nav.pathDistance(sp, p) >= L.pathM);
     for (const p of nodes) { if (out.length >= c.count) break; if (ok(p)) out.push(p); }
     for (let k = 0; k < STATUE.spawnTries && out.length < c.count; k++) { const p = c.nav.randomPoint(c.rng); if (ok(p)) out.push(p); }
     if (out.length >= c.count) break;

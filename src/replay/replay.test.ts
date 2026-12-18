@@ -1,9 +1,10 @@
 // Replay log + frame sampling. Each check states the number it measured; planted cases prove the checks can fail.
 import { describe, expect, it } from 'vitest';
-import type { MonsterSnap, PlayerSnap, Snapshot } from '../sim/types';
-import { frameFromSnapshot, frameIndexAt, sampleFrames, speedAt } from './frames';
-import { ReplayRecorder, reelCovers } from './log';
-import { reelClips, reelEyeY } from './reel';
+import type { GameEvent, MonsterSnap, PlayerSnap, Snapshot } from '../sim/types';
+import { frameFromSnapshot, frameIndexAt, HideTracker, sampleFrames, speedAt } from './frames';
+import { firstStates, ReplayRecorder, reelCovers, windows } from './log';
+import { reelClips, reelEye, reelEyeY } from './reel';
+import { generateLevel } from '../level/generator';
 import { CLIENT } from '../client/config';
 import { TUNING } from '../core/config';
 
@@ -131,5 +132,94 @@ describe('reel clip choice and camera height', () => {
     expect(reelEyeY({ stance: 'stand', life: 'alive' })).toBe(TUNING.player.eyeStand);
     expect(reelEyeY({ stance: 'crouch', life: 'alive' })).toBe(TUNING.player.eyeCrouch);
     expect(reelEyeY({ stance: 'stand', life: 'downed' })).toBe(CLIENT.downed.eyeY);
+  });
+});
+
+describe('replay log prelude (client fallback reel, same shape as the host sim/reel.ts)', () => {
+  const door = (id: string, open: boolean): GameEvent => ({ e: 'door', door: { id, open, locked: false, by: null } });
+  function rec(): ReplayRecorder {
+    const r = new ReplayRecorder(10);
+    for (let i = 0; i <= 450; i++) r.pushSnapshot(snap(i / 15, 0)); // 30 s
+    // the round's state as this client first got it, then changes
+    r.pushEvent(0, { e: 'full', state: {
+      doors: [{ id: 'door:1', open: false, locked: false, by: null }, { id: 'door:2', open: true, locked: false, by: null }],
+      items: [], lights: [{ id: 'light:1', mode: 'on' }], hide: [{ id: 'hide:4', occupant: null }],
+      objective: null as unknown as never,
+    } });
+    r.pushEvent(3, door('door:1', true));
+    r.pushEvent(4, { e: 'hide', id: 'hide:4', occupant: 'p1' });
+    r.pushEvent(11, door('door:1', false)); // inside the window
+    r.pushEvent(20, door('door:2', false)); // after the window: never in its prelude
+    return r;
+  }
+
+  it('each window starts with the latest door / light / hide state from before it', () => {
+    const data = rec().extract([{ player: 'p1', t0: 10, t1: 12, score: 1, tags: [] }], { seed: 1, floor: 'lobby', roster: [] }, 1);
+    const at = (t: number) => data.events.filter((e) => e.t === t).map((e) => e.ev);
+    const pre = at(9);
+    const d1 = pre.find((e) => e.e === 'door' && e.door.id === 'door:1') as Extract<GameEvent, { e: 'door' }> | undefined;
+    const d2 = pre.find((e) => e.e === 'door' && e.door.id === 'door:2') as Extract<GameEvent, { e: 'door' }> | undefined;
+    const h4 = pre.find((e) => e.e === 'hide') as Extract<GameEvent, { e: 'hide' }> | undefined;
+    console.log(`[replay] prelude at 9 s: ${pre.length} state events; door:1 open ${d1?.door.open}, door:2 open ${d2?.door.open}, hide:4 ${h4?.occupant}, light ${pre.some((e) => e.e === 'light')}`);
+    expect(d1?.door.open).toBe(true); // opened at 3 s, the full state said closed: the newest wins
+    expect(d2?.door.open).toBe(true); // closed only at 20 s, after the window
+    expect(h4?.occupant).toBe('p1'); // 'hide' is kept (the reel films from inside a wardrobe with it)
+    expect(pre.some((e) => e.e === 'light')).toBe(true);
+    // the window's own change follows the prelude, in time
+    expect(data.events.filter((e) => e.t > 9).map((e) => e.t)).toEqual([11]);
+    // planted: with the change inside the prelude window, the prelude says closed instead (it reads the log, not a constant)
+    const late = rec().extract([{ player: 'p1', t0: 13, t1: 14, score: 1, tags: [] }], { seed: 1, floor: 'lobby', roster: [] }, 1);
+    const d1late = late.events.find((e) => e.t === 12 && e.ev.e === 'door' && e.ev.door.id === 'door:1')?.ev as Extract<GameEvent, { e: 'door' }> | undefined;
+    expect(d1late?.door.open).toBe(false);
+  });
+
+  it('firstStates: the round\'s first state of each entity (what the reel resets to at every clip start)', () => {
+    const first = firstStates(rec().events);
+    const d1 = first.find((e) => e.e === 'door' && e.door.id === 'door:1') as Extract<GameEvent, { e: 'door' }>;
+    const d2 = first.find((e) => e.e === 'door' && e.door.id === 'door:2') as Extract<GameEvent, { e: 'door' }>;
+    const h4 = first.find((e) => e.e === 'hide') as Extract<GameEvent, { e: 'hide' }>;
+    // the 'full' state, not the later changes (door:1 opened at 3 s, door:2 closed at 20 s, p1 hid at 4 s)
+    expect([d1.door.open, d2.door.open, h4.occupant]).toEqual([false, true, null]);
+    expect(first.filter((e) => e.e === 'door').length).toBe(2);
+  });
+
+  it('overlapping windows merge (one prelude), disjoint ones get one each', () => {
+    expect(windows([{ player: 'p1', t0: 2, t1: 5, score: 1, tags: [] }, { player: 'p1', t0: 5.5, t1: 8, score: 1, tags: [] }], 1)).toEqual([[1, 9]]);
+    expect(windows([{ player: 'p1', t0: 0.4, t1: 2, score: 1, tags: [] }, { player: 'p1', t0: 20, t1: 22, score: 1, tags: [] }], 1)).toEqual([[0, 3], [19, 23]]);
+  });
+});
+
+describe('reel hiding: a clip filmed from a hide spot replays from the spot', () => {
+  it('HideTracker follows hide events (enter, move, leave)', () => {
+    const h = new HideTracker();
+    h.apply('hide:1', 'p1');
+    expect(h.of('p1')).toBe('hide:1');
+    h.apply('hide:2', 'p1'); // seen in another spot: left the first
+    expect(h.of('p1')).toBe('hide:2');
+    expect(h.spots()).toEqual(['hide:2']);
+    h.apply('hide:1', null); // the old spot emptied late: p1 is still in hide:2
+    expect(h.of('p1')).toBe('hide:2');
+    h.apply('hide:2', null);
+    expect(h.of('p1')).toBeNull();
+    expect(h.spots()).toEqual([]);
+  });
+
+  it('the owner hidden in a spot is filmed from the spot eye (the Sim scores it there), not 1.62 m up', () => {
+    const L = generateLevel('lobby', 1234);
+    const rows: string[] = [];
+    let worst = 0;
+    for (const spot of L.hideSpots) {
+      const owner = { pos: { x: spot.eye.x, y: 0, z: spot.eye.z }, stance: 'stand' as const, life: 'alive' as const };
+      const e = reelEye(owner, spot);
+      worst = Math.max(worst, Math.abs(e.y - spot.eye.y), Math.hypot(e.x - spot.eye.x, e.z - spot.eye.z));
+      if (rows.length < 4) rows.push(`${spot.id} ${spot.kind} eye y ${spot.eye.y.toFixed(2)} -> reel ${e.y.toFixed(2)}`);
+    }
+    const low = L.hideSpots.find((h) => Math.abs(h.eye.y - TUNING.player.eyeStand) > 0.3)!;
+    const standing = reelEye({ pos: { x: low.eye.x, y: 0, z: low.eye.z }, stance: 'stand', life: 'alive' }, null);
+    console.log(`[replay] ${L.hideSpots.length} hide spots, worst reel-vs-spot eye error ${worst.toFixed(4)} m; ${rows.join('; ')}; planted (no spot) ${low.id} -> ${standing.y.toFixed(2)} vs ${low.eye.y.toFixed(2)}`);
+    expect(L.hideSpots.length).toBeGreaterThan(0);
+    expect(worst).toBeLessThan(1e-9);
+    // planted: without the hide state the camera is at the standing eye, measurably off the spot's eye
+    expect(Math.abs(standing.y - low.eye.y)).toBeGreaterThan(0.3);
   });
 });

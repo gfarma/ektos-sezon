@@ -5,6 +5,7 @@ import audioJson from '../config/audio.json';
 import floorsJson from '../config/floors.json';
 import directorJson from '../config/director.json';
 import propsJson from '../config/props.json';
+import huntJson from '../config/hunt.json';
 import { MONSTERS } from '../core/config';
 import { CLIENT } from './config';
 import { stepSoundFor } from './present';
@@ -30,6 +31,10 @@ describe('client.json references', () => {
     for (const [k, v] of Object.entries(CLIENT.scareSounds as Record<string, string>)) if (v) ids.push([`scareSounds.${k}`, v]);
     for (const [n, id] of CLIENT.footsteps.surfaces as [string, string][]) ids.push([`footsteps.${n}`, id]);
     ids.push(['footsteps.default', CLIENT.footsteps.default]);
+    for (const [k, v] of Object.entries(CLIENT.abilitySounds as Record<string, string>)) if (!k.startsWith('_')) ids.push([`abilitySounds.${k}`, v]);
+    for (const [k, v] of Object.entries(CLIENT.abilityReplacedSounds as Record<string, string>)) if (!k.startsWith('_')) ids.push([`abilityReplacedSounds.${k}`, v]);
+    for (const [k, v] of Object.entries(CLIENT.monsterCues.moveSounds as Record<string, string>)) ids.push([`monsterCues.moveSounds.${k}`, v]);
+    for (const [k, v] of Object.entries(CLIENT.monsterCues.nearSounds as Record<string, { id: string }>)) ids.push([`monsterCues.nearSounds.${k}`, v.id]);
     for (const [k, m] of Object.entries(MONSTERS as unknown as Record<string, { sounds?: Record<string, string> }>)) {
       for (const [s, id] of Object.entries(m.sounds ?? {})) if (id) ids.push([`monsters.${k}.sounds.${s}`, id]);
     }
@@ -43,6 +48,20 @@ describe('client.json references', () => {
     expect(mats.length).toBeGreaterThan(2);
     const fallback = mats.filter((m) => stepSoundFor(m) === CLIENT.footsteps.default && !m.includes('concrete'));
     expect(fallback).toEqual([]);
+  });
+
+  it('ability sounds only for abilities everyone is told about; monster cues only for real kinds', () => {
+    const abilities = huntJson.abilities as Record<string, { announce: string }>;
+    const keyed = (o: Record<string, unknown>) => Object.keys(o).filter((k) => !k.startsWith('_'));
+    const bad = [...keyed(CLIENT.abilitySounds), ...keyed(CLIENT.abilityReplacedSounds)].filter((id) => abilities[id]?.announce !== 'all');
+    expect(keyed(CLIENT.abilitySounds).length).toBeGreaterThan(0);
+    // a sound for a hunter-only ability (swap, drip, fake_ping) would tell every survivor what the monster did
+    expect(bad).toEqual([]);
+    // planted: a hunter-only ability is caught by the same filter
+    expect(['swap'].filter((id) => abilities[id]?.announce !== 'all')).toEqual(['swap']);
+    const kinds = new Set(Object.keys(MONSTERS));
+    const cueKinds = [...Object.keys(CLIENT.monsterCues.moveSounds), ...Object.keys(CLIENT.monsterCues.nearSounds)];
+    expect(cueKinds.filter((k) => !kinds.has(k))).toEqual([]);
   });
 
   it('scare kinds the client maps exist in director.json', () => {

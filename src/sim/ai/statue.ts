@@ -13,7 +13,7 @@ import type { MonsterKind, MonsterSnap, Vec3 } from '../types';
 import { AI, STATUE, TUNING, monsterConfig, type HunterBehaviour, type Range } from '../params';
 import { dist2, yawTo } from '../geom';
 import { HunterBrain, type BrainInit } from './hunter';
-import { bodyPoints, inAnySight, isObserved, observeRules, type ObserveRules } from './observe';
+import { bodyPoints, inAnySight, isObserved, observeRules, watching, type ObserveRules } from './observe';
 import type { AIWorld, HeardNoise, MonsterDebug, SurvivorView } from './world';
 
 export class StatueBrain extends HunterBrain {
@@ -30,7 +30,7 @@ export class StatueBrain extends HunterBrain {
 
   constructor(init: BrainInit) {
     super(init);
-    this.rules = observeRules(this.cfg.behaviour.observerRangeM ?? this.cfg.senses.sightRange);
+    this.rules = observeRules(this.cfg.behaviour.observerRangeM ?? this.cfg.senses.sightRange, { bodyRadiusM: this.cfg.radius });
     this.variant = this.rng.int(0, STATUE.variants - 1);
     this.repositionDue = this.rollReposition();
     this.wakeS = this.rng.float(STATUE.wakeS[0], STATUE.wakeS[1]);
@@ -160,27 +160,29 @@ export class StatueBrain extends HunterBrain {
     this.variant = v >= this.variant ? v + 1 : v; // never the same pose twice in a row
   }
 
-  /** Relocate to a point no survivor can see, closer to the nearest survivor (never too close). */
-  tryReposition(w: AIWorld, survivors: readonly SurvivorView[], near?: Vec3): boolean {
+  /** Relocate to a point no survivor can see, closer to the nearest standing survivor, never too close to anyone. */
+  tryReposition(w: AIWorld, survivors: readonly SurvivorView[]): boolean {
     this.unseenT = 0;
     this.repositionDue = this.rollReposition();
-    const alive = survivors.filter((s) => s.life === 'alive' && !s.hiddenIn);
-    if (!alive.length) return false;
-    const nearOf = (p: Vec3) => { let b = Infinity; for (const s of alive) b = Math.min(b, dist2(p, s.pos)); return b; };
-    const cur = nearOf(this.pos);
+    const standing = survivors.filter((s) => s.life === 'alive' && !s.hiddenIn); // whom it creeps toward
+    if (!standing.length) return false;
+    const present = survivors.filter(watching); // whom it must not appear next to (hidden and downed eyes too)
+    const nearOf = (p: Vec3, list: readonly SurvivorView[]) => { let b = Infinity; for (const s of list) b = Math.min(b, dist2(p, s.pos), dist2(p, s.eye)); return b; };
+    const cur = nearOf(this.pos, standing);
     const others = w.monsters().filter((m) => m.id !== this.id);
     const h = this.cfg.height;
+    const sightM = Math.max(this.rules.rangeM, STATUE.repositionSightM);
+    if (inAnySight(this.points(), survivors, w.collision, sightM)) return false; // never vanish in sight
+    // cheap distance tests first: only a candidate that passes them pays for line-of-sight rays
     for (let k = 0; k < STATUE.repositionTries; k++) {
       const p = w.nav.randomPoint(this.rng);
-      const d = nearOf(p);
-      if (d < STATUE.repositionMinDistM) continue;
-      if (near ? dist2(p, near) > STATUE.repositionGainM * 2 + 4 : d > cur - STATUE.repositionGainM) continue;
-      if (others.some((m) => dist2(m.pos, p) < STATUE.spawnSpacingM / 2)) continue;
+      if (nearOf(p, present) < STATUE.repositionMinDistM) continue;
+      if (nearOf(p, standing) > cur - STATUE.repositionGainM) continue;
+      if (others.some((m) => dist2(m.pos, p) < STATUE.repositionSpacingM)) continue;
       const pts = bodyPoints(p, h);
-      if (inAnySight(pts, survivors, w.collision, Math.max(this.rules.rangeM, TUNING.equipment.flashlight.distance * 2))) continue;
-      if (inAnySight(this.points(), survivors, w.collision, this.rules.rangeM)) return false; // never vanish in sight
+      if (inAnySight(pts, survivors, w.collision, sightM)) continue;
       this.pos = p;
-      const t = nearest(p, alive);
+      const t = nearest(p, standing);
       if (t) this.yaw = yawTo(p, t.pos);
       this.headWorld = this.yaw;
       this.path = [];
@@ -211,8 +213,21 @@ export class StatueBrain extends HunterBrain {
     }
   }
 
+  /** Bodies never walk into each other: a step that ends closer than the two radii to another body, and closer than
+   *  before, is refused (the body waits; moving apart is always allowed). */
+  protected override stepAllowed(w: AIWorld, next: Vec3): boolean {
+    for (const m of w.monsters()) {
+      if (m.id === this.id) continue;
+      const min = this.cfg.radius + monsterConfig(m.kind).radius;
+      const dn = dist2(next, m.pos);
+      if (dn < min && dn < dist2(this.pos, m.pos)) return false;
+    }
+    return true;
+  }
+
+  /** A Mannequin has no head of its own to turn: the pose is the variant (headYaw / headPitch 0, also in the reel). */
   override snapshot(): MonsterSnap {
-    return { ...super.snapshot(), pose: this.observed && !this.halted ? 'frozen' : this.pose, variant: this.variant };
+    return { ...super.snapshot(), headYaw: 0, headPitch: 0, pose: this.observed && !this.halted ? 'frozen' : this.pose, variant: this.variant };
   }
 
   override debug(): MonsterDebug {

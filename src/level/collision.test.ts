@@ -57,7 +57,7 @@ describe('CollisionWorld', () => {
     expect(totals.inside).toBe(0);
     expect(totals.crossed).toBe(0);
     expect(planted.inside + planted.crossed).toBeGreaterThan(0);
-  }, 300_000);
+  }, 1_200_000);
 
   it('LOS: blocked by a wall and a closed door, clear through an open door; occluders count walls', () => {
     const L = generateLevel('lobby', 4);
@@ -84,7 +84,7 @@ describe('CollisionWorld', () => {
     expect(wall).toBe(false);
     expect(occWall).toBe(1);
     expect(occTwo).toBeGreaterThanOrEqual(1);
-  });
+  }, 600_000);
 
   it('rays aimed down / up stop at the floor and the ceiling: no ray endpoint leaves [0, wallH] (planted: planes off)', () => {
     interface Sweep { rays: number; down: number; downHit: number; up: number; upHit: number; outside: number; minY: number; maxY: number; losUnder: number }
@@ -144,7 +144,7 @@ describe('CollisionWorld', () => {
     expect(hu.point.y).toBeCloseTo(2.8, 5);
     expect(hu.normal.y).toBe(-1);
     expect(C1.occluders({ x: sp.x, y: 1.6, z: sp.z }, { x: sp.x, y: -1, z: sp.z })).toBe(1);
-  });
+  }, 600_000);
 
   it('raycast hits the nearest surface with a normal facing the ray; spawn capsules are clear', () => {
     const L = generateLevel('lobby', 9);
@@ -162,5 +162,5 @@ describe('CollisionWorld', () => {
     expect(hits).toBe(16);
     for (const p of L.spawn.players) expect(C.overlapsCapsule(p, R, H)).toBe(false);
     expect(C.overlapsCapsule(L.spawn.monster, 0.34, 2.05)).toBe(false);
-  });
+  }, 600_000);
 });

@@ -1,7 +1,8 @@
 // Audio references across modules (owner: audio): every sound id another module names (any string under a key sfx /
 // sound(s) / *Sound(s) in any src/config/*.json, client.json footsteps, literal play('id') / sfx('id') calls in src/**/*.ts) exists in the
-// audio bank; every floor in floors.json has a per-floor ambience in audio.json whose beds, events, loops and reverb exist
-// and whose events never sound below the floor. Two descriptions of the same thing diverge silently: this makes it loud.
+// audio bank; every floor in floors.json has a per-floor ambience in audio.json whose beds, events, loops, phrases and
+// reverb exist and whose events and phrases never sound below the floor; the ending music names a looping id and a reverb.
+// Two descriptions of the same thing diverge silently: this makes it loud.
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -29,6 +30,13 @@ export function check(bank, ids, floorIds, zoneIds = null) {
     for (const b of real(a.beds)) { checked++; const c = A.beds?.[b]; if (!c) violations.push(`floor ${f}: bed '${b}' not in ambience.beds`); else if (!sounds[c.id]?.bed) violations.push(`bed ${b}: id '${c.id}' is not a bed entry in sounds`); }
     for (const e of real(a.events)) { checked++; const c = A.events?.[e]; if (!c) violations.push(`floor ${f}: event '${e}' not in ambience.events`); else if (!(c.id in sounds)) violations.push(`event ${e}: sound '${c.id}' not in the bank`); }
     for (const l of real(a.loops)) { checked++; if (!sounds[l]?.loop) violations.push(`floor ${f}: loop '${l}' is not a looping bank id`); }
+    for (const ph of real(a.phrases)) {
+      checked++;
+      const c = A.phrases?.[ph];
+      if (!c) violations.push(`floor ${f}: phrase '${ph}' not in ambience.phrases`);
+      else if (!(c.id in sounds)) violations.push(`phrase ${ph}: sound '${c.id}' not in the bank`);
+      else if (sounds[c.id].loop) violations.push(`phrase ${ph}: '${c.id}' loops (a phrase plays one pass)`);
+    }
     checked++;
     if (!A.reverbs?.[a.reverb]) violations.push(`floor ${f}: reverb '${a.reverb}' not in ambience.reverbs`);
   }
@@ -43,6 +51,16 @@ export function check(bank, ids, floorIds, zoneIds = null) {
     if (k.startsWith('_')) continue;
     checked++;
     if (Math.min(...(e.height ?? [0])) < 0) violations.push(`event ${k}: height ${JSON.stringify(e.height)} goes below the floor`);
+  }
+  for (const [k, e] of Object.entries(A.phrases ?? {})) {
+    if (k.startsWith('_')) continue;
+    checked++;
+    if (Math.min(...(e.height ?? [0])) < 0) violations.push(`phrase ${k}: height ${JSON.stringify(e.height)} goes below the floor`);
+  }
+  if (A.ending) {
+    checked++;
+    if (!sounds[A.ending.id]?.loop) violations.push(`ambience.ending: '${A.ending.id}' is not a looping bank id`);
+    if (!A.reverbs?.[A.ending.reverb]) violations.push(`ambience.ending: reverb '${A.ending.reverb}' not in ambience.reverbs`);
   }
   return { checked, violations };
 }
@@ -94,7 +112,11 @@ export function run() {
 export function selftest() {
   const bank = {
     sounds: { door_open: { files: ['a.ogg'] }, amb_rain: { bed: 'rain', loop: true } },
-    ambience: { floors: { lobby: { beds: { rain: 1, nope: 1 }, events: {}, loops: {}, reverb: 'hall' } }, beds: { rain: { id: 'amb_rain' } }, events: { drip: { id: 'drip', height: [-0.2, 0] } }, reverbs: { hall: {} }, zones: { default: {}, recepton: { rain: 1 } } },
+    ambience: {
+      floors: { lobby: { beds: { rain: 1, nope: 1 }, events: {}, loops: {}, phrases: { box: 1, ghost: 1 }, reverb: 'hall' } }, beds: { rain: { id: 'amb_rain' } },
+      events: { drip: { id: 'drip', height: [-0.2, 0] } }, phrases: { box: { id: 'amb_rain', height: [-1, 1] } }, ending: { id: 'door_open', reverb: 'cave' },
+      reverbs: { hall: {} }, zones: { default: {}, recepton: { rain: 1 } },
+    },
   };
   const configs = [['client.json', { sfx: { doorOpen: 'door_open', slam: 'door_slam_typo' }, abilitySounds: { cut_lights: 'power_dwn' }, muffleSfx: 0.6 }]];
   return check(bank, collectIds(configs, [['x.ts', "audio.play('amb_rain')"]]), ['lobby', 'pool'], new Set(['reception']));

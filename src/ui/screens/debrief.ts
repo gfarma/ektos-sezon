@@ -78,6 +78,8 @@ export class DebriefScreen implements Screen {
   /** position on the tape of the clip playing (-1 = none) */
   private pos = -2;
   private step = -1;
+  /** the last progress the client reported for the clip playing (kept when the playlist arrives mid-clip) */
+  private progress = 0;
   /** times the tape came back to an earlier clip (a looping reel, client.json reel.loop) */
   private loops = 0;
   private readonly steps = Math.round(1 / UI_CFG.reel.progressQuantum);
@@ -161,12 +163,16 @@ export class DebriefScreen implements Screen {
    * clip index count only these; the other clips stay listed, dimmed and unnumbered. Default: all clips.
    */
   setPlaylist(indices: readonly number[] | null): void {
+    // the reel may already be running (its first clip starts as it is built) or over: keep showing that
+    const wasDone = this.state === 'done';
+    const playing = this.state === 'playing' && this.pos >= 0 ? this.tape[this.pos] : -1;
     this.tape = tapeOrder(indices, this.clips.length);
     this.buildStrip();
     this.state = 'loading';
     this.pos = -2;
     this.loops = 0;
-    this.setClip(-1);
+    if (wasDone) this.done();
+    else this.setClip(playing, this.progress);
   }
 
   /**
@@ -175,6 +181,7 @@ export class DebriefScreen implements Screen {
    * A looping reel (it comes back to an earlier clip) simply starts the strip over.
    */
   setClip(index: number, progress01 = 0): void {
+    this.progress = progress01;
     const pos = index >= 0 ? this.tape.indexOf(index) : -1;
     const state: ReelState = pos < 0 ? 'loading' : 'playing';
     if (pos !== this.pos || state !== this.state) {

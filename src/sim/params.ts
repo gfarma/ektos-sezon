@@ -27,7 +27,7 @@ export const SCORING = objectivesJson.scoring;
 export interface AbilityConfig {
   cooldownS: number; announce: 'all' | 'hunter'; aimMaxM?: number; radiusM?: number; durationS?: number; rangeM?: number;
   frontDeg?: number; lockS?: number; flickerS?: number; searchRadiusM?: number; minSurvivorDistM?: number; tries?: number;
-  prints?: number; spacingM?: number; stepS?: number; kinds?: string[];
+  prints?: number; spacingM?: number; stepS?: number; kinds?: string[]; rewindS?: number;
 }
 export function abilityConfig(id: string): AbilityConfig | null {
   return (HUNT.abilities as Record<string, AbilityConfig>)[id] ?? null;

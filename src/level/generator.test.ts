@@ -2,13 +2,13 @@
 // (LEVEL_FLOORS, default all: lobby rooms basement pool penthouse finale). Every criterion prints min / mean / max
 // with its sample count; a failing seed is listed with its numbers.
 import { describe, expect, it } from 'vitest';
-import { TUNING } from '../core/config';
+import { MONSTERS, TUNING } from '../core/config';
 import type { FloorId, ItemKind, Vec3 } from '../sim/types';
 import { CollisionWorld } from './collision';
 import { generateLevel, lastGenStats } from './generator';
 import type { LevelLayout, Side } from './layout';
 import { NavGrid } from './navgrid';
-import { CELL, FLOORS, SIDES, SOLID_EDGES, architectureBoxes, cameraYaw, doorSlab, edgeKey, isBasinZone, localBoxToWorld, localToWorld, propBoxes, propLocalBounds, resolveFloor, type SolidBox } from './catalog';
+import { CELL, FLOORS, SIDES, SOLID_EDGES, architectureBoxes, cameraYaw, doorSlab, edgeKey, hideSpotWorld, isBasinZone, localBoxToWorld, localToWorld, propBoxes, propLocalBounds, resolveFloor, type SolidBox } from './catalog';
 
 const ENV = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
 const SEEDS = Number(ENV.LEVEL_SEEDS ?? 500);
@@ -90,10 +90,17 @@ export interface Fairness {
   /** nav paths (spawn → every patrol node, objective item, hide exit) with a point or a straight piece over a pool basin cell */
   basinCrossings: number;
   basinPathsChecked: number;
-  /** smallest distance (m) of any sampled path point from a basin cell (Infinity without a basin) */
+  /** smallest distance (m) from a basin cell of the paths' inner pieces (every straight piece but the first and the last,
+   *  which start at the caller's own points), Infinity without a basin */
   basinClearM: number;
+  /** the same over every piece, end points included (a hide exit or an item stand can lie near the edge) */
+  basinEndClearM: number;
   /** the exit's target (panel) reachable from the spawn with the start door states */
   panelReachable: boolean;
+  /** floors with a room_key objective (the finale): every key lies in room 214 (null = no room_key on this floor) */
+  roomKeyIn214: boolean | null;
+  /** floors with a reception bell: a standing point within reach of the bell is reachable from the spawn (null = no bell) */
+  bellReachable: boolean | null;
 }
 
 /** Cell-level circulation graph: circulation-zone cells joined through non-solid edges (no locked doors). */
@@ -205,7 +212,14 @@ export interface Dressing {
   hideViewM: number[];
 }
 
-const HIDE_VIEW_MIN_M = 1.0;
+/** The dressing test's floor for a hide spot's median view depth: the generator keeps the 5 central sight lines open for
+ *  params.hideView.clearM, sampled every stepM (a thin slab can fall between two samples), so clearM less one step. */
+function hideViewMinM(floor: FloorId): number {
+  const V = resolveFloor(floor).def.params.hideView;
+  return V.clearM - V.stepM;
+}
+/** The largest body that walks the nav paths (player or any monster): smoothed paths keep this far from solids. */
+const AGENT_RADIUS_M = Math.max(TUNING.player.radius, ...Object.entries(MONSTERS).filter(([k]) => !k.startsWith('_')).map(([, m]) => (m as { radius: number }).radius));
 /** Ray vs oriented box (rotation about Y): entry distance along a unit direction (0 when inside), or Infinity. */
 function rayBoxT(o: Vec3, d: Vec3, b: SolidBox): number {
   const c = Math.cos(b.yaw), s = Math.sin(b.yaw);
@@ -224,6 +238,7 @@ function rayBoxT(o: Vec3, d: Vec3, b: SolidBox): number {
 
 /** Signs and light boxes vs props, hide exits vs solids, exit-sign wayfinding gaps. */
 export function measureDressing(L: LevelLayout, C?: CollisionWorld): Dressing {
+  const viewMin = hideViewMinM(L.floor);
   const col = C ?? CollisionWorld.fromLayout(L);
   const bodies = L.props.map((p) => ({ p, b: localBoxToWorld(p, propLocalBounds(p.kind), 'prop', p.id) }));
   // a sign face point inside a prop body (inset 10 % so touching edges do not count)
@@ -311,7 +326,7 @@ export function measureDressing(L: LevelLayout, C?: CollisionWorld): Dressing {
     }
     ds.sort((a, b) => a - b);
     hideViewM.push(ds[4]);
-    if (ds[4] < HIDE_VIEW_MIN_M) hideViewShort.push(`${hs.id}(${L.props.find((p) => p.id === hs.propId)?.kind}) ${ds[4].toFixed(2)}m`);
+    if (ds[4] < viewMin) hideViewShort.push(`${hs.id}(${L.props.find((p) => p.id === hs.propId)?.kind}) ${ds[4].toFixed(2)}m`);
   }
   return {
     seed: L.seed, signsInProps, emergencyOnSigns, hideExitOverlaps, hideSpots: L.hideSpots.length, directionSigns: direction, exitDoorSign,
@@ -447,15 +462,19 @@ export function measureFairness(L: LevelLayout): Fairness {
       return N.zoneAt(q)?.room === r.id && Number.isFinite(N.pathDistance(spawn, q));
     });
   }
+  // the reception bell (the finale's checkout target): somewhere to stand within reach of it, reachable without keys
+  const bell = L.props.find((p) => p.kind === 'bell');
+  const bellStand = bell ? standOf(bell.pos) : null;
   // pool basins: no nav path goes over a basin cell (sampled every 0.1 m along every straight piece)
-  let basinCrossings = 0, basinPathsChecked = 0, basinClearM = Infinity;
+  let basinCrossings = 0, basinPathsChecked = 0, basinClearM = Infinity, basinEndClearM = Infinity;
   if (L.cells.some((c) => isBasinZone(c.zone))) {
     const basinCells = L.cells.filter((c) => isBasinZone(c.zone));
-    const basinAt = (x: number, z: number): boolean => {
+    const basinAt = (x: number, z: number, inner: boolean): boolean => {
       const c = L.cells[Math.floor(z / CELL) * L.w + Math.floor(x / CELL)];
       let d = Infinity;
       for (const b of basinCells) d = Math.min(d, Math.hypot(Math.max(b.cx * CELL - x, 0, x - (b.cx + 1) * CELL), Math.max(b.cz * CELL - z, 0, z - (b.cz + 1) * CELL)));
-      basinClearM = Math.min(basinClearM, d);
+      basinEndClearM = Math.min(basinEndClearM, d);
+      if (inner) basinClearM = Math.min(basinClearM, d);
       return !!c && isBasinZone(c.zone);
     };
     const goals = [...L.patrol, ...L.items.map((i) => N.nearestWalkable(i.pos)), ...L.hideSpots.map((h) => h.exit)];
@@ -466,7 +485,8 @@ export function measureFairness(L: LevelLayout): Fairness {
       let bad = false;
       for (let i = 1; i < p.length && !bad; i++) {
         const n = Math.max(1, Math.ceil(straight(p[i - 1], p[i]) / 0.1));
-        for (let k = 0; k <= n; k++) if (basinAt(p[i - 1].x + (p[i].x - p[i - 1].x) * k / n, p[i - 1].z + (p[i].z - p[i - 1].z) * k / n)) { bad = true; break; }
+        const inner = i >= 2 && i <= p.length - 2;
+        for (let k = 0; k <= n; k++) if (basinAt(p[i - 1].x + (p[i].x - p[i - 1].x) * k / n, p[i - 1].z + (p[i].z - p[i - 1].z) * k / n, inner)) { bad = true; break; }
       }
       if (bad) basinCrossings++;
     }
@@ -500,7 +520,10 @@ export function measureFairness(L: LevelLayout): Fairness {
     basinCrossings,
     basinPathsChecked,
     basinClearM,
+    basinEndClearM,
     panelReachable: !!pSP,
+    roomKeyIn214: L.items.some((i) => i.kind === 'room_key') ? L.items.filter((i) => i.kind === 'room_key').every((i) => i.room === 'room:214') : null,
+    bellReachable: bell ? !!bellStand && Number.isFinite(N.pathDistance(spawn, bellStand)) : null,
   };
 }
 
@@ -575,9 +598,12 @@ for (const floor of FLOOR_LIST) {
         if (!Number.isFinite(r.spawnPanelM) || !Number.isFinite(r.panelExitM) || !Number.isFinite(r.exitOutM)) bad.push(`path spawn→panel ${r.spawnPanelM} panel→exit ${r.panelExitM} exit→out ${r.exitOutM}`);
         if (!r.fusesReachable) bad.push('objective item unreachable');
         if (!r.panelReachable) bad.push('panel unreachable');
+        if (r.roomKeyIn214 === false) bad.push('room key outside room 214');
+        if (r.bellReachable === false) bad.push('reception bell out of reach');
         if (r.room214 === false) bad.push('room 214 missing, locked or unreachable');
         if (r.basinCrossings > 0) bad.push(`nav paths over the pool basin ${r.basinCrossings}/${r.basinPathsChecked}`);
-        if (r.basinClearM < TUNING.player.radius) bad.push(`nav path ${r.basinClearM.toFixed(2)} m from the basin edge`);
+        if (r.basinClearM < AGENT_RADIUS_M) bad.push(`nav path ${r.basinClearM.toFixed(2)} m from the basin edge`);
+        if (r.basinEndClearM < TUNING.player.radius) bad.push(`nav path end ${r.basinEndClearM.toFixed(2)} m from the basin edge`);
         if (r.requiredSkipped.length) bad.push(`required skipped ${r.requiredSkipped.join(',')}`);
         if (bad.length) fails.push(`seed ${r.seed}: ${bad.join('; ')}`);
       }
@@ -602,12 +628,16 @@ for (const floor of FLOOR_LIST) {
         summary('path/straight spawn→panel', col('ratioSpawnPanel')),
         summary('path/straight panel→exit', col('ratioPanelExit')),
         n214.length ? `room 214 present, unlocked and reachable: ${n214.filter((r) => r.room214).length}/${n214.length}` : 'room 214: NOT EXERCISED (no 2xx rooms on this floor)',
-        rows.some((r) => r.basinPathsChecked) ? `nav paths checked against the pool basin: ${rows.reduce((a, r) => a + r.basinPathsChecked, 0)}, crossing it: ${rows.reduce((a, r) => a + r.basinCrossings, 0)}; ${summary(`closest path point to the basin edge (m, need ≥ player radius ${TUNING.player.radius})`, col('basinClearM'))}` : 'pool basin paths: NOT EXERCISED (no basin on this floor)',
+        rows.some((r) => r.basinPathsChecked) ? `nav paths checked against the pool basin: ${rows.reduce((a, r) => a + r.basinPathsChecked, 0)}, crossing it: ${rows.reduce((a, r) => a + r.basinCrossings, 0)}; ${summary(`closest inner path point to the basin edge (m, need ≥ the largest agent radius ${AGENT_RADIUS_M})`, col('basinClearM'))}; ${summary(`closest path point incl. end pieces (m, need ≥ player radius ${TUNING.player.radius})`, col('basinEndClearM'))}` : 'pool basin paths: NOT EXERCISED (no basin on this floor)',
+        rows.some((r) => r.roomKeyIn214 !== null) ? `room key inside room 214: ${rows.filter((r) => r.roomKeyIn214).length}/${rows.filter((r) => r.roomKeyIn214 !== null).length}` : 'room key in 214: NOT EXERCISED (no room_key on this floor)',
+        rows.some((r) => r.bellReachable !== null) ? `reception bell within reach from the spawn: ${rows.filter((r) => r.bellReachable).length}/${rows.filter((r) => r.bellReachable !== null).length}` : 'reception bell: NOT EXERCISED (no bell on this floor)',
         `seeds with item spacing relaxed by the generator: ${rows.filter((r) => r.fuseRelaxed > 0).length}`,
         summary('generator attempts per seed', col('attempts')),
         `FAILING SEEDS: ${fails.length}${fails.length ? '\n  ' + fails.slice(0, 30).join('\n  ') : ''}`,
       ];
       console.log(lines.join('\n'));
+      // zero seeds measured is NOT EXERCISED, never a pass
+      expect(rows.length).toBeGreaterThan(0);
       expect(fails).toEqual([]);
     }, 1_800_000);
   });
@@ -661,9 +691,11 @@ for (const floor of FLOOR_LIST) {
         `seeds with the sign over the exit door: ${rows.filter((x) => x.exitDoorSign).length}/${rows.length}`,
         summary(`max corridor cells between exit signs on start→exit and panel room→exit (need ≤ ${FP.exitSignEvery})`, col('maxSignGap')),
         summary('door / wall signs skipped (slot taken)', col('doorSignsSkipped')),
-        summary(`hide spot view depth, median of 9 rays to a wall / door / other prop (m, need ≥ ${HIDE_VIEW_MIN_M})`, rows.flatMap((x) => x.hideViewM)),
+        summary(`hide spot view depth, median of 9 rays to a wall / door / other prop (m, need ≥ ${hideViewMinM(floor).toFixed(2)})`, rows.flatMap((x) => x.hideViewM)),
         `FAILING SEEDS: ${fails.length}${fails.length ? '\n  ' + fails.slice(0, 30).join('\n  ') : ''}`,
       ].join('\n'));
+      expect(rows.length).toBeGreaterThan(0);
+      expect(escChecked).toBeGreaterThan(0);
       expect(stuck).toBe(0);
       expect(fails).toEqual([]);
     }, 1_800_000);
@@ -684,6 +716,33 @@ describe('fairness measurements catch planted violations', () => {
     expect(after.hideViewShort.some((x) => x.startsWith(hs.id))).toBe(true);
   });
 
+  it('an office desk turned back to face the wall from 0.95 m (the old desk rule: its knee-hole and hide view toward the wall) is reported', () => {
+    let caught = 0, checked = 0;
+    const depths: string[] = [];
+    for (const [floor, seed] of [['lobby', 1], ['penthouse', 1], ['pool', 3]] as const) {
+      const L = JSON.parse(JSON.stringify(generateLevel(floor, seed))) as LevelLayout;
+      const before = measureDressing(L);
+      expect(before.hideViewShort).toEqual([]);
+      for (const hs of L.hideSpots) {
+        const desk = L.props.find((p) => p.id === hs.propId && p.kind === 'desk_office');
+        if (!desk) continue;
+        // the desk's local +Z faces the wall now: move it 0.93 m into the room and turn it back (local -Z to the wall)
+        desk.pos = { x: desk.pos.x - Math.sin(desk.yaw) * 0.93, y: desk.pos.y, z: desk.pos.z - Math.cos(desk.yaw) * 0.93 };
+        desk.yaw += Math.PI;
+        const hw = hideSpotWorld(desk)!;
+        hs.eye = hw.eye; hs.yaw = hw.yaw; hs.exit = hw.exit;
+        checked++;
+      }
+      const after = measureDressing(L);
+      const short = after.hideViewShort.filter((x) => x.includes('(desk_office)'));
+      depths.push(...short);
+      caught += short.length;
+    }
+    console.log(`[planted] office desks turned to face the wall: ${caught}/${checked} reported: ${depths.join(', ')}`);
+    expect(checked).toBeGreaterThan(0);
+    expect(caught).toBe(checked);
+  });
+
   it('a pool basin without its barrier lets paths through; with it none (planted on the nav raster)', () => {
     const L = generateLevel('pool', 2);
     const f = measureFairness(L);
@@ -701,6 +760,23 @@ describe('fairness measurements catch planted violations', () => {
     expect(f.basinCrossings).toBe(0);
     expect(f.basinPathsChecked).toBeGreaterThan(20);
     expect(crossing).toBeGreaterThan(0);
+  });
+
+  it('finale: the key of 214 moved to the corridor and the bell walled into a void are both reported', () => {
+    const L = JSON.parse(JSON.stringify(generateLevel('finale', 2))) as LevelLayout;
+    const before = measureFairness(L);
+    const key = L.items.find((i) => i.kind === 'room_key')!;
+    const corr = L.rooms.find((r) => r.id === 'corridor')!.cells[0];
+    key.pos = { x: (corr[0] + 0.5) * CELL, y: 0, z: (corr[1] + 0.5) * CELL };
+    key.room = 'corridor';
+    const bell = L.props.find((p) => p.kind === 'bell')!;
+    bell.pos = { x: -20, y: 1.1, z: -20 }; // outside the building: nowhere to stand within reach
+    const after = measureFairness(L);
+    console.log(`[planted] finale seed 2: key in 214 ${before.roomKeyIn214} -> ${after.roomKeyIn214}; bell reachable ${before.bellReachable} -> ${after.bellReachable}`);
+    expect(before.roomKeyIn214).toBe(true);
+    expect(before.bellReachable).toBe(true);
+    expect(after.roomKeyIn214).toBe(false);
+    expect(after.bellReachable).toBe(false);
   });
 
   const fresh = (): LevelLayout => JSON.parse(JSON.stringify(generateLevel('lobby', 3))) as LevelLayout;
@@ -817,4 +893,4 @@ describe('fairness measurements catch planted violations', () => {
     console.log(`[planted] guestRooms 30..40: ${err}`);
     expect(err).toContain('guestRooms');
   });
-});
+}, 600_000);

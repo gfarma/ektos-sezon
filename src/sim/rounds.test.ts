@@ -1,16 +1,18 @@
 // M4 (replay reel, gear, points), M6 (finale), objective variety, the test API, notes and determinism, on the fixture.
 import { describe, expect, it } from 'vitest';
 import { Rng } from '../core/rng';
-import { DIRECTOR, REEL, SCORING, SIM_GEAR_PATHS, TUNING, gearMultipliers, simGearEffects } from './params';
-import type { ClipRef, ExitKind, FloorId, MonsterKind, PlayerId, ShotKind } from './types';
+import { CAMCORDER, DIRECTOR, REEL, RULES, SCORING, SIM_GEAR_PATHS, TUNING, gearMultipliers, simGearEffects } from './params';
+import { camView, losSlack } from './camview';
+import type { ClipRef, ExitKind, FloorId, MonsterKind, PlayerId, ShotKind, Vec3 } from './types';
 import { SimCore, type SimFlags } from './simcore';
 import { fixtureLevel } from './testing/level';
 import type { FixtureOptions } from './testing/fixture';
 import { FuseBot, HunterBot, IdleBot, ObjectiveBot, RandomBot, ScriptBot, makeStart, memoryHost, runRound, type Bot } from './testing/bots';
 import { skipArrival } from './testing/scenarios';
 import { forceShot } from './testing/shots';
-import { FLOOR_POOLS, SHOT_CFG, chooseObjective, exitEligible, objectiveText, shotAllowedFor } from './objective';
+import { EXIT_CFG, FLOOR_POOLS, SHOT_CFG, chooseObjective, exitEligible, objectiveText, shotAllowedFor } from './objective';
 import { ReelRecorder } from './reel';
+import { packReel, unpackReel } from '../net/codec';
 import unlocks from '../config/unlocks.json';
 import strings from '../config/strings/objectives.el.json';
 
@@ -93,16 +95,31 @@ describe('M4 replay recorder (inside the Sim)', () => {
     expect(ReelRecorder.windows([{ player: 'p1', t0: 10, t1: 15, score: 1, tags: [] }, { player: 'p2', t0: 16, t1: 20, score: 1, tags: [] }])).toEqual([[10 - REEL.padS, 20 + REEL.padS]]);
   }, 120_000);
 
-  it('the mannequins (4 bodies) round: reel bytes for the same 5 clips (reported; 8 entities per frame)', () => {
+  // The 8-entity reel (4 players + 4 Mannequins): measured once, judged twice (the JSON criterion is a KNOWN FAIL).
+  let mannequinJson = NaN;
+  it('the mannequins (4 bodies, 8 entities per frame): the same 5 max clips; on the wire (net/codec packReel) under 400 KB and exact after unpack; JSON bytes reported', () => {
     const s = mk({ seed: 12, players: 4, monster: 'mannequins', flags: { noCatch: true } });
     const bots: Record<PlayerId, Bot> = {};
     for (let i = 1; i <= 4; i++) bots[`p${i}`] = new RandomBot(new Rng(1200 + i));
     runRound(s, bots);
     const clips: ClipRef[] = [40, 100, 160, 220, 280].map((t0, i) => ({ player: 'p1', t0: t0 + REEL.padS, t1: t0 + REEL.padS + TUNING.clips.maxClipS, score: 50 - i, tags: [] }));
-    const bytes = JSON.stringify(s.reel.build(clips, { seed: 12, floor: 'lobby', roster: s.start.roster })).length;
-    log(`mannequins: 5 max clips -> ${bytes} bytes (${(bytes / 1024).toFixed(1)} KB)`);
-    expect(bytes).toBeGreaterThan(0);
+    const reel = s.reel.build(clips, { seed: 12, floor: 'lobby', roster: s.start.roster });
+    const json = JSON.stringify(reel);
+    const packed = JSON.stringify(packReel(reel));
+    const back = unpackReel(JSON.parse(packed));
+    const monsterBytes = reel.frames.reduce((a, f) => a + f.entities.filter((e) => e.kind === 'monster').reduce((b, e) => b + JSON.stringify(e).length + 1, 0), 0);
+    mannequinJson = json.length;
+    log(`mannequins: 5 max clips, ${reel.frames.length} frames x ${reel.frames[0]?.entities.length} entities -> JSON ${json.length} B (${(json.length / 1024).toFixed(1)} KB, of it monster entities ${(monsterBytes / 1024).toFixed(1)} KB) [400 KB criterion: ${json.length < 400 * 1024 ? 'PASS' : 'FAIL'}]; packed for the wire ${packed.length} B (${(packed.length / 1024).toFixed(1)} KB); unpack exact ${JSON.stringify(back) === json}`);
+    expect(packed.length).toBeLessThan(400 * 1024);
+    expect(JSON.stringify(back)).toBe(json);
   }, 120_000);
+
+  // KNOWN FAIL, kept as the assigned criterion: it.fails passes only while the criterion fails. When the reel shrinks
+  // under 400 KB (contract request: monsterKind once per reel, frozen bodies left out), this turns red: make it `it`.
+  it.fails('(M4 criterion) the mannequins reel is under 400 KB of JSON [KNOWN FAIL: about 537 KB, see the contract request]', () => {
+    expect(Number.isFinite(mannequinJson)).toBe(true);
+    expect(mannequinJson).toBeLessThan(400 * 1024);
+  });
 });
 
 // ───────────────────────────── gear ─────────────────────────────
@@ -272,6 +289,43 @@ describe('director: the elevator/bell shot trigger does not repeat for a loitere
   });
 });
 
+// ───────────────────────────── line of sight with slack ─────────────────────────────
+
+describe('camcorder line of sight with slack: a target ON a surface counts, a target BEHIND a wall does not', () => {
+  it('a mark on room 104\'s side of the corridor wall: filmed from the room (on the surface, 0.02 m inside it too); from the corridor 0.22 m of wall in the way: not filmed; planted old rule: filmed through the wall; interactions keep the plain slack rule', () => {
+    const { collision } = fixtureLevel();
+    // the corridor/room 104 wall: z 7.4..7.6 (two 0.1 m half-walls on the line z = 7.5)
+    const onRoomFace = { x: 15, y: 1.5, z: 7.62 };
+    const embedded = { x: 15, y: 1.5, z: 7.58 };
+    const fromRoom = { x: 15, y: 1.62, z: 9.2 };
+    const fromCorridor = { x: 15, y: 1.62, z: 6.1 };
+    const old = (from: Vec3, to: Vec3, slack: number) => {
+      const d = Math.hypot(to.x - from.x, to.y - from.y, to.z - from.z);
+      if (collision.lineOfSight(from, to)) return true;
+      const hit = collision.raycast(from, { x: (to.x - from.x) / d, y: (to.y - from.y) / d, z: (to.z - from.z) / d }, d);
+      return !hit || hit.dist >= d - slack;
+    };
+    const pose = (eye: Vec3, at: Vec3) => ({ eye, yaw: Math.atan2(-(at.x - eye.x), -(at.z - eye.z)), pitch: 0 });
+    const rows = {
+      room_face: losSlack(collision, fromRoom, onRoomFace, CAMCORDER.losSlackM, true),
+      room_embedded: losSlack(collision, fromRoom, embedded, CAMCORDER.losSlackM, true),
+      corridor_cam: losSlack(collision, fromCorridor, onRoomFace, CAMCORDER.losSlackM, true),
+      corridor_camView: camView(pose(fromCorridor, onRoomFace), onRoomFace, collision).inView,
+      room_camView: camView(pose(fromRoom, onRoomFace), onRoomFace, collision).inView,
+      corridor_use_plain_rule: losSlack(collision, fromCorridor, onRoomFace, RULES.interactLosSlackM),
+      planted_corridor_cam: old(fromCorridor, onRoomFace, CAMCORDER.losSlackM),
+    };
+    log(`slack LOS: ${JSON.stringify(rows)}`);
+    expect(rows.room_face).toBe(true);
+    expect(rows.room_embedded).toBe(true);
+    expect(rows.room_camView).toBe(true);
+    expect(rows.corridor_cam).toBe(false);
+    expect(rows.corridor_camView).toBe(false);
+    expect(rows.planted_corridor_cam).toBe(true); // the old rule filmed through 0.22 m of wall
+    expect(rows.corridor_use_plain_rule).toBe(true); // interactions: the wave-1 slack rule (open issue in the report)
+  });
+});
+
 // ───────────────────────────── Sim.test ─────────────────────────────
 
 describe('Sim.test (queued into the next step; events drain normally)', () => {
@@ -351,13 +405,20 @@ describe('determinism (same seed + same intents -> the same event log)', () => {
 
 describe('M6 finale (checkout)', () => {
   it('floor finale: the room 214 key to the reception bell -> finale_complete; the monster stops, every light comes on, round over (bot, 10 seeds, monster off)', () => {
-    let done = 0;
+    let done = 0, exitOpened = 0;
+    const openings = (L: ReturnType<typeof runRound>['log']) => {
+      let prev = false, n = 0;
+      for (const e of L) if (e.ev.e === 'objective') { if (e.ev.objective.exit.open && !prev) n++; prev = e.ev.objective.exit.open; }
+      return n;
+    };
     for (let seed = 1; seed <= 10; seed++) {
       const s = mk({ seed, players: 1, floor: 'finale', fixture: { exit: 'checkout' }, flags: { monsterDisabled: true } });
       expect(s.objective.state.exit.kind).toBe('checkout');
       const { log: L } = runRound(s, { p1: new FuseBot() });
       const r = s.result!;
       if (r.outcome === 'finale_complete' && r.finale === true) done++;
+      // the client plays 'exit open' (sound + toast) on exit.open false -> true: never in the true ending
+      exitOpened += openings(L);
       if (seed === 1) {
         const end = L.findIndex((e) => e.ev.e === 'roundEnd');
         const lightsOn = L.filter((e) => e.ev.e === 'light' && e.ev.light.mode === 'on');
@@ -367,11 +428,46 @@ describe('M6 finale (checkout)', () => {
         expect(s.snapshot().monsters.every((m) => m.pose === 'still')).toBe(true);
         expect(s.phase).toBe('ended');
         expect(s.points.p1.finale).toBe(SCORING.finaleComplete);
-        expect(objectiveText(s.objective.state, 'clerk').exit.key in strings || s.objective.state.exit.open).toBe(true);
+        const doneKey = objectiveText(s.objective.state, 'clerk').exit.key;
+        expect(doneKey).toBe('obj.exit.checkout.done'); // never 'the exit is open, get out' in the true ending
+        expect(typeof (strings as Record<string, string>)[doneKey]).toBe('string');
       }
     }
-    log(`finale completed ${done}/10 (monster off)`);
+    // the detector works: a fuses round opens its exit once
+    const f = mk({ seed: 1, players: 1, fixture: { exit: 'fuses' }, flags: { monsterDisabled: true } });
+    const fuseOpenings = openings(runRound(f, { p1: new FuseBot() }, { stopWhen: (q) => q.objective.state.exit.open }).log);
+    log(`finale completed ${done}/10 (monster off); exit.open false->true in the finale rounds ${exitOpened} | a fuses round: ${fuseOpenings}`);
     expect(done).toBe(10);
+    expect(exitOpened).toBe(0);
+    expect(fuseOpenings).toBe(1);
+  });
+
+  it('the key taken during the arrival ends the arrival there: play phase at once, the Clerk awake and relentless (no free finale while it sleeps); planted (no relentlessAfterPickup): still asleep', () => {
+    const run = (planted: boolean) => {
+      const s = mk({ seed: 1, players: 1, floor: 'finale', fixture: { exit: 'checkout' } });
+      if (planted) s.objective.relentlessAfterPickup = false;
+      let pickT = null as number | null, phaseAtPick = '', aiAfter = '', relentless = false, relentlessEarly = false, done = false;
+      runRound(s, { p1: new FuseBot() }, {
+        maxSeconds: 40,
+        onTick: (q, evs) => {
+          if (pickT === null && evs.some((e) => e.e === 'item' && e.item.kind === 'room_key' && e.item.heldBy)) { pickT = q.time; phaseAtPick = q.phase; }
+          if (pickT !== null && !aiAfter && q.time >= pickT + 1) { aiAfter = q.monsters[0].ai; relentlessEarly = q.debug().finale.relentless; }
+          if (pickT !== null && q.time >= pickT + s.objective.relentlessDelayS + 0.1) { relentless = q.debug().finale.relentless; done = true; }
+        },
+        stopWhen: () => done,
+      });
+      return { pickT, phaseAtPick, aiAfter, relentless, relentlessEarly };
+    };
+    const real = run(false), planted = run(true);
+    log(`finale key taken at ${real.pickT?.toFixed(2)} s (arrival ${TUNING.round.arrivalSeconds} s): phase then ${real.phaseAtPick}, Clerk 1 s later ${real.aiAfter}, relentless after 1 s ${real.relentlessEarly}, after the ${EXIT_CFG.checkout.relentlessDelayS} s head start ${real.relentless} | planted: phase ${planted.phaseAtPick}, Clerk ${planted.aiAfter}`);
+    expect(real.pickT).not.toBeNull();
+    expect(real.pickT!).toBeLessThan(TUNING.round.arrivalSeconds);
+    expect(real.phaseAtPick).toBe('play');
+    expect(real.aiAfter).not.toBe('dormant');
+    expect(real.relentlessEarly).toBe((EXIT_CFG.checkout.relentlessDelayS ?? 0) <= 1);
+    expect(real.relentless).toBe(true);
+    expect(planted.phaseAtPick).toBe('arrival');
+    expect(planted.aiAfter).toBe('dormant');
   });
 
   it('with the Clerk: picking up the key makes it relentless; completion rate of a plain bot reported (20 seeds)', () => {

@@ -41,7 +41,7 @@ export interface RosterEntry {
 
 export interface LobbyState {
   code: string; // display code (Greek capitals), e.g. 'KRV-482' rendered with Greek letters
-  players: Array<RosterEntry & { ready: boolean; connected: boolean }>;
+  players: Array<RosterEntry & { ready: boolean; connected: boolean; inRound?: boolean }>;
   mode: GameMode;
   floor: FloorId;
   monster: MonsterKind;
@@ -117,7 +117,7 @@ export interface MonsterSnap {
   /** Body variant (mannequin pose index, etc.). */
   variant?: number;
   /** Mimic: the monster wears a survivor's look (outfit id, and the name it pretends to have). */
-  disguise?: { outfit: string; name: string } | null;
+  disguise?: { outfit: string; name: string; of?: PlayerId } | null;
 }
 
 /** Unreliable, ~15 Hz. Only things that move every tick. Discrete state changes travel as GameEvents. */
@@ -181,6 +181,8 @@ export interface ClipRef {
   t0: number;
   t1: number;
   score: number;
+  /** Points this clip earned (sim/clips.ts clipPoints); the debrief shows it, never recomputes it. */
+  points?: number;
   tags: string[]; // 'monster_close', 'anomaly:<id>', 'objective', 'catch' ...
 }
 
@@ -223,6 +225,8 @@ export interface RoundResult {
   clips: ClipRef[]; // top clips, best first
   monsterWon: boolean; // hunt mode
   reel?: ReelData; // M4: replay frames for the top clips
+  /** Host clock (session.serverTime seconds) at which every client starts the highlight reel, so the group watches together. */
+  reelStartAt?: number;
   finale?: boolean; // M6: the true-ending round was completed
 }
 

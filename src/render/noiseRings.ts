@@ -109,7 +109,9 @@ export class NoiseRings {
   private readonly uTime: THREE.IUniform<number>;
   private next = 0;
   private time = 0;
-  private readonly tmpColor = new THREE.Color();
+  /** render.json noiseRings.colors parsed once (Color.set(string) allocates: not per noise) */
+  private readonly colors = new Map<string, THREE.Color>();
+  private readonly defaultColor: THREE.Color;
 
   constructor(opts: NoiseRingsOptions = {}) {
     this.capacity = Math.max(1, Math.floor(opts.capacity ?? R.max));
@@ -150,6 +152,8 @@ export class NoiseRings {
     mesh.visible = false;
     this.mesh = mesh;
     this.births = new Float64Array(this.capacity).fill(-Infinity);
+    for (const [k, v] of Object.entries(R.colors as Record<string, string>)) this.colors.set(k, new THREE.Color(v));
+    this.defaultColor = this.colors.get('default') ?? new THREE.Color(1, 1, 1);
   }
 
   /** Clock (seconds). Pass the same clock to every update() (game time or an internal accumulation, see update). */
@@ -164,14 +168,13 @@ export class NoiseRings {
     this.next = (this.next + 1) % this.capacity;
     const ringR = Math.min(Math.max(radius, 0) * R.radiusScale, R.maxRadiusM);
     const strength = Math.min(1, Math.max(R.minStrength, radius / R.loudRadiusM));
-    const colors = R.colors as Record<string, string>;
-    this.tmpColor.set(colors[kind ?? ''] ?? colors.default);
+    const c = (kind !== undefined ? this.colors.get(kind) : undefined) ?? this.defaultColor;
     this.births[i] = this.time;
     for (let part = 0; part < 2; part++) {
       const k = i * 2 + part;
       this.center.setXYZ(k, pos.x, pos.y, pos.z);
       this.params.setXYZW(k, this.time, ringR, strength, part);
-      this.color.setXYZ(k, this.tmpColor.r, this.tmpColor.g, this.tmpColor.b);
+      this.color.setXYZ(k, c.r, c.g, c.b);
     }
     // ADD this slot's range: three uploads every range queued since the last render, then clears them
     this.centerUp.queueItems(i * 2, 2);

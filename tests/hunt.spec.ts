@@ -5,10 +5,12 @@
 // One survivor = solo rules in the Sim: the grab ends the round, the monster wins.
 import { expect, test } from '@playwright/test';
 import { readFileSync } from 'node:fs';
-import { collect, es, sleep, waitReady } from './helpers';
+import { collect, es, meanDiff, shot, sleep, waitReady } from './helpers';
 
 const monsters = JSON.parse(readFileSync('src/config/monsters.json', 'utf8')) as Record<string, { height: number; count: number; hunt: { abilities: string[] } }>;
-const client = JSON.parse(readFileSync('src/config/client.json', 'utf8')) as { hunter: { eyeBelowTopM: number } };
+const client = JSON.parse(readFileSync('src/config/client.json', 'utf8')) as {
+  hunter: { eyeBelowTopM: number }; abilitySounds: Record<string, string>; abilityReplacedSounds: Record<string, string>;
+};
 const hunt = JSON.parse(readFileSync('src/config/hunt.json', 'utf8')) as { abilities: Record<string, { cooldownS: number }> };
 
 const Q = 'net=local&quality=low&seed=777';
@@ -65,6 +67,17 @@ test('hunt: hunter eye, rings on the hunter only, abilities cool down, the grab'
 
   // ── abilities fire once the round is in play, and cool down (lunge: always possible; bell: the lobby has one)
   await hunter.waitForFunction(() => (window as unknown as { __ES: { state(): { phase: string } } }).__ES.state().phase === 'play', null, { timeout: 40_000, polling: 250 });
+  // every sound each page plays from here on (ids and where), to check the abilities' world sounds
+  for (const p of [hunter, surv]) {
+    await p.evaluate(() => {
+      const w = window as unknown as { __played: Array<{ id: string; pos: unknown }>; __app: { audio: { play(id: string, o?: { pos?: unknown }): unknown } } };
+      w.__played = [];
+      const a = w.__app.audio;
+      const orig = a.play.bind(a);
+      a.play = (id: string, o?: { pos?: unknown }) => { w.__played.push({ id, pos: o?.pos ?? null }); return orig(id, o); };
+    });
+  }
+  const played = async (p: typeof hunter): Promise<string[]> => p.evaluate(() => (window as unknown as { __played: Array<{ id: string }> }).__played.map((x) => x.id));
   const keys = monsters.clerk.hunt.abilities.slice(0, 4);
   const fire = async (id: string) => {
     const k = `Digit${keys.indexOf(id) + 1}`;
@@ -80,11 +93,59 @@ test('hunt: hunter eye, rings on the hunter only, abilities cool down, the grab'
   const bell = (await fire('bell')).find((a) => a.id === 'bell')!;
   note('bell', `left ${bell.left} s after firing (cooldown ${hunt.abilities.bell.cooldownS} s)`);
   expect(bell.left).toBeGreaterThan(0);
+  // the abilities' world sounds (client.json abilitySounds), on both pages; the bell scare's plain ring is replaced
+  // by the hunt bell, never both (abilityReplacedSounds)
+  await sleep(300);
+  const hp = await played(hunter), sp = await played(surv);
+  const snd = client.abilitySounds;
+  note('sounds', `hunter: ${JSON.stringify(hp)} | survivor: ${JSON.stringify(sp)}`);
+  for (const list of [hp, sp]) {
+    expect(list).toContain(snd.lunge);
+    expect(list).toContain(snd.bell);
+    expect(list).not.toContain(client.abilityReplacedSounds.bell);
+  }
   await hunter.screenshot({ path: info.outputPath('hunter-hud-cooling.png') });
   await sleep((hunt.abilities.lunge.cooldownS + 0.5) * 1000);
   const after = ((await es(hunter, 'ES.hunter().abilities')) as Array<{ id: string; left: number }>).find((a) => a.id === 'lunge')!;
   note('lunge after cooldown', `left ${after.left} s`);
   expect(after.left).toBe(0);
+
+  // ── the survivors' flashlights are seen by the hunter: from 3-5 m the survivor lights the floor between them; the
+  //    hunter's frame with that beam on vs off (survivor presses F), against two frames with it off (noise floor)
+  const view = await es(hunter, `(() => {
+    const sim = ES.sim(); const p = [...sim.players.values()].find((q) => q.id === 'p2');
+    for (const d of [4, 3.5, 4.5, 3, 5]) for (let k = 0; k < 16; k++) {
+      const a = k * Math.PI / 8; const q = { x: p.pos.x + Math.cos(a) * d, y: 0, z: p.pos.z + Math.sin(a) * d };
+      if (!sim.nav.isWalkable(q) || sim.collision.overlapsCapsule(q, 0.35, 2.05)) continue;
+      if (!sim.collision.lineOfSight({ ...q, y: 1.9 }, { x: p.pos.x, y: 0.3, z: p.pos.z })) continue;
+      return { at: q, surv: p.pos };
+    }
+    return null;
+  })()`);
+  note('beam spot', JSON.stringify(view));
+  expect(view).not.toBeNull();
+  expect(await es(hunter, `ES.debugMove(${view.at.x}, ${view.at.z})`)).toBe(true);
+  const mid = { x: (view.at.x + view.surv.x) / 2, z: (view.at.z + view.surv.z) / 2 };
+  await sleep(400);
+  await es(hunter, `(() => { const e = ES.hunter().eye; const dx = ${mid.x} - e.x, dz = ${mid.z} - e.z; ES.setLook(Math.atan2(-dx, -dz), Math.atan2(-e.y, Math.hypot(dx, dz))); })()`);
+  await es(surv, `(() => { const e = ES.state().eye; const dx = ${mid.x} - e.x, dz = ${mid.z} - e.z; ES.setLook(Math.atan2(-dx, -dz), Math.atan2(-e.y, Math.hypot(dx, dz))); })()`);
+  expect(await es(surv, 'ES.state().flashOn')).toBe(true);
+  await sleep(800);
+  const on1 = await shot(hunter);
+  await hunter.screenshot({ path: info.outputPath('hunter-sees-beam.png') });
+  await surv.keyboard.press('KeyF');
+  await sleep(800);
+  const off1 = await shot(hunter);
+  await hunter.screenshot({ path: info.outputPath('hunter-beam-off.png') });
+  await sleep(300);
+  const off2 = await shot(hunter);
+  await surv.keyboard.press('KeyF');
+  await sleep(800);
+  const on2 = await shot(hunter);
+  const beam = Math.min(meanDiff(on1, off1), meanDiff(on2, off2));
+  const beamNoise = meanDiff(off1, off2);
+  note('survivor beam on the hunter', `on/off diff ${beam.toFixed(2)} (pairs ${meanDiff(on1, off1).toFixed(2)}, ${meanDiff(on2, off2).toFixed(2)}), noise floor ${beamNoise.toFixed(2)}`);
+  expect(beam - beamNoise, 'the survivor\'s flashlight is not seen in the hunter\'s view').toBeGreaterThan(1);
 
   // ── the grab: the monster body on a walkable spot next to the survivor (host nav + collision, as the Sim sees it),
   //    facing the chest, one real left click
@@ -210,6 +271,173 @@ test('hunt (mannequins): swap changes body, a watched body is frozen and the HUD
   note('unwatched', `observed ${h3.observed} pose ${h3.pose}; HUD line visible ${await line.isVisible()}`);
   expect(h3.observed).toBe(false);
   expect(await line.isVisible()).toBe(false);
+
+  const errors = logs.flatMap((l) => l.errors);
+  note('console errors', String(errors.length));
+  for (const e of errors) console.log('  ' + e);
+  expect(errors).toEqual([]);
+});
+
+// The Sim holds the monster body for the whole arrival phase: the hunter's predicted body must stay on the host's
+// (no walking off and snapping back), the prompt line says why and how long, abilities are refused locally (nothing
+// sent). The opposite case: once the round is in play, the same W moves the body. Then E (a real key): the hunter
+// opens a closed door it faces (the host's door state flips), and opens the hide spot a survivor hides in: the
+// survivor is caught (simcore hunterUse). One survivor = solo rules: that catch ends the round.
+test('hunt: held during arrival; E opens a door and a hide spot', async ({ context }, info) => {
+  test.setTimeout(420_000);
+  const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[hunt-use] ${type}: ${description}`); };
+  const hunter = await context.newPage();
+  const logs = [collect(hunter, 'hunter ')];
+  await hunter.goto(`/?${Q}&autostart=host&players=2&name=Hunter&mode=hunt&hunter=p1&monster=clerk`);
+  await hunter.waitForFunction(() => !!(window as unknown as { __ES?: { joinCode(): string | null } }).__ES?.joinCode(), null, { timeout: 30_000 });
+  const code = await es<string>(hunter, 'ES.joinCode()');
+  const surv = await context.newPage();
+  logs.push(collect(surv, 'survivor '));
+  await surv.goto(`/?${Q}&autostart=join&code=${code}&name=Maria`);
+  await waitReady(hunter);
+  await waitReady(surv);
+  await hunter.bringToFront();
+  await hunter.waitForFunction(() => !!(window as unknown as { __ES: { hunter(): { controlled: string | null } | null } }).__ES.hunter()?.controlled, null, { timeout: 20_000 });
+
+  // ── arrival: W held, the predicted body vs the host's body, sampled
+  const a0 = await es(hunter, 'ES.hunter()');
+  note('arrival start', `phase ${a0.phase} at sim ${a0.simTime?.toFixed(2)} s, body ${JSON.stringify(a0.pos)} host ${JSON.stringify(a0.hostPos)}, reconciles ${a0.reconciles}`);
+  expect(a0.phase, 'the round left arrival before the test could look at it').toBe('arrival');
+  const prompt = hunter.locator('.es-prompt');
+  const waitText = await prompt.innerText().catch(() => '');
+  note('arrival prompt', JSON.stringify(waitText));
+  expect(await prompt.isVisible()).toBe(true);
+  expect(waitText).toMatch(/\d:\d\d/);
+  await hunter.screenshot({ path: info.outputPath('hunter-arrival.png') });
+  let gapMax = 0, moved = 0;
+  await hunter.keyboard.down('KeyW');
+  for (let i = 0; i < 10; i++) {
+    await sleep(250);
+    const h = await es(hunter, 'ES.hunter()');
+    gapMax = Math.max(gapMax, Math.hypot(h.pos.x - h.hostPos.x, h.pos.z - h.hostPos.z));
+    moved = Math.max(moved, Math.hypot(h.pos.x - a0.pos.x, h.pos.z - a0.pos.z));
+  }
+  await hunter.keyboard.up('KeyW');
+  for (const k of ['Digit1', 'Digit2']) { await hunter.keyboard.down(k); await sleep(80); await hunter.keyboard.up(k); }
+  await sleep(300);
+  const a1 = await es(hunter, 'ES.hunter()');
+  note('arrival, W held 2.5 s', `phase ${a1.phase}; predicted body moved ${moved.toFixed(3)} m, gap to the host body max ${gapMax.toFixed(3)} m, reconciles ${a0.reconciles} -> ${a1.reconciles}; keys 1-2: abilities sent ${a0.abilitiesSent} -> ${a1.abilitiesSent}, refused locally ${a1.heldDenied}`);
+  expect(a1.phase).toBe('arrival');
+  expect(moved).toBeLessThan(0.05);
+  expect(gapMax).toBeLessThan(0.05);
+  expect(a1.reconciles).toBe(a0.reconciles);
+  expect(a1.abilitiesSent).toBe(a0.abilitiesSent);
+  expect(a1.heldDenied).toBeGreaterThanOrEqual(2);
+
+  // ── the opposite: in play, the same W moves the body (and the prompt no longer says "wait")
+  await hunter.waitForFunction(() => (window as unknown as { __ES: { state(): { phase: string } } }).__ES.state().phase === 'play', null, { timeout: 40_000, polling: 250 });
+  await sleep(300);
+  const p0 = await es(hunter, 'ES.hunter()');
+  await hunter.keyboard.down('KeyW');
+  await sleep(1000);
+  await hunter.keyboard.up('KeyW');
+  await sleep(500);
+  const p1 = await es(hunter, 'ES.hunter()');
+  const playMoved = Math.hypot(p1.hostPos.x - p0.hostPos.x, p1.hostPos.z - p0.hostPos.z);
+  note('play, W held 1 s', `host body moved ${playMoved.toFixed(3)} m`);
+  expect(playMoved).toBeGreaterThan(0.5);
+
+  // ── a closed, unlocked door: the hunter 1.1 m in front of it, facing its middle, one real E
+  const door = await es(hunter, `(() => {
+    const sim = ES.sim(); const L = window.__app.game.currentRound.layout;
+    for (const d of L.doors) {
+      const rt = sim.doorById.get(d.id); if (!rt || rt.open || rt.locked || d.kind === 'exit' || d.kind === 'elevator') continue;
+      for (const s of [1, -1]) {
+        const q = { x: d.pos.x - Math.sin(d.yaw) * 1.1 * s, y: 0, z: d.pos.z - Math.cos(d.yaw) * 1.1 * s };
+        if (!sim.nav.isWalkable(q) || sim.collision.overlapsCapsule(q, 0.35, 2.05)) continue;
+        return { id: d.id, at: q, pos: d.pos };
+      }
+    }
+    return null;
+  })()`);
+  note('door', JSON.stringify(door));
+  expect(door).not.toBeNull();
+  expect(await es(hunter, `ES.debugMove(${door.at.x}, ${door.at.z})`)).toBe(true);
+  await sleep(400);
+  await es(hunter, `(() => { const e = ES.hunter().eye; const dx = ${door.pos.x} - e.x, dy = 1.0 - e.y, dz = ${door.pos.z} - e.z; ES.setLook(Math.atan2(-dx, -dz), Math.atan2(dy, Math.hypot(dx, dz))); })()`);
+  await sleep(400);
+  const d0 = await es(hunter, `({ target: ES.hunter().useTarget, prompt: document.querySelector('.es-prompt')?.innerText ?? '', open: ES.sim().doorById.get('${door.id}').open, uses: ES.hunter().uses })`);
+  note('facing the door', JSON.stringify(d0));
+  await hunter.screenshot({ path: info.outputPath('hunter-door-prompt.png') });
+  expect(d0.target?.id).toBe(door.id);
+  expect(d0.open).toBe(false);
+  await hunter.keyboard.press('KeyE');
+  await sleep(600);
+  const d1 = await es(hunter, `({ open: ES.sim().doorById.get('${door.id}').open, uses: ES.hunter().uses, client: window.__app.game.currentRound.model.doors.get('${door.id}')?.open })`);
+  note('after E', `host door open ${d1.open}, client model open ${d1.client}, uses sent ${d0.uses} -> ${d1.uses}`);
+  await hunter.screenshot({ path: info.outputPath('hunter-door-opened.png') });
+  expect(d1.uses).toBe(d0.uses + 1);
+  expect(d1.open, 'E did not open the door on the host').toBe(true);
+
+  // ── a hide spot with the survivor inside: the survivor hides (the host's body put at the spot's exit, a 'use'),
+  //    then the hunter stands at the exit, faces the spot, one real E
+  const spot = await es(hunter, `(() => {
+    const sim = ES.sim(); const g = window.__app.game; const L = g.currentRound.layout;
+    const inter = new Map(g.currentRound.view.interactables().map((i) => [i.id, i]));
+    for (const h of L.hideSpots) {
+      const ip = inter.get(h.id); if (!ip) continue;
+      if (!sim.nav.isWalkable(h.exit) || sim.collision.overlapsCapsule(h.exit, 0.35, 2.05)) continue;
+      return { id: h.id, kind: h.kind, exit: h.exit, aim: ip.pos };
+    }
+    return null;
+  })()`);
+  note('hide spot', JSON.stringify(spot));
+  expect(spot).not.toBeNull();
+  // intents already in flight from the old position can pull the host body back a little: put it there until it stays
+  let hostAt = Infinity;
+  for (let k = 0; k < 4 && hostAt > 0.1; k++) {
+    await es(hunter, `(() => { const p = ES.sim().players.get('p2'); p.pos = { x: ${spot.exit.x}, y: 0, z: ${spot.exit.z} }; })()`);
+    await es(surv, `ES.teleport(${spot.exit.x}, ${spot.exit.z})`);
+    await sleep(700);
+    const hp = await es(hunter, "ES.sim().players.get('p2').pos");
+    hostAt = Math.hypot(hp.x - spot.exit.x, hp.z - spot.exit.z);
+  }
+  note('survivor at the exit', `host body ${hostAt.toFixed(3)} m from the spot's exit`);
+  let hiddenOk = false;
+  for (let k = 0; k < 3 && !hiddenOk; k++) {
+    await es(surv, `ES.action({ a: 'use', id: '${spot.id}' })`);
+    hiddenOk = await surv.waitForFunction((id) => (window as unknown as { __ES: { state(): { hiddenIn: string | null } } }).__ES.state().hiddenIn === id, spot.id, { timeout: 4_000 }).then(() => true, () => false);
+  }
+  if (!hiddenOk) note('survivor did not hide', JSON.stringify(await es(hunter, "(() => { const p = ES.sim().players.get('p2'); return { pos: p.pos, life: p.life, hiddenIn: p.hiddenIn }; })()")));
+  expect(hiddenOk, 'the survivor could not hide (test setup)').toBe(true);
+  note('survivor', `hidden in ${await es(surv, 'ES.state().hiddenIn')} (host ${await es(hunter, "ES.sim().players.get('p2').hiddenIn")})`);
+  // the hunter's own intents in flight from the door can pull the host body back: put it there until it stays
+  let bodyAt = Infinity;
+  for (let k = 0; k < 4 && bodyAt > 0.1; k++) {
+    expect(await es(hunter, `ES.debugMove(${spot.exit.x}, ${spot.exit.z})`)).toBe(true);
+    await sleep(700);
+    const hp = (await es(hunter, 'ES.hunter()')).hostPos;
+    bodyAt = Math.hypot(hp.x - spot.exit.x, hp.z - spot.exit.z);
+  }
+  note('hunter at the exit', `host body ${bodyAt.toFixed(3)} m from the spot's exit`);
+  await es(hunter, `(() => { const e = ES.hunter().eye; const dx = ${spot.aim.x} - e.x, dy = ${spot.aim.y} - e.y, dz = ${spot.aim.z} - e.z; ES.setLook(Math.atan2(-dx, -dz), Math.atan2(dy, Math.hypot(dx, dz))); })()`);
+  await sleep(400);
+  const s0 = await es(hunter, `({ target: ES.hunter().useTarget, prompt: document.querySelector('.es-prompt')?.innerText ?? '', uses: ES.hunter().uses, grabLeft: ES.hunter().abilities[0].left })`);
+  note('facing the hide spot', JSON.stringify(s0));
+  await hunter.screenshot({ path: info.outputPath('hunter-hide-prompt.png') });
+  expect(s0.target?.id).toBe(spot.id);
+  await hunter.keyboard.press('KeyE');
+  await surv.bringToFront();
+  const caught = await surv.waitForFunction(() => {
+    const e = (window as unknown as { __ES: { state(): { catchT: number; life: string; hiddenIn: string | null } | null; result(): unknown } }).__ES;
+    const s = e.state();
+    return !!e.result() || (!!s && (s.catchT >= 0 || s.life !== 'alive'));
+  }, null, { timeout: 15_000, polling: 100 }).then(() => true, () => false);
+  const after = await es(surv, '({ life: ES.state()?.life ?? null, catchT: ES.state()?.catchT ?? null, hiddenIn: ES.state()?.hiddenIn ?? null, result: ES.result() ? ES.result().outcome : null })');
+  note('after E at the hide spot', `${JSON.stringify(after)}; hunter uses ${s0.uses} -> ${await es(hunter, 'ES.hunter()?.uses ?? null').catch(() => 'n/a')}`);
+  if (!caught) {
+    note('host on failure', JSON.stringify(await es(hunter, `(() => { const sim = ES.sim(); const m = sim.monsters.find((q) => q.controlledBy === 'p1'); const h = sim.hideById.get('${spot.id}');
+      return { phase: sim.phase, body: m?.pos, toExit: m ? Math.hypot(m.pos.x - ${spot.exit.x}, m.pos.z - ${spot.exit.z}) : null, occupant: h?.occupant, grabReadyAt: sim.hunt?.readyAt?.grab ?? null, time: sim.time,
+        p2: (() => { const p = sim.players.get('p2'); return { life: p.life, hiddenIn: p.hiddenIn }; })(),
+        // events the Sim emitted that the host session never drained (read last: this takes them out of the Sim)
+        stranded: sim.drainEvents().map((x) => x.ev.e) }; })()`).catch((e) => String(e))));
+  }
+  expect(caught, 'E at the occupied hide spot did not catch the survivor').toBe(true);
 
   const errors = logs.flatMap((l) => l.errors);
   note('console errors', String(errors.length));

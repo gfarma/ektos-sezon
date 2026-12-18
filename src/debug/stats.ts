@@ -11,6 +11,8 @@ export interface FrameStats {
   meanMs: number;
   p95Ms: number;
   maxMs: number;
+  /** frames longer than client.json debug.hitchMs (two 60 Hz intervals): stalls, counted apart from the mean */
+  hitches: number;
   /** time spent in GameClient.frame() (JS + draw submission; the GPU part is in meanMs) */
   cpuMeanMs: number;
   cpuP95Ms: number;
@@ -51,6 +53,7 @@ export class FrameStatsLog {
       meanMs: mean,
       p95Ms: p95,
       maxMs: ms[ms.length - 1],
+      hitches: ms.filter((x) => x > CLIENT.debug.hitchMs).length,
       cpuMeanMs: avg((s) => s.cpuMs),
       cpuP95Ms: cpu[Math.min(cpu.length - 1, Math.floor(cpu.length * 0.95))],
       fps: 1000 / mean,

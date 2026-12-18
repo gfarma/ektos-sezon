@@ -1,16 +1,18 @@
 // Ambience (docs/API.md): per-floor procedural beds (rain on windows, sea, wind, boiler rumble, fluorescent hum, pool
 // lapping, ventilation, a far TV, wind howling at windows, a clock), random positional building events (creaks, ticks,
-// drips, pipe knocks, plops, a faint piano note), distant thunder, non-positional bank loops (the finale music box), a
+// drips, pipe knocks, plops, a faint piano note), distant thunder, non-positional bank loops, phrases (long positional
+// one-shots with silence between them: the finale's music box, somewhere in the hotel, each pass from another place), a
 // tension drone, camcorder tape hiss, a heartbeat at high tension, fluorescent buzz loops at fixtures, a room reverb per
-// floor, and hush(): everything near silent before a strike (silence as warning).
-// Which beds/events/loops/reverb a floor has is data: src/config/audio.json `ambience.floors`. All numbers live there.
+// floor, and hush(): everything near silent before a strike (silence as warning). playEndingMusic(): the music box for
+// the true ending's screens, after the round's ambience has stopped.
+// Which beds/events/loops/phrases/reverb a floor has is data: src/config/audio.json `ambience.floors`. All numbers live there.
 
 import bankJson from '../config/audio.json';
 import type { FloorId, RoundPhase, Vec3 } from '../sim/types';
 import { Rng, hashString, freshSeed } from '../core/rng';
 import type { AudioEngine, SoundHandle } from './audio';
 import type { BusId } from './bank';
-import { noiseLoop, renderBed, renderSynth, reverbIR, type SynthParams } from './procedural';
+import { noiseLoop, renderBed, renderSynth, resolveSynthParams, reverbIR, type SynthParams } from './procedural';
 import { rmsOf } from './dsp';
 
 interface FilterCfg { type: BiquadFilterType; hz: number; q?: number }
@@ -20,8 +22,12 @@ interface ModCfg {
   riseFrac?: number; floor?: number; peak?: [number, number];
 }
 interface BedCfg { id: string; gen: string; synth?: string; gain: number; filters: FilterCfg[]; mod: ModCfg; [k: string]: unknown }
-interface FloorAmb { beds: Record<string, number>; events: Record<string, number>; loops: Record<string, number>; drone: number; reverb: string }
+interface FloorAmb { beds: Record<string, number>; events: Record<string, number>; loops: Record<string, number>; phrases?: Record<string, number>; drone: number; reverb: string }
 interface EventCfg { id: string; dist: [number, number]; height: [number, number]; volume: [number, number]; tensionMul: number }
+/** A long one-shot played now and then at a random place around the listener: the first pass firstS after the floor
+ *  starts, the next one gapS after the previous pass has ended (passes never overlap). */
+interface PhraseCfg { id: string; firstS: [number, number]; gapS: [number, number]; dist: [number, number]; height: [number, number]; volume: [number, number] }
+interface EndingCfg { id: string; volume: number; delayS: number; fadeInS: number; fadeOutS: number; reverb: string }
 interface ReverbCfg extends SynthParams { sends: Partial<Record<BusId, number>> }
 interface PhaseCfg { level: number; droneFloor: number; tensionScale: number; eventMul: number }
 type DroneCfg = typeof bankJson.ambience.drone;
@@ -32,7 +38,8 @@ interface AmbConfig {
   startFadeS: number; stopFadeS: number; floorFadeS: number; reverbFadeS: number; loopFadeS: number;
   floors: Record<string, FloorAmb>; zones: Record<string, Record<string, number>>; phases: Record<string, PhaseCfg>;
   beds: Record<string, BedCfg>; drone: DroneCfg; hiss: HissCfg; heartbeat: typeof bankJson.ambience.heartbeat;
-  events: Record<string, EventCfg>; reverbs: Record<string, ReverbCfg>; hush: typeof bankJson.ambience.hush; buzz: typeof bankJson.ambience.buzz;
+  events: Record<string, EventCfg>; phrases: Record<string, PhraseCfg>; ending: EndingCfg;
+  reverbs: Record<string, ReverbCfg>; hush: typeof bankJson.ambience.hush; buzz: typeof bankJson.ambience.buzz;
 }
 const CFG = bankJson.ambience as unknown as AmbConfig;
 const SYNTH_PARAMS = bankJson.synths as unknown as Record<string, SynthParams>;
@@ -42,7 +49,7 @@ const keysOf = (o: object): string[] => Object.keys(o).filter((k) => !k.startsWi
 
 /** Bed names from audio.json plus the fixed layers. `layers` in the constructor enables a subset (probes, sandbox). */
 export type AmbLayer = string;
-export const AMB_LAYERS: readonly AmbLayer[] = [...keysOf(CFG.beds), 'drone', 'hiss', 'events', 'heartbeat', 'loops', 'reverb'];
+export const AMB_LAYERS: readonly AmbLayer[] = [...keysOf(CFG.beds), 'drone', 'hiss', 'events', 'heartbeat', 'loops', 'phrases', 'reverb'];
 const EVENT_KEYS = keysOf(CFG.events);
 
 function glide(p: AudioParam, v: number, now: number, tc: number): void {
@@ -58,8 +65,63 @@ interface Loop { id: string; src: AudioBufferSourceNode; level: GainNode; volume
 
 /** Reverb IRs per preset and sample rate (rendered once per page). */
 const IR_CACHE = new Map<string, AudioBuffer>();
-/** Which Ambience set each engine's reverb: a late stop() of a finished round must not clear the next round's room. */
-const REVERB_OWNER = new WeakMap<AudioEngine, Ambience>();
+/** Who set each engine's reverb (an Ambience, the ending music): a late stop() must not clear the next one's room. */
+const REVERB_OWNER = new WeakMap<AudioEngine, object>();
+
+/** The room impulse response of a reverbs preset (null + a warning when the preset does not exist). */
+function reverbBufferFor(ctx: BaseAudioContext, name: string): AudioBuffer | null {
+  const p = CFG.reverbs[name];
+  if (!p) { console.warn(`[audio] ambience: unknown reverb '${name}'`); return null; }
+  const sr = ctx.sampleRate, key = `${name}@${sr}`;
+  let b = IR_CACHE.get(key);
+  if (!b) {
+    const rng = new Rng(hashString(`reverb:${name}`));
+    const ch = reverbIR(sr, p, () => rng.next());
+    b = ctx.createBuffer(2, ch[0].length, sr);
+    b.copyToChannel(ch[0] as Float32Array<ArrayBuffer>, 0);
+    b.copyToChannel(ch[1] as Float32Array<ArrayBuffer>, 1);
+    IR_CACHE.set(key, b);
+  }
+  return b;
+}
+
+export interface EndingMusic { stop(fadeS?: number): void; readonly playing: boolean }
+
+/**
+ * The true ending's music: the finale music box (audio.json ambience.ending.id, its seamless loop) from its first beat,
+ * fading in after delayS, non-positional on its bus and in the finale's room reverb. It belongs to no Ambience: the
+ * round's ambience is stopped (Ambience.stop) before the ending screen opens. Call stop() when the ending closes
+ * (fades out over ending.fadeOutS unless fadeS is given). Safe to call before the bank has loaded (plays nothing).
+ */
+export function playEndingMusic(engine: AudioEngine): EndingMusic {
+  const c = CFG.ending, ctx = engine.context;
+  const buf = engine.bufferOf(c.id, 0);
+  if (!buf) { console.warn(`[audio] ending: '${c.id}' has no data`); return { stop() { /* nothing plays */ }, playing: false }; }
+  const e = SOUNDS[c.id] ?? {}, bus = e.bus ?? DEFAULTS.bus;
+  const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
+  const gain = ctx.createGain(); gain.gain.value = 0;
+  src.connect(gain); gain.connect(engine.busInput(bus)); gain.connect(engine.reverbInput(bus));
+  const now = ctx.currentTime, t0 = now + c.delayS;
+  gain.gain.setValueAtTime(0, now);
+  gain.gain.setTargetAtTime((e.volume ?? DEFAULTS.volume) * c.volume, t0, c.fadeInS / 3);
+  src.start(t0);
+  const owner = {};
+  const ir = reverbBufferFor(ctx, c.reverb);
+  if (ir) { engine.setReverb(ir, CFG.reverbs[c.reverb].sends, c.fadeInS); REVERB_OWNER.set(engine, owner); }
+  let playing = true;
+  return {
+    get playing() { return playing; },
+    stop(fadeS = c.fadeOutS) {
+      if (!playing) return;
+      playing = false;
+      const t = ctx.currentTime, f = Math.max(1e-3, fadeS);
+      glide(gain.gain, 0, t, f / 3);
+      try { src.stop(t + f * 2); } catch { /* not started */ }
+      if (REVERB_OWNER.get(engine) === owner) { engine.setReverb(null, {}, f); REVERB_OWNER.delete(engine); }
+      src.onended = () => { try { src.disconnect(); gain.disconnect(); } catch { /* ignore */ } };
+    },
+  };
+}
 
 /** Fields each modulation kind needs (checked when a bed is built; a bed with a broken mod plays unmodulated + warns). */
 const MOD_NEEDS: Record<ModCfg['kind'], Array<keyof ModCfg>> = {
@@ -102,6 +164,10 @@ export class Ambience {
   private drone: { lp: BiquadFilterNode; gain: GainNode; oscs: OscillatorNode[]; lfo: OscillatorNode; noise: AudioBufferSourceNode; nodes: AudioNode[] } | null = null;
   private hiss: { src: AudioBufferSourceNode; gain: GainNode; nodes: AudioNode[] } | null = null;
   private readonly nextEvent = new Map<string, number>();
+  /** phrase -> context time of its next pass */
+  private readonly nextPhrase = new Map<string, number>();
+  /** phrase passes still sounding (faded out with the phase, a floor change and stop()) */
+  private readonly phrasing = new Set<SoundHandle>();
   private nextBeat = 0;
   private hushUntil = 0;
   private scheduledUntil = 0;
@@ -148,6 +214,8 @@ export class Ambience {
     for (const o of [this.ambOut, this.musicOut, this.sfxOut, this.ambWet, this.musicWet, this.sfxWet]) glide(o.gain, 0, now, CFG.stopFadeS / 3);
     for (const b of this.buzzes) b.stop(CFG.stopFadeS);
     this.buzzes.clear();
+    this.stopPhrases(CFG.stopFadeS);
+    this.nextPhrase.clear();
     if (this.layers.has('reverb') && REVERB_OWNER.get(this.engine) === this) { this.engine.setReverb(null, {}, CFG.stopFadeS); REVERB_OWNER.delete(this.engine); }
     this.untick?.();
     this.untick = null;
@@ -218,6 +286,7 @@ export class Ambience {
     }
     for (const b of this.beds.values()) this.scheduleMod(b, until);
     if (this.layers.has('events')) this.scheduleEvents(until, now);
+    if (this.layers.has('phrases')) this.schedulePhrases(until, now);
     if (this.layers.has('heartbeat')) this.scheduleHeartbeat(until);
     this.scheduledUntil = Math.max(this.scheduledUntil, until);
     this.reap(now);
@@ -225,18 +294,24 @@ export class Ambience {
 
   /** buzzes = handles still playing; catchUps = stalls longer than the lookahead that schedule() recovered from (missed
    *  items dropped); beds = where each built bed's loop came from (procedural or an override file); levels = target level
-   *  of each live bed (floor x zone x bed gain, before the phase fade); loops = live bank loops; reverb = the engine's room. */
+   *  of each live bed (floor x zone x bed gain, before the phase fade); loops = live bank loops; phrases = seconds until
+   *  each phrase's next pass; phrasing = passes sounding now; reverb = the engine's room. counts also counts phrase passes. */
   debug(): {
     tension: number; counts: Record<string, number>; buzzes: number; running: boolean; hushed: boolean; catchUps: number;
     beds: Record<string, 'synth' | 'override'>; floor: FloorId; levels: Record<string, number>; loops: string[];
+    phrases: Record<string, number>; phrasing: number;
     reverb: { active: boolean; durS: number; sends: Partial<Record<BusId, number>> };
   } {
     this.pruneBuzzes();
+    this.prunePhrases();
     const levels: Record<string, number> = {};
     for (const b of this.beds.values()) levels[b.name] = this.bedLevel(b.name);
+    const phrases: Record<string, number> = {};
+    for (const [k, t] of this.nextPhrase) phrases[k] = t - this.ctx.currentTime;
     return {
       tension: this.tension, counts: { ...this.counts }, buzzes: this.buzzes.size, running: this.running, hushed: this.ctx.currentTime < this.hushUntil,
-      catchUps: this.catchUps, beds: { ...this.bedSource }, floor: this.floorId, levels, loops: [...this.loops.keys()], reverb: this.engine.reverbInfo(),
+      catchUps: this.catchUps, beds: { ...this.bedSource }, floor: this.floorId, levels, loops: [...this.loops.keys()],
+      phrases, phrasing: this.phrasing.size, reverb: this.engine.reverbInfo(),
     };
   }
 
@@ -313,7 +388,7 @@ export class Ambience {
     const ctx = this.ctx, r = () => this.rng.next();
     let x: Float32Array;
     try {
-      x = c.gen === 'synth' ? renderSynth(c.synth ?? '', SYNTH_PARAMS[c.synth ?? ''] ?? {}, ctx.sampleRate, r) : renderBed(c, ctx.sampleRate, r);
+      x = c.gen === 'synth' ? renderSynth(c.synth ?? '', resolveSynthParams(c.synth ?? '', SYNTH_PARAMS), ctx.sampleRate, r) : renderBed(c, ctx.sampleRate, r);
     } catch (e) {
       this.warnOnce(`bed:${name}`, `[audio] ambience: bed '${name}' failed: ${String(e)}`);
       return null;
@@ -349,19 +424,8 @@ export class Ambience {
   }
 
   private reverbBuffer(name: string): AudioBuffer | null {
-    const p = CFG.reverbs[name];
-    if (!p) { this.warnOnce(`reverb:${name}`, `[audio] ambience: unknown reverb '${name}'`); return null; }
-    const sr = this.ctx.sampleRate, key = `${name}@${sr}`;
-    let b = IR_CACHE.get(key);
-    if (!b) {
-      const rng = new Rng(hashString(`reverb:${name}`));
-      const ch = reverbIR(sr, p, () => rng.next());
-      b = this.ctx.createBuffer(2, ch[0].length, sr);
-      b.copyToChannel(ch[0] as Float32Array<ArrayBuffer>, 0);
-      b.copyToChannel(ch[1] as Float32Array<ArrayBuffer>, 1);
-      IR_CACHE.set(key, b);
-    }
-    return b;
+    if (!CFG.reverbs[name]) { this.warnOnce(`reverb:${name}`, `[audio] ambience: unknown reverb '${name}'`); return null; }
+    return reverbBufferFor(this.ctx, name);
   }
 
   private setFloorInner(floor: FloorId, tc: number, fromZero: boolean): void {
@@ -397,9 +461,27 @@ export class Ambience {
       REVERB_OWNER.set(this.engine, this);
     }
     for (const k of EVENT_KEYS) this.nextEvent.set(k, now + this.interval(k));
+    // phrases: a pass of the previous floor fades out with the beds; this floor's first pass comes firstS from now
+    this.stopPhrases(tc * 3);
+    this.nextPhrase.clear();
+    if (this.layers.has('phrases')) {
+      for (const k of keysOf(this.floor.phrases ?? {})) {
+        const c = CFG.phrases[k];
+        if (!((this.floor.phrases?.[k] ?? 0) > 0)) continue;
+        if (!c) { this.warnOnce(`phrase:${k}`, `[audio] ambience: unknown phrase '${k}'`); continue; }
+        this.nextPhrase.set(k, now + lerp(c.firstS[0], c.firstS[1], this.rng.next()));
+      }
+    }
     this.applyLevels(now, tc, fromZero);
     this.applyDrone(now, tc);
   }
+
+  private stopPhrases(fadeS: number): void {
+    for (const h of this.phrasing) h.stop(fadeS);
+    this.phrasing.clear();
+  }
+
+  private prunePhrases(): void { for (const h of this.phrasing) if (!h.playing) this.phrasing.delete(h); }
 
   /** Stop and disconnect beds/loops whose fade-out has finished. */
   private reap(now: number): void {
@@ -440,6 +522,8 @@ export class Ambience {
   private applyLevels(now: number, tc: number, fromZero: boolean): void {
     const lvl = this.running ? this.phase.level : 0;
     for (const o of [this.ambOut, this.musicOut, this.ambWet, this.musicWet]) { if (fromZero) o.gain.setValueAtTime(0, now); glide(o.gain, lvl, now, tc); }
+    // phrase passes play through the engine's buses (positional), not through the outs: a silent phase fades them itself
+    if (lvl <= 0) this.stopPhrases(tc * 3);
     for (const b of this.beds.values()) glide(b.level.gain, this.bedLevel(b.name), now, tc);
     for (const l of this.loops.values()) glide(l.level.gain, l.volume, now, Math.max(tc, CFG.loopFadeS / 3));
   }
@@ -506,6 +590,31 @@ export class Ambience {
         t += this.interval(k);
       }
       this.nextEvent.set(k, t);
+    }
+  }
+
+  /** Phrases: one pass at a time, at a random place around the listener (it stays there while the listener moves). A
+   *  stall or a hush delays a pass, never drops or doubles it; phases without events (lobby, loading, ended) start none. */
+  private schedulePhrases(until: number, now: number): void {
+    if (this.nextPhrase.size === 0) return;
+    this.prunePhrases();
+    const L = this.engine.listenerPos(this.ear);
+    for (const [k, next] of this.nextPhrase) {
+      let t = Math.max(next, now);
+      if (t >= until) continue;
+      if (this.phase.eventMul <= 0) { this.nextPhrase.set(k, until); continue; }
+      if (t < this.hushUntil) { this.nextPhrase.set(k, this.hushUntil); continue; }
+      const c = CFG.phrases[k];
+      const a = this.rng.next() * Math.PI * 2, d = lerp(c.dist[0], c.dist[1], this.rng.next());
+      // never below the floor the listener stands on (y = 0 is the floor of every level)
+      const pos = { x: L.x + Math.cos(a) * d, y: Math.max(0, lerp(c.height[0], c.height[1], this.rng.next())), z: L.z + Math.sin(a) * d };
+      const h = this.engine.play(c.id, { pos, volume: lerp(c.volume[0], c.volume[1], this.rng.next()) * (this.floor.phrases?.[k] ?? 0), when: t });
+      if (h.playing) this.phrasing.add(h);
+      this.counts[k] = (this.counts[k] ?? 0) + 1;
+      let dur = 0;
+      for (const b of this.engine.bufferInfo(c.id)) dur = Math.max(dur, b.duration);
+      t += dur + lerp(c.gapS[0], c.gapS[1], this.rng.next());
+      this.nextPhrase.set(k, t);
     }
   }
 

@@ -4,25 +4,30 @@
 //   random-bot rounds 100 per monster kind on its floors (default 8).
 import { describe, expect, it } from 'vitest';
 import { Rng } from '../core/rng';
-import { REEL, TUNING } from './params';
+import { MIMIC, REEL, TUNING, huntAbilities } from './params';
 import type { ClipRef, FloorId, MonsterKind, PlayerId, RoundOutcome } from './types';
 import { SimCore } from './simcore';
 import { realLevel } from './testing/level';
-import { ObjectiveBot, RandomBot, makeStart, memoryHost, runRound, type Bot } from './testing/bots';
+import { FuseBot, HunterBot, ObjectiveBot, RandomBot, ScriptBot, makeStart, memoryHost, runRound, type Bot } from './testing/bots';
 import { runBaselineRound, summarize, type RoundStats } from './testing/baseline';
-import { FLOOR_POOLS, chooseObjective, exitEligible, objectiveText, shotAllowedFor } from './objective';
+import { EXIT_CFG, FLOOR_POOLS, chooseObjective, exitEligible, filmPoint, findShotTargets, objectiveText, shotAllowedFor } from './objective';
 import { StatueBrain } from './ai/statue';
+import { MimicBrain } from './ai/mimic';
 import { dist2 } from './geom';
 import type { SimLevel } from './state';
 import strings from '../config/strings/objectives.el.json';
 
-const LONG = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env.SIM_LONG === '1';
+const ENV = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
+const LONG = ENV.SIM_LONG === '1';
+/** Optional filters to split the long sweeps over several processes: SIM_FLOORS=lobby,rooms SIM_MONSTERS=clerk */
+const only = <T extends string>(all: T[], v: string | undefined): T[] => (v ? all.filter((x) => v.split(',').includes(x)) : all);
 const log = (...a: unknown[]) => console.log('[real-m5]', ...a);
 const probe = await realLevel('lobby' as FloorId, 1);
 if (!probe.level) console.log(`[real-m5] NOT EXERCISED: real level unavailable (${probe.reason})`);
 const live = probe.level ? describe : describe.skip;
-const FLOORS: FloorId[] = ['lobby', 'rooms', 'basement', 'pool', 'penthouse', 'finale'];
-const MONSTERS: MonsterKind[] = ['clerk', 'mannequins', 'pool_lady', 'guest214'];
+const FLOORS: FloorId[] = only<FloorId>(['lobby', 'rooms', 'basement', 'pool', 'penthouse', 'finale'], ENV.SIM_FLOORS);
+const ALL_MONSTERS: MonsterKind[] = ['clerk', 'mannequins', 'pool_lady', 'guest214'];
+const MONSTERS: MonsterKind[] = only<MonsterKind>(ALL_MONSTERS, ENV.SIM_MONSTERS);
 /** Where each monster is met (a test choice; monsters.json has no floor field). */
 const MONSTER_FLOORS: Record<MonsterKind, FloorId[]> = { clerk: ['lobby', 'finale'], mannequins: ['penthouse', 'lobby'], pool_lady: ['pool'], guest214: ['rooms'] };
 
@@ -41,11 +46,14 @@ live('real level, wave 2 (M3-M6)', () => {
       const exits: Record<string, number> = {};
       const shots: Record<string, Record<string, number>> = {};
       const pool = FLOOR_POOLS[floor]!;
+      const pref = { n: 0, hit: 0 }; // room shots with preferred rooms (rooms floor: 214)
       for (let seed = 1; seed <= N; seed++) {
         const L = await lvl(floor, 7000 + seed);
-        for (const monster of MONSTERS) {
+        for (const monster of ALL_MONSTERS) {
           const o = chooseObjective({ ...L, floor, monster }, new Rng(seed * 31 + monster.length));
           if (monster === 'clerk') exits[o.state.exit.kind] = (exits[o.state.exit.kind] ?? 0) + 1;
+          const prefer = pool.rooms?.[o.state.shot.kind];
+          if (prefer) { pref.n++; if (prefer.includes(String(o.state.shot.params.room))) pref.hit++; }
           (shots[monster] ??= {})[o.state.shot.kind] = (shots[monster][o.state.shot.kind] ?? 0) + 1;
           const poolOk = Object.keys(pool.exits).some((k) => pool.exits[k] > 0 && exitEligible(L.layout, k));
           if ((poolOk && !(pool.exits[o.state.exit.kind] > 0)) || !exitEligible(L.layout, o.state.exit.kind)) bad++;
@@ -55,7 +63,7 @@ live('real level, wave 2 (M3-M6)', () => {
         }
       }
       const L1 = await lvl(floor, 7001);
-      rows.push(`${floor} (panel ${L1.layout.panel.kind}, item kinds ${[...new Set(L1.layout.items.map((i) => i.kind))].sort().join('/')}, room 214 ${L1.layout.rooms.some((r) => r.number === '214')}): exits ${JSON.stringify(exits)}; shots ${Object.keys(shots).map((m) => `${m} ${JSON.stringify(shots[m])}`).join('; ')}`);
+      rows.push(`${floor} (panel ${L1.layout.panel.kind}, item kinds ${[...new Set(L1.layout.items.map((i) => i.kind))].sort().join('/')}, room 214 ${L1.layout.rooms.some((r) => r.number === '214')}, preferred room chosen ${pref.hit}/${pref.n}): exits ${JSON.stringify(exits)}; shots ${Object.keys(shots).map((m) => `${m} ${JSON.stringify(shots[m])}`).join('; ')}`);
     }
     log(`variety on the real generator:\n  ${rows.join('\n  ')}`);
     expect(bad).toBe(0);
@@ -69,7 +77,7 @@ live('real level, wave 2 (M3-M6)', () => {
       let fOk = 0;
       const fails: string[] = [];
       for (let seed = 1; seed <= N; seed++) {
-        const monster = MONSTERS[seed % MONSTERS.length];
+        const monster = ALL_MONSTERS[seed % ALL_MONSTERS.length];
         const L = await lvl(floor, 7100 + seed);
         const flags = monster === 'mannequins' ? { noCatch: true, monsterCount: 1 } : { noCatch: true };
         const s = new SimCore({ start: makeStart({ seed: 7100 + seed, players: 1, monster, floor }), host: memoryHost(), level: L, flags });
@@ -105,6 +113,129 @@ live('real level, wave 2 (M3-M6)', () => {
     }
     log(`random bots per monster (real level):\n  ${lines.join('\n  ')}`);
     expect(exceptions).toBe(0);
+  }, 3_600_000);
+
+  it(`the finale with the Clerk on the real level (${LONG ? 40 : 8} seeds x 1-3 running bots): completion rate; never completed before the play phase`, async () => {
+    const N = LONG ? 40 : 8;
+    let done = 0, n = 0, inArrival = 0;
+    const per: string[] = [];
+    for (const players of [1, 2, 3]) {
+      let d = 0;
+      for (let seed = 1; seed <= N; seed++) {
+        const L = await lvl('finale', 8000 + seed);
+        const s = new SimCore({ start: makeStart({ seed: 8000 + seed, players, monster: 'clerk', floor: 'finale' }), host: memoryHost(), level: L });
+        const bots: Record<PlayerId, Bot> = {};
+        for (let i = 1; i <= players; i++) bots[`p${i}`] = new FuseBot({ gait: 'run' });
+        // the phase the round was in when the bell took the key (the tick before the round ended)
+        let prev: string = s.phase, phaseAtDone = '';
+        runRound(s, bots, { onTick: (q, evs) => { if (!phaseAtDone && evs.some((e) => e.e === 'scare' && e.kind === 'bell_ring' && e.params?.finale)) phaseAtDone = prev; prev = q.phase; } });
+        n++;
+        if (s.result!.finale) { done++; d++; if (phaseAtDone === 'arrival') inArrival++; }
+      }
+      per.push(`${players}p ${d}/${N}`);
+    }
+    log(`finale with the Clerk (running FuseBots, head start ${EXIT_CFG.checkout.relentlessDelayS} s): completed ${done}/${n} (${per.join(', ')}); completed during the arrival ${inArrival}`);
+    expect(inArrival).toBe(0);
+    expect(done).toBeGreaterThan(0);
+  }, 3_600_000);
+
+  it('the Guest in 214 walks with a group of three on the real rooms floor (5 seeds): fraction of time inside followDistM (+-0.5 m) of the group centre once it joined', async () => {
+    const rows: string[] = [];
+    let inBand = 0, after = 0, hunted = 0, joined = 0;
+    for (let seed = 1; seed <= 5; seed++) {
+      const L = await lvl('rooms', 7600 + seed);
+      const s = new SimCore({ start: makeStart({ seed: 7600 + seed, players: 3, monster: 'guest214', floor: 'rooms', outfits: ['raincoat', 'bomber', 'denim'] }), host: memoryHost(), level: L, flags: { directorDisabled: true } });
+      const m = s.monsters[0] as MimicBrain;
+      // the three walk the same patrol tour together (seeded order), a step apart
+      const nodes = L.layout.patrol.map((p) => L.nav.nearestWalkable(p));
+      new Rng(seed).shuffle(nodes);
+      const tour = nodes.slice(0, 8).map((p) => ({ goto: p, tol: 0.8 }));
+      const bots: Record<PlayerId, Bot> = {};
+      for (const id of ['p1', 'p2', 'p3']) bots[id] = new ScriptBot(tour.map((t) => ({ ...t })));
+      const [dMin, dMax] = MIMIC.followDistM as [number, number];
+      let jt = null as number | null, a = 0, b = 0;
+      runRound(s, bots, {
+        maxSeconds: 160,
+        onTick: (q) => {
+          if (q.phase === 'arrival') return;
+          const ps = ['p1', 'p2', 'p3'].map((id) => q.players.get(id)!).filter((p) => p.life === 'alive');
+          if (ps.length < 2) return;
+          const c = { x: ps.reduce((x, p) => x + p.pos.x, 0) / ps.length, y: 0, z: ps.reduce((z, p) => z + p.pos.z, 0) / ps.length };
+          const d = dist2(m.pos, c);
+          const band = d >= dMin - 0.5 && d <= dMax + 0.5;
+          if (jt === null && band) jt = q.time;
+          if (jt !== null) { b++; if (band) a++; }
+          if (m.mode === 'hunt') hunted++;
+        },
+      });
+      if (jt !== null) joined++;
+      inBand += a; after += b;
+      rows.push(`seed ${7600 + seed}: joined ${jt === null ? 'never' : `after ${(jt - TUNING.round.arrivalSeconds).toFixed(1)} s of play`}, in band ${b ? ((100 * a) / b).toFixed(1) : '-'} % of ${b} ticks`);
+    }
+    log(`mimic with a group on the real rooms floor: in band ${((100 * inBand) / Math.max(1, after)).toFixed(1)} % overall; joined ${joined}/5; ticks in hunt mode ${hunted}\n  ${rows.join('\n  ')}`);
+    expect(joined).toBe(5);
+    expect(inBand / Math.max(1, after)).toBeGreaterThanOrEqual(0.5);
+  }, 600_000);
+
+  it(`hunt mode on the real level: a scripted hunter (every ability of its kind, every 7 s) vs random bots, every monster kind on its floors (${LONG ? 10 : 3} rounds each): no exceptions; abilities fired; monsterWon = no survivor escaped and no true ending`, async () => {
+    const N = LONG ? 10 : 3;
+    const lines: string[] = [];
+    let exceptions = 0, wrongWin = 0;
+    for (const monster of MONSTERS) {
+      const fired: Record<string, number> = {};
+      let won = 0;
+      for (let i = 1; i <= N; i++) {
+        const floor = MONSTER_FLOORS[monster][i % MONSTER_FLOORS[monster].length];
+        const seed = 7700 + i;
+        const L = await lvl(floor, seed);
+        const players = 1 + (i % 3);
+        try {
+          const s = new SimCore({ start: makeStart({ seed, players, monster, floor, hunter: 'p9' }), host: memoryHost(), level: L });
+          const ids = huntAbilities(monster).filter((a) => a !== 'grab');
+          const script = Array.from({ length: 40 }, (_, k) => ({ at: TUNING.round.arrivalSeconds + 5 + k * 7, act: { a: 'ability' as const, id: ids[k % ids.length], aim: undefined } }));
+          const bots: Record<PlayerId, Bot> = { p9: new HunterBot({ lunge: true, script }) };
+          for (let k = 1; k <= players; k++) bots[`p${k}`] = new RandomBot(new Rng(seed * 7 + k));
+          const { log: Lg } = runRound(s, bots);
+          for (const e of Lg) if (e.ev.e === 'ability') fired[e.ev.id] = (fired[e.ev.id] ?? 0) + 1;
+          const r = s.result!;
+          if (r.monsterWon) won++;
+          const escaped = Object.keys(r.stats).some((k) => k !== 'p9' && r.stats[k].escaped);
+          // BRIEF §11: survivors win if one escapes; the true ending (finale) is a survivor win too
+          const survivorsWon = escaped || r.finale === true;
+          if (r.monsterWon === survivorsWon) { wrongWin++; lines.push(`${monster} ${floor} ${seed}: WRONG monsterWon ${r.monsterWon}, outcome ${r.outcome}, finale ${r.finale}`); }
+          if (r.finale) lines.push(`${monster} ${floor} ${seed}: true ending completed in hunt mode (outcome ${r.outcome}, monsterWon ${r.monsterWon})`);
+        } catch (e) { exceptions++; lines.push(`${monster} ${floor} ${seed}: EXCEPTION ${(e as Error).message}`); }
+      }
+      lines.push(`${monster}: monster won ${won}/${N}; abilities fired ${JSON.stringify(fired)}`);
+    }
+    log(`hunt on the real level:\n  ${lines.join('\n  ')}`);
+    expect(exceptions).toBe(0);
+    expect(wrongWin).toBe(0);
+  }, 3_600_000);
+
+  it(`no shot target is filmable only through a wall (${LONG ? 12 : 3} seeds per floor): every offered anomaly / bell / elevator film point sees its target with plain line of sight or from the target's own room`, async () => {
+    const N = LONG ? 12 : 3;
+    const tally: Record<string, { n: number; otherRoom: number; throughWall: number }> = {};
+    const bad: string[] = [];
+    for (const floor of ['lobby', 'rooms', 'basement', 'pool', 'penthouse', 'finale'] as FloorId[]) {
+      for (let seed = 1; seed <= N; seed++) {
+        const L = await lvl(floor, 9300 + seed);
+        for (const kind of ['anomaly', 'bell', 'elevator']) {
+          for (const t of findShotTargets(kind, L)) {
+            const fp = filmPoint(L, t.pos!, kind === 'anomaly' ? 7 : 10);
+            if (!fp) continue;
+            const row = (tally[kind] ??= { n: 0, otherRoom: 0, throughWall: 0 });
+            row.n++;
+            const other = L.nav.zoneAt(fp)?.room !== t.room;
+            if (other) row.otherRoom++;
+            if (other && !L.collision.lineOfSight({ ...fp, y: TUNING.player.eyeStand }, t.pos!)) { row.throughWall++; bad.push(`${floor}:${9300 + seed} ${t.id}`); }
+          }
+        }
+      }
+    }
+    log(`film points on ${6 * N} real levels: ${JSON.stringify(tally)}${bad.length ? ' THROUGH A WALL: ' + bad.slice(0, 6).join(', ') : ''}`);
+    expect(Object.values(tally).reduce((a, r) => a + r.n, 0)).toBeGreaterThan(0);
+    expect(bad.length).toBe(0);
   }, 3_600_000);
 
   it('Mannequins spawn on the real level (20 seeds): 4 distinct bodies, none in line of sight of a player spawn; minimum spacing reported', async () => {

@@ -7,6 +7,8 @@ import type { Vec3 } from '../sim/types';
 import { NoiseRings } from '../render/noiseRings';
 import { DecalPool } from '../render/decals';
 import { CLIENT } from './config';
+import { HumanoidView } from './avatar/humanoid';
+import type { MonsterView } from './avatar/clerk';
 
 export interface NoiseRingsLike {
   add(pos: Vec3, radius: number, kind: string): void;
@@ -23,6 +25,8 @@ export interface DecalsLike {
   count(): number;
   /** lowest decal height drawn (floor rule checks) */
   lowestY(): number;
+  /** lowest / highest print height the Sim sent, before any clamp (tests: prints lie on the floor, not under, not above) */
+  sentRange(): { min: number; max: number };
   dispose(): void;
 }
 
@@ -44,9 +48,11 @@ export function createNoiseRings(scene: THREE.Scene): NoiseRingsLike {
 export function createWetPrints(scene: THREE.Scene): DecalsLike {
   const d = new DecalPool(W.look);
   scene.add(d.mesh);
-  let low = Infinity;
+  let low = Infinity, sentMin = Infinity, sentMax = -Infinity;
   return {
     add: (p, yaw, side) => {
+      sentMin = Math.min(sentMin, p.y);
+      sentMax = Math.max(sentMax, p.y);
       // nothing under the floor: a print lies on the floor of the place it is in (the pool basin is never walked)
       const y = Math.max(0, p.y);
       low = Math.min(low, y);
@@ -55,6 +61,17 @@ export function createWetPrints(scene: THREE.Scene): DecalsLike {
     update: (dt) => d.update(dt),
     count: () => d.live,
     lowestY: () => low,
+    sentRange: () => ({ min: sentMin, max: sentMax }),
     dispose: () => d.dispose(),
   };
+}
+
+/**
+ * The flashlight lens of a monster drawn as a survivor (the Guest in 214's presenter wraps a HumanoidView that holds a
+ * flashlight), else null. The client gives such a body one of the pool's free remote lights: a "survivor" whose lamp
+ * never lights anything would give the disguise away.
+ */
+export function guestFlashMount(m: MonsterView): ReturnType<HumanoidView['flashlightMount']> | null {
+  const v = (m.presenter as { view?: unknown }).view;
+  return v instanceof HumanoidView ? v.flashlightMount() : null;
 }

@@ -29,6 +29,30 @@ function obj(p: SynthParams, k: string): SynthParams {
   if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new Error(`synth param '${k}' missing or not an object`);
   return v as SynthParams;
 }
+function bool(p: SynthParams, k: string): boolean {
+  const v = p[k];
+  if (typeof v !== 'boolean') throw new Error(`synth param '${k}' missing or not a boolean`);
+  return v;
+}
+
+/** A params block of audio.json `synths`, resolved: a block may name another block in `base` and override some of its
+ *  fields (chains allowed). A missing block, a missing base or a cycle throws. */
+export function resolveSynthParams(name: string, table: Record<string, SynthParams>): SynthParams {
+  const chain: SynthParams[] = [];
+  const seen = new Set<string>();
+  for (let cur: string | undefined = name; cur !== undefined;) {
+    if (seen.has(cur)) throw new Error(`synth params '${name}': 'base' cycle at '${cur}'`);
+    seen.add(cur);
+    const p: SynthParams | undefined = table[cur];
+    if (!p) throw new Error(cur === name ? `synth params '${name}' missing` : `synth params '${name}': base '${cur}' missing`);
+    chain.push(p);
+    cur = typeof p.base === 'string' ? p.base : undefined;
+  }
+  const out: SynthParams = {};
+  for (let i = chain.length - 1; i >= 0; i--) Object.assign(out, chain[i]);
+  delete out.base;
+  return out;
+}
 function lerp(a: number, b: number, t: number): number { return a + (b - a) * t; }
 function rr(rnd: Rand, range: number[]): number { return lerp(range[0], range[1], rnd()); }
 /** Per-sample coefficient of a one-pole smoother with time constant tauS (sample-rate independent). */
@@ -435,51 +459,73 @@ const piano: SynthFn = (sr, p, rnd) => {
   return scaleToPeak(fadeEdges(x, sr, 0, num(p, 'fadeOutS')), 1);
 };
 
-/** A worn music box as a seamless loop: the melody (`notes`: [semitones, beats], semitones null = rest) is plucked on
- *  metal tines (fundamental + two fast-decaying overtones + a pluck click). Every pitch has its own fixed mistuning
- *  (a bent comb), timing wanders a little and the whole box wows slowly. Tails wrap around the loop end. */
+/** One decaying partial added into x from index `at` (a rotating phasor: no per-sample sin): angular step w per sample,
+ *  re-tuned by the wow (one value per BLOCK samples of the melody) once per block; the envelope starts at e0 and decays by kd per sample, by kd·kFade from sample
+ *  fade0 on (the fade); the ring stops at len samples or once it is inaudible (SILENT). wrap: indices wrap into [0, n)
+ *  (len <= n). Returns the index after the last sample written (unwrapped). */
+function addRing(x: Float32Array, at: number, n: number, wrap: boolean, len: number, fade0: number, kd: number, kFade: number, w: number, wow: Float32Array, ph: number, e0: number): number {
+  let c = Math.cos(ph), q = Math.sin(ph), e = e0, j0 = 0;
+  for (; j0 < len && e > SILENT; j0 += BLOCK) {
+    const wk = w * wow[(((at + j0) % n) / BLOCK) | 0], cw = Math.cos(wk), sw = Math.sin(wk), m = Math.min(len, j0 + BLOCK) - j0;
+    const kk = j0 >= fade0 ? kd * kFade : kd; // the fade starts on the first block boundary after fade0
+    let i = wrap ? (at + j0) % n : at + j0;
+    if (!wrap || i + m <= n) {
+      for (let s = 0; s < m; s++, i++) { x[i] += q * e; const c2 = c * cw - q * sw; q = c * sw + q * cw; c = c2; e *= kk; }
+    } else {
+      for (let s = 0; s < m; s++, i++) { if (i >= n) i -= n; x[i] += q * e; const c2 = c * cw - q * sw; q = c * sw + q * cw; c = c2; e *= kk; }
+    }
+  }
+  return at + Math.min(j0, len);
+}
+
+/** A worn music box: the melody (`notes`: [semitones, beats], semitones null = rest) is plucked on metal tines
+ *  (fundamental + two fast-decaying overtones + a pluck click). Every pitch has its own fixed mistuning (a bent comb),
+ *  timing wanders a little and the whole box wows slowly. Every partial rings until it is inaudible (SILENT) or for at
+ *  most tailS; over the last tailFadeS of a ring its level falls an extra 100 dB, so no note is ever cut.
+ *  wrap = true: a seamless loop of the melody; the rings wrap around the loop end (tailS is capped at the loop length,
+ *  so a ring never runs into its own onset). wrap = false: one pass of the melody, then the rings die out; nothing wraps
+ *  and the buffer ends where the last ring ends. */
 const musicBox: SynthFn = (sr, p, rnd) => {
   const notes = p.notes;
   if (!Array.isArray(notes) || notes.some((q) => !Array.isArray(q) || q.length !== 2 || typeof q[1] !== 'number' || (q[0] !== null && typeof q[0] !== 'number'))) throw new Error("synth param 'notes' missing or not [semitones|null, beats][]");
   const beatS = 60 / num(p, 'bpm'), base = num(p, 'baseHz'), mis = num(p, 'mistuneCents'), jit = num(p, 'timingJitterS');
   const ratios = arr(p, 'tineRatios'), gains = arr(p, 'tineGains'), decays = arr(p, 'tineDecayS'), clickG = num(p, 'clickGain'), clickS = num(p, 'clickDecayS');
-  const wowHz = num(p, 'wowHz'), wowC = num(p, 'wowCents'), velJ = num(p, 'velocityJitter'), tail = num(p, 'tailS');
+  const wowHz = num(p, 'wowHz'), wowC = num(p, 'wowCents'), velJ = num(p, 'velocityJitter'), tail = num(p, 'tailS'), tailFade = num(p, 'tailFadeS');
+  const clickDecays = num(p, 'clickTailDecays'), wrap = bool(p, 'wrap');
   let beats = 0;
   for (const q of notes as Array<[number | null, number]>) beats += q[1];
-  const n = Math.max(1, Math.round(beats * beatS * sr));
-  const x = new Float32Array(n);
+  const n = Math.max(1, Math.round(beats * beatS * sr)); // the melody (= the loop when wrap)
+  const len = wrap ? Math.min(n, samplesOf(tail, sr)) : samplesOf(tail, sr);
+  // the fade: over the ring's last fadeN samples the envelope decays an extra 100 dB (down to SILENT), so whatever is
+  // left when the ring stops at len is inaudible. Exponential: one more multiply per sample, no kink in the level
+  const fadeN = Math.min(len, samplesOf(tailFade, sr)), fade0 = len - fadeN, kFade = Math.exp(Math.log(SILENT) / fadeN);
+  const kc = Math.exp(-1 / (Math.max(1e-5, clickS) * sr)), clickN = samplesOf(clickS * clickDecays, sr);
+  // one pass: room for an early first note (timing jitter) before, and for the longest ring after the melody
+  const pre = wrap ? 0 : Math.ceil(jit * sr);
+  const total = wrap ? n : pre + n + Math.ceil(jit * sr) + Math.max(len, clickN);
+  const x = new Float32Array(total);
   const tune = new Map<number, number>();
-  const wowCycles = Math.max(1, Math.round(wowHz * n / sr)); // whole wow cycles per loop: the seam is in phase
-  const wow = new Float32Array(n);
-  for (let i = 0; i < n; i++) wow[i] = Math.pow(2, (wowC / 1200) * Math.sin((2 * Math.PI * wowCycles * i) / n));
+  const wowCycles = Math.max(1, Math.round(wowHz * n / sr)); // whole wow cycles per melody: the loop seam is in phase
+  const wow = new Float32Array(Math.ceil(n / BLOCK)); // the wow is slow: one pitch factor per block is plenty
+  for (let b = 0; b < wow.length; b++) wow[b] = Math.pow(2, (wowC / 1200) * Math.sin((2 * Math.PI * wowCycles * b * BLOCK) / n));
   const kd = decays.map((d) => Math.exp(-1 / (Math.max(1e-4, d) * sr)));
-  const kc = Math.exp(-1 / (Math.max(1e-5, clickS) * sr)), clickN = Math.round(clickS * 6 * sr);
-  let t = 0;
-  const len = Math.min(n, Math.round(tail * sr));
+  let t = 0, end = 0;
   for (const [semi, b] of notes as Array<[number | null, number]>) {
     if (semi !== null) {
       if (!tune.has(semi)) tune.set(semi, (rnd() * 2 - 1) * mis);
       const f = base * Math.pow(2, semi / 12) * Math.pow(2, tune.get(semi)! / 1200);
       const o = Math.round((t + (rnd() * 2 - 1) * jit) * sr), vel = 1 - velJ * rnd();
+      // start index of this note in x: wrapped into [0, n) for a loop (j < len <= n, so one subtraction re-wraps)
+      const at = wrap ? ((o % n) + n) % n : pre + o;
       const ph = ratios.map(() => rnd() * 2 * Math.PI), w = ratios.map((r) => (2 * Math.PI * f * r) / sr);
-      for (let k = 0; k < ratios.length; k++) {
-        // rotating phasor; the wow (slow) re-tunes the rotation once per block; a partial stops once it is inaudible
-        let c = Math.cos(ph[k]), q = Math.sin(ph[k]), e = gains[k] * vel;
-        for (let j0 = 0; j0 < len && e > SILENT; j0 += BLOCK) {
-          const wk = w[k] * wow[(((o + j0) % n) + n) % n], cw = Math.cos(wk), sw = Math.sin(wk), j1 = Math.min(len, j0 + BLOCK);
-          for (let j = j0; j < j1; j++) {
-            x[(((o + j) % n) + n) % n] += q * e;
-            const c2 = c * cw - q * sw; q = c * sw + q * cw; c = c2;
-            e *= kd[k];
-          }
-        }
-      }
+      for (let k = 0; k < ratios.length; k++) end = Math.max(end, addRing(x, at, n, wrap, len, fade0, kd[k], kFade, w[k], wow, ph[k], gains[k] * vel));
       let click = clickG * vel;
-      for (let j = 0; j < clickN; j++) { x[(((o + j) % n) + n) % n] += (rnd() * 2 - 1) * click; click *= kc; }
+      for (let j = 0; j < clickN; j++) { x[wrap ? (at + j) % n : at + j] += (rnd() * 2 - 1) * click; click *= kc; }
+      end = Math.max(end, at + clickN);
     }
     t += b * beatS;
   }
-  return scaleToPeak(x, 1);
+  return scaleToPeak(wrap ? x : x.slice(0, Math.min(total, Math.max(end, pre + n))), 1);
 };
 
 export const SYNTHS: Record<string, SynthFn> = {
@@ -575,7 +621,7 @@ export function humLoop(sr: number, p: SynthParams, rnd: Rand): Float32Array {
 export function lapLoop(sr: number, p: SynthParams, rnd: Rand): Float32Array {
   const gap = arr(p, 'gapS'), gain = arr(p, 'slapGain'), target = num(p, 'loopS'), decay = arr(p, 'decayS'), attack = arr(p, 'attackS');
   const band = arr(p, 'bandHz'), bandEnd = num(p, 'bandEndMul'), q = num(p, 'q'), glugChance = num(p, 'glugChance'), glug = obj(p, 'glug');
-  const glugGain = num(p, 'glugGain'), bedG = num(p, 'bedGain'), bedLp = onePole(num(p, 'bedLpHz'), sr);
+  const glugGain = num(p, 'glugGain'), bedG = num(p, 'bedGain'), bedLp = onePole(num(p, 'bedLpHz'), sr), tailDecays = num(p, 'tailDecays');
   const hits: Array<[number, number]> = [];
   let t = 0;
   while (t < target || hits.length < 2) { hits.push([t, rr(rnd, gain)]); t += rr(rnd, gap); }
@@ -585,7 +631,7 @@ export function lapLoop(sr: number, p: SynthParams, rnd: Rand): Float32Array {
   for (let i = 0; i < n; i++) { l += bedLp * ((rnd() * 2 - 1) - l); x[i] = l * bedG; }
   for (const [t0, g] of hits) {
     const dec = rr(rnd, decay), att = rr(rnd, attack), f0 = rr(rnd, band), sv = new Svf(sr), o = Math.round(t0 * sr);
-    const len = Math.round((att + dec * 5) * sr);
+    const len = Math.round((att + dec * tailDecays) * sr); // the slap's ring stops tailDecays time constants after its peak
     for (let j = 0; j < len; j++) {
       const tt = j / sr, env = tt < att ? Math.sin((Math.PI / 2) * (tt / att)) ** 2 : Math.exp(-(tt - att) / dec);
       const f = f0 * (bandEnd + (1 - bandEnd) * Math.exp(-tt / dec));
@@ -605,9 +651,10 @@ export function clockLoop(sr: number, p: SynthParams, rnd: Rand): Float32Array {
   const period = num(p, 'periodS'), beats = Math.max(2, Math.round(num(p, 'beats'))), tickHz = arr(p, 'tickHz'), tockHz = arr(p, 'tockHz');
   const q = num(p, 'q'), dec = num(p, 'decayS'), bodyHz = num(p, 'bodyHz'), bodyDec = num(p, 'bodyDecayS'), bodyG = num(p, 'bodyGain');
   const tockG = num(p, 'tockGain'), jit = num(p, 'jitterS'), gJit = num(p, 'gainJitter'), exc = samplesOf(num(p, 'exciteS'), sr);
+  const bodyQ = num(p, 'bodyQ'), tailDecays = num(p, 'tailDecays');
   const n = Math.round(beats * period * sr);
   const x = new Float32Array(n);
-  const len = Math.round(Math.max(dec, bodyDec) * 8 * sr);
+  const len = Math.min(n, Math.round(Math.max(dec, bodyDec) * tailDecays * sr)); // each click rings tailDecays time constants
   for (let b = 0; b < beats; b++) {
     const modes = b % 2 === 0 ? tickHz : tockHz, g = (b % 2 === 0 ? 1 : tockG) * (1 - gJit * rnd());
     const o = Math.round((b * period + (rnd() * 2 - 1) * jit) * sr);
@@ -616,7 +663,7 @@ export function clockLoop(sr: number, p: SynthParams, rnd: Rand): Float32Array {
       const e = j < exc ? rnd() * 2 - 1 : 0, tt = j / sr;
       let s = 0;
       for (let k = 0; k < modes.length; k++) s += svs[k].run(e, modes[k], q).band;
-      s = s * Math.exp(-tt / dec) / modes.length + body.run(e, bodyHz, q / 4).band * bodyG * Math.exp(-tt / bodyDec);
+      s = s * Math.exp(-tt / dec) / modes.length + body.run(e, bodyHz, bodyQ).band * bodyG * Math.exp(-tt / bodyDec);
       x[(((o + j) % n) + n) % n] += s * g;
     }
   }

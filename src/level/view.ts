@@ -105,7 +105,6 @@ interface ViewCfg {
   ambient: { color: string; intensity: number };
   moonGlass: { color: string; intensity: number };
   fuseGlow: { color: string; intensity: number };
-  water: { color: string; opacity: number; roughness: number; amp: number; freq: number[]; speed: number[] };
   emissiveGain: number;
   signGlowGain: number;
   signs: { pxPerM: number; dpr: number; atlas: number };
@@ -328,6 +327,17 @@ const ZERO = new THREE.Matrix4().makeScale(0, 0, 0);
 /** Level parts that go below y = 0 on purpose (the pool basin: nothing walks in it). */
 const BELOW_FLOOR = /^kit:KIT_pool_(basin|side):/;
 
+/** A private copy of a shared render/materials material that compiles to the SAME program: clone() keeps the maps
+ *  but MeshStandardMaterial.copy() resets `defines` to { STANDARD } (dropping the shader patch's ES_MACRO / ES_ORM_AO)
+ *  and does not carry onBeforeCompile / customProgramCacheKey. Call after the source's maps are bound. */
+function ownedClone(src: THREE.MeshStandardMaterial): THREE.MeshStandardMaterial {
+  const c = src.clone();
+  c.defines = { ...(src.defines ?? {}) };
+  c.onBeforeCompile = src.onBeforeCompile;
+  c.customProgramCacheKey = src.customProgramCacheKey;
+  return c;
+}
+
 function poseMatrix(pos: Vec3, yaw: number, out = new THREE.Matrix4()): THREE.Matrix4 {
   return out.makeRotationY(yaw).setPosition(pos.x, pos.y, pos.z);
 }
@@ -523,10 +533,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     }
     if (id === FLOORS.kitSlots.M_glass) {
       // moonlit glass: an owned copy, so the shared render/materials material is never changed
-      const src = m as THREE.MeshStandardMaterial;
-      const sm = src.clone();
-      sm.onBeforeCompile = src.onBeforeCompile;
-      sm.customProgramCacheKey = src.customProgramCacheKey;
+      const sm = ownedClone(m as THREE.MeshStandardMaterial);
       sm.emissive = new THREE.Color(VIEW.moonGlass.color);
       sm.emissiveIntensity = VIEW.moonGlass.intensity;
       ownedMats.add(sm);
@@ -556,6 +563,10 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   for (const c of layout.cells) if (c.zone !== 'void') { needIds.add(c.wallMat); needIds.add(c.floorMat); needIds.add(c.ceilMat); }
   for (const [slot, id] of Object.entries(FLOORS.kitSlots)) if (!slot.startsWith('_')) needIds.add(id);
   for (const p of layout.props) for (const m of propConfig(p.kind).mats) needIds.add(m);
+  // items (the fuse glow is an owned clone: its source's maps must be bound before it is cloned) and the chain
+  const ITEM_CFG = PROPS.items as Record<string, { mats: string[] }>;
+  for (const it of layout.items) for (const m of ITEM_CFG[it.kind]?.mats ?? []) needIds.add(m);
+  if (layout.doors.some((d) => d.id === 'door:entrance')) { needIds.add(VIEW.chain.material); needIds.add(VIEW.chain.padlockMaterial); }
   if (MATS) await MATS.preloadMaterials([...needIds].filter((id) => id && MATS.materialDef(id)), q, (f) => progress(0.35 + 0.45 * f));
   progress(0.82);
 
@@ -610,26 +621,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     return refs;
   };
 
-  // ── pool water: render/water.ts surfaces over the basin rectangles (below); without that module, the kit piece's
-  //    own water plane with one owned material, a few moving ripples bent into the normal (no textures, no pass) ──
-  const W = VIEW.water;
-  const waterUniforms = { uEsTime: { value: 0 } };
-  let waterMatObj: THREE.MeshStandardMaterial | null = null;
-  const waterMat = (): THREE.MeshStandardMaterial => {
-    if (waterMatObj) return waterMatObj;
-    const m = new THREE.MeshStandardMaterial({ color: new THREE.Color(W.color), roughness: W.roughness, metalness: 0, transparent: true, opacity: W.opacity, depthWrite: false });
-    m.name = 'pool_water';
-    m.onBeforeCompile = (sh) => {
-      sh.uniforms.uEsTime = waterUniforms.uEsTime;
-      sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vEsWorld;').replace('#include <project_vertex>', '#include <project_vertex>\nvec4 esW = vec4( transformed, 1.0 );\n#ifdef USE_BATCHING\nesW = batchingMatrix * esW;\n#endif\nvEsWorld = ( modelMatrix * esW ).xyz;');
-      sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vEsWorld;\nuniform float uEsTime;')
-        .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>\nvec2 esP = vEsWorld.xz;\nfloat esA = ${W.amp.toFixed(4)};\nvec2 esD = vec2(sin(esP.x * ${W.freq[0].toFixed(3)} + uEsTime * ${W.speed[0].toFixed(3)}) + sin((esP.x + esP.y) * ${W.freq[1].toFixed(3)} - uEsTime * ${W.speed[1].toFixed(3)}), cos(esP.y * ${W.freq[2].toFixed(3)} - uEsTime * ${W.speed[2].toFixed(3)}) + sin((esP.y - esP.x) * ${W.freq[3].toFixed(3)} + uEsTime * ${W.speed[3].toFixed(3)})) * esA;\nnormal = normalize( normal + ( viewMatrix * vec4( esD.x, 0.0, esD.y, 0.0 ) ).xyz );`);
-    };
-    m.customProgramCacheKey = () => 'es-water-1';
-    ownedMats.add(m);
-    waterMatObj = m;
-    return m;
-  };
+  // ── pool water: ONE implementation, render/water.ts (surfaces over the basin rectangles, below). Without that
+  //    module the kit piece's own water plane is drawn with materials.json pool_water like any other slot ──
   const zones = resolveFloor(layout.floor).def.zones;
   const zonePiece = (zone: string | undefined, key: string): string | undefined => (zone ? (zones[zone]?.pieces as Record<string, string> | undefined)?.[key] : undefined);
   const cellAtXZ = (cx: number, cz: number) => (cx >= 0 && cz >= 0 && cx < layout.w && cz < layout.h ? layout.cells[cz * layout.w + cx] : null);
@@ -644,7 +637,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     const centre = new THREE.Matrix4().makeTranslation((c.cx + 0.5) * CELL, 0, (c.cz + 0.5) * CELL);
     const basin = isBasinZone(c.zone);
     const fl = kitPiece(basin ? 'KIT_pool_basin' : 'KIT_floor');
-    placePiece('kit', fl, centre, (s) => (s === 'M_pool_water' ? waterMat() : stdMat(slotId(s, mats), fl.ao)), { cast: false, skipSlot: basin && WATER ? 'M_pool_water' : undefined });
+    placePiece('kit', fl, centre, (s) => stdMat(slotId(s, mats), fl.ao), { cast: false, skipSlot: basin && WATER ? 'M_pool_water' : undefined });
     const ce = kitPiece('KIT_ceiling');
     placePiece('kit', ce, centre, (s) => stdMat(slotId(s, mats), ce.ao), { cast: false });
     for (let s = 0; s < 4; s++) {
@@ -841,10 +834,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
         if (it.kind === 'fuse') {
           let gm = glow.get(mat.uuid);
           if (!gm) {
-            const src = mat as THREE.MeshStandardMaterial;
-            const c = src.clone();
-            c.onBeforeCompile = src.onBeforeCompile;
-            c.customProgramCacheKey = src.customProgramCacheKey;
+            const c = ownedClone(mat as THREE.MeshStandardMaterial);
             c.emissive = new THREE.Color(VIEW.fuseGlow.color);
             c.emissiveIntensity = VIEW.fuseGlow.intensity;
             ownedMats.add(c);
@@ -1235,7 +1225,6 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     root,
     update(dt, time, camera) {
       lastTime = time;
-      waterUniforms.uEsTime.value = time;
       if (waters.length) WATER!.setWaterTime(time);
       updateCull();
       if (!compiled) {

@@ -3,13 +3,17 @@
 // the clip owner's camcorder: the owner's eye and look, the camcorder FOV, the camcorder post chain. Each client
 // plays it locally when the round ends. The frame is rendered by the game's renderer and copied into a canvas
 // inside the debrief's reel element (letterboxed to the camcorder aspect the Sim scores with).
-import type { ClipRef, MonsterSnap, ReelData, ReelEntityFrame, RosterEntry } from '../sim/types';
+import type { ClipRef, GameEvent, MonsterSnap, ReelData, ReelEntityFrame, RosterEntry, Vec3 } from '../sim/types';
+import type { HideSpotDef } from '../level/layout';
 import { TUNING } from '../core/config';
 import { HumanoidView } from '../client/avatar/humanoid';
 import { MonsterView } from '../client/avatar/clerk';
 import { CLIENT } from '../client/config';
 import type { RoundStage } from '../client/game';
-import { sampleFrames, speedAt } from './frames';
+import { updateMaterials } from '../render/materials';
+import { HideTracker, sampleFrames, speedAt } from './frames';
+import { guestFlashMount } from '../client/fx';
+import { firstStates } from './log';
 
 const R = CLIENT.reel;
 
@@ -32,12 +36,28 @@ export interface ReelStats {
   /** frames available in the data / used source */
   dataFrames: number;
   source: string;
+  /** the replay camera's position now (tests: a clip filmed from a hide spot replays from the spot's eye) */
+  cam: Vec3;
+  /** the hide spot the clip's owner is in now (null = not hidden) */
+  ownerHiddenIn: string | null;
+  /** replayed players drawn now / hidden in a hide spot now */
+  drawnPlayers: number;
+  hiddenPlayers: number;
 }
 
 /** Eye height of a replayed player from its frame (stance / life), the same numbers the live game uses. */
 export function reelEyeY(e: Pick<ReelEntityFrame, 'stance' | 'life'>): number {
   if (e.life === 'downed') return CLIENT.downed.eyeY;
   return e.stance === 'crouch' ? TUNING.player.eyeCrouch : TUNING.player.eyeStand;
+}
+
+/**
+ * Where the replayed owner's camera is: inside a hide spot at the spot's eye (the Sim scores footage filmed from
+ * there at that eye, simcore camPose), else at the body's eye height from its frame.
+ */
+export function reelEye(owner: Pick<ReelEntityFrame, 'pos' | 'stance' | 'life'>, spot: Pick<HideSpotDef, 'eye'> | null | undefined): Vec3 {
+  if (spot) return { x: spot.eye.x, y: spot.eye.y, z: spot.eye.z };
+  return { x: owner.pos.x, y: owner.pos.y + reelEyeY(owner), z: owner.pos.z };
 }
 
 /** The clips to play: best first (as the debrief lists them), at most reel.maxClips, only those the frames cover. */
@@ -54,8 +74,10 @@ export function reelClips(clips: readonly ClipRef[], data: ReelData): Array<{ cl
 export class ReelPlayer {
   readonly canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D | null;
-  private avatars = new Map<string, { view: HumanoidView; flash: number }>();
+  private avatars = new Map<string, { view: HumanoidView }>();
   private monsters = new Map<string, MonsterView>();
+  /** which replayed body each of the pool's 3 remote lights follows now (attachTo only when it changes) */
+  private lightOwner: Array<string | null> = [null, null, null];
   private list: Array<{ clip: ClipRef; index: number }>;
   private i = 0;
   private t = 0;
@@ -65,10 +87,23 @@ export class ReelPlayer {
   private disposed = false;
   private roster: Map<string, RosterEntry>;
   private readonly stats_: ReelStats;
+  /** hide-spot occupancy from the reel's 'hide' events (frames carry no hiddenIn) */
+  private hides = new HideTracker();
+  private spots: Map<string, HideSpotDef>;
+  private overlayKind: string | null = null;
+  /** the round's first known door / item / light / hide state (this client's log), applied at every clip start */
+  private initial: GameEvent[];
 
   constructor(private stage: RoundStage, private data: ReelData, clips: readonly ClipRef[], host: HTMLElement, private cb: ReelCallbacks, source = 'result') {
     this.list = reelClips(clips, data);
     this.roster = new Map(data.roster.map((r) => [r.id, r]));
+    this.spots = new Map(stage.layout.hideSpots.map((h) => [h.id, h]));
+    this.initial = [
+      ...stage.layout.hideSpots.map((h): GameEvent => ({ e: 'hide', id: h.id, occupant: null })),
+      ...firstStates(stage.recorder.events),
+    ];
+    // the Guest in 214 copies a player's skin and hair: it looks them up in the replayed round's roster
+    MonsterView.setRoster(data.roster);
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'es-reel-canvas';
     Object.assign(this.canvas.style, { width: '100%', height: '100%', display: 'block', objectFit: 'contain', background: '#000' } as Partial<CSSStyleDeclaration>);
@@ -78,7 +113,9 @@ export class ReelPlayer {
     host.querySelector('.es-reel-empty')?.remove();
     host.append(this.canvas);
     this.ctx = this.canvas.getContext('2d');
-    this.stats_ = { clip: -1, clips: this.list.length, time: 0, framesDrawn: 0, loops: 0, entities: 0, hasOwner: false, dataFrames: data.frames.length, source };
+    this.stats_ = { clip: -1, clips: this.list.length, time: 0, framesDrawn: 0, loops: 0, entities: 0, hasOwner: false, dataFrames: data.frames.length, source,
+      cam: { x: 0, y: 0, z: 0 }, ownerHiddenIn: null, drawnPlayers: 0, hiddenPlayers: 0,
+    };
     // the live round's flashlight follows the replayed owner's camera
     stage.lights.attachToCamera(stage.camera);
     stage.post.setProximity(0);
@@ -103,6 +140,10 @@ export class ReelPlayer {
     this.i = i;
     this.t = 0;
     this.lastTime = -Infinity;
+    // clips play best first, not in time order: the level goes back to the round's first state, then every change up
+    // to the clip time is applied again (a door opened only after this clip's window is closed in it)
+    this.hides.clear();
+    for (const ev of this.initial) this.applyState(ev);
     const c = this.list[i];
     this.stats_.clip = c ? c.index : -1;
     if (c) this.cb.onClip(c.index, 0);
@@ -132,7 +173,7 @@ export class ReelPlayer {
     this.t += dt;
     this.stats_.time = time;
     this.cb.onClip(index, Math.max(0, Math.min(1, (time - start) / Math.max(0.01, end - start))));
-    this.applyEvents(time);
+    this.applyEvents(time, start);
     const sample = sampleFrames(this.data.frames, time, R.maxGapS);
     const owner = sample.get(clip.player) ?? null;
     this.stats_.hasOwner = !!owner;
@@ -142,25 +183,34 @@ export class ReelPlayer {
     if (start + this.t >= end) this.next();
   }
 
-  /** Doors, lights, items and scares inside the clip window happen as they did (once per pass). */
-  private applyEvents(time: number): void {
+  /**
+   * Doors, lights, items and hide spots change as they did, up to the clip time (once per pass); scares (one-shot
+   * effects) play only inside the clip's own window, never as a burst of earlier ones at its first frame.
+   */
+  private applyEvents(time: number, start: number): void {
     const s = this.stage;
     for (const { t, ev } of this.data.events) {
       if (t <= this.lastTime || t > time) continue;
-      switch (ev.e) {
-        case 'door': s.view.setDoor(ev.door); s.collision.setDoorOpen(ev.door.id, ev.door.open); break;
-        case 'light': s.view.setLight(ev.light); s.lights.setFixtureMode(ev.light.id, ev.light.mode); break;
-        case 'item': s.view.setItem(ev.item); break;
-        case 'scare': if (ev.kind !== CLIENT.wetPrints.kind) s.view.playScare(ev.kind, ev.id, ev.params); break;
-        default: break;
-      }
+      if (ev.e === 'scare') { if (t >= start && ev.kind !== CLIENT.wetPrints.kind) s.view.playScare(ev.kind, ev.id, ev.params); }
+      else this.applyState(ev);
     }
     this.lastTime = time;
   }
 
+  private applyState(ev: GameEvent): void {
+    const s = this.stage;
+    switch (ev.e) {
+      case 'door': s.view.setDoor(ev.door); s.collision.setDoorOpen(ev.door.id, ev.door.open); break;
+      case 'light': s.view.setLight(ev.light); s.lights.setFixtureMode(ev.light.id, ev.light.mode); break;
+      case 'item': s.view.setItem(ev.item); break;
+      case 'hide': this.hides.apply(ev.id, ev.occupant); s.view.setHideOccupied(ev.id, ev.occupant !== null); break;
+      default: break;
+    }
+  }
+
   private place(sample: Map<string, ReelEntityFrame>, ownerId: string, time: number, dt: number): void {
     const seen = new Set<string>();
-    let flashIdx = 0;
+    let flashIdx = 0, drawn = 0, hiddenN = 0;
     for (const e of sample.values()) {
       seen.add(e.id);
       if (e.kind === 'player') {
@@ -170,26 +220,29 @@ export class ReelPlayer {
           const view = new HumanoidView(r?.outfit ?? 'default', e.id);
           view.root.name = `reel:${e.id}`;
           this.stage.scene.add(view.root);
-          a = { view, flash: -1 };
+          a = { view };
           this.avatars.set(e.id, a);
         }
         const v = a.view;
-        // the owner holds the camera: their own body is not in their footage
-        v.root.visible = e.id !== ownerId && e.life !== 'spectator' && e.life !== 'escaped';
+        const hidden = !!this.hides.of(e.id);
+        if (hidden) hiddenN++;
+        // the owner holds the camera: their own body is not in their footage; a hidden player is inside the furniture
+        v.root.visible = e.id !== ownerId && e.life !== 'spectator' && e.life !== 'escaped' && !(hidden && CLIENT.remote.hiddenHide);
+        if (v.root.visible) drawn++;
         v.root.position.set(e.pos.x, e.pos.y, e.pos.z);
         v.setState({
           gait: e.gait ?? 'idle', stance: e.stance ?? 'stand', life: e.life ?? 'alive', speed: speedAt(this.data.frames, e.id, time, R.maxGapS),
-          yaw: e.yaw, pitch: e.pitch, flashlight: !!e.flashlight, camcorder: !!e.camcorder, hidden: false,
+          yaw: e.yaw, pitch: e.pitch, flashlight: !!e.flashlight, camcorder: !!e.camcorder, hidden,
         });
         v.update(dt);
         // other players' flashlights light the replay (the pool's 3 remote lights)
         if (e.id !== ownerId && flashIdx < 3) {
           const fl = this.stage.lights.remote(flashIdx as 0 | 1 | 2);
-          if (a.flash !== flashIdx) {
+          if (this.lightOwner[flashIdx] !== e.id) {
             v.root.updateMatrixWorld(true);
             const m = v.flashlightMount();
             fl.attachTo(m.obj, m.offset, m.aim);
-            a.flash = flashIdx;
+            this.lightOwner[flashIdx] = e.id;
           }
           fl.setOn(!!e.flashlight && v.root.visible);
           flashIdx++;
@@ -199,6 +252,7 @@ export class ReelPlayer {
         const kind = e.monsterKind ?? 'clerk';
         if (!m || m.kind !== kind) {
           if (m) { m.dispose(); m.root.removeFromParent(); }
+          this.lightOwner = this.lightOwner.map((o) => (o === e.id ? null : o));
           m = new MonsterView(kind);
           m.root.name = `reel:${e.id}`;
           this.stage.scene.add(m.root);
@@ -212,8 +266,22 @@ export class ReelPlayer {
         m.root.visible = true;
         m.setState(snap, dt);
         m.update(dt, this.stage.camera.position);
+        // a body passing as a survivor (the Guest in 214) carries a lit flashlight like them: a free remote light
+        const mount = flashIdx < 3 ? guestFlashMount(m) : null;
+        if (mount) {
+          const fl = this.stage.lights.remote(flashIdx as 0 | 1 | 2);
+          if (this.lightOwner[flashIdx] !== e.id) {
+            m.root.updateMatrixWorld(true);
+            fl.attachTo(mount.obj, mount.offset, mount.aim);
+            this.lightOwner[flashIdx] = e.id;
+          }
+          fl.setOn(true);
+          flashIdx++;
+        }
       }
     }
+    this.stats_.drawnPlayers = drawn;
+    this.stats_.hiddenPlayers = hiddenN;
     for (; flashIdx < 3; flashIdx++) this.stage.lights.remote(flashIdx as 0 | 1 | 2).setOn(false);
     for (const [id, a] of this.avatars) if (!seen.has(id)) a.view.root.visible = false;
     for (const [id, m] of this.monsters) if (!seen.has(id)) m.root.visible = false;
@@ -223,13 +291,21 @@ export class ReelPlayer {
     const s = this.stage;
     const cam = s.camera;
     if (owner) {
-      cam.position.set(owner.pos.x, owner.pos.y + reelEyeY(owner), owner.pos.z);
+      const inside = this.hides.of(owner.id);
+      const eye = reelEye(owner, inside ? this.spots.get(inside) : null);
+      cam.position.set(eye.x, eye.y, eye.z);
       cam.rotation.set(owner.pitch, owner.yaw, 0, 'YXZ');
+      this.stats_.ownerHiddenIn = inside;
+      // the view out of the furniture, as the owner saw it while filming (slats, cloth: client player/hiding.ts)
+      const kind = inside ? this.spots.get(inside)?.kind ?? null : null;
+      if (kind !== this.overlayKind) { this.overlayKind = kind; s.overlay.show(kind); }
+      this.stats_.cam = { x: +eye.x.toFixed(3), y: +eye.y.toFixed(3), z: +eye.z.toFixed(3) };
     }
     cam.fov = CLIENT.camera.fovCamcorder;
     cam.aspect = s.rc.width / Math.max(1, s.rc.height);
     cam.updateProjectionMatrix();
     cam.updateMatrixWorld();
+    s.overlay.fit(cam);
     const lit = !!owner?.flashlight && (owner.life === 'alive' || owner.life === 'downed');
     s.lights.local.setOn(lit);
     s.lights.local.setFlicker(0);
@@ -237,6 +313,7 @@ export class ReelPlayer {
     s.lights.update(dt, cam.position, time);
     s.atmosphere.update(dt, cam, lit, time);
     s.view.update(dt, time, cam);
+    updateMaterials(time);
     s.post.setCamcorder({ on: true, battery: 1, nightVision: true });
     s.post.render(dt);
     // copy the centre (camcorder aspect) of the game canvas into the reel canvas, in the same task as the render

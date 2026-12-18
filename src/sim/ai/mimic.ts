@@ -36,6 +36,7 @@ export class MimicBrain extends HunterBrain {
   private groupSpeed = 0;
   private place: Vec3 | null = null;
   private placeT = 0;
+  private placeFar = false;
   readonly fakePings: Array<{ t: number; from: PlayerId; kind: PingKind }> = [];
 
   constructor(init: BrainInit) { super(init); }
@@ -102,7 +103,7 @@ export class MimicBrain extends HunterBrain {
     // Alone: no other alive survivor within aloneM (only when there are at least two alive: the last one standing is
     // hunted like by any other monster, not by this rule alone).
     for (const s of alive) {
-      const alone = alive.length >= 2 && !alive.some((o) => o.id !== s.id && dist2(o.pos, s.pos) <= MIMIC.aloneM);
+      const alone = alive.length >= MIMIC.aloneMinAlive && !alive.some((o) => o.id !== s.id && dist2(o.pos, s.pos) <= MIMIC.aloneM);
       this.aloneT[s.id] = alone ? (this.aloneT[s.id] ?? 0) + dt : 0;
       if (this.aloneT[s.id] >= MIMIC.aloneHuntAfterS) return { pid: s.id, why: 'alone' };
     }
@@ -180,10 +181,15 @@ export class MimicBrain extends HunterBrain {
     if (this.groupSpeed < MIMIC.groupStillSpeed && this.idle(dt)) return;
     // Its place: mid-distance from the group's centre ALONG THE WALKING ROUTE between them (same corridor, never
     // through a wall), on its own side: behind a group that walks away, ahead of one that walks toward it.
+    // Far from the group it simply walks toward the group's centre (re-aimed only when the centre moved retargetM):
+    // a route search across the floor every half second would cost the host tens of milliseconds a time.
     this.placeT -= dt;
-    if (this.placeT <= 0 || !this.place) {
+    if (d > dMax + MIMIC.placeNearM) {
+      if (!this.place || this.placeFar === false || dist2(this.place, c) > MIMIC.retargetM) { this.place = c; this.placeFar = true; }
+    } else if (this.placeT <= 0 || !this.place || this.placeFar) {
       this.placeT = AI.repathS;
       this.place = this.placeNear(w, c, d, mid);
+      this.placeFar = false;
     }
     const want = this.place;
     const off = dist2(this.pos, want);
@@ -203,9 +209,15 @@ export class MimicBrain extends HunterBrain {
   }
 
   /** The point `mid` metres from the group centre along the nav path toward this body (or a step back from the group
-   *  when it is already closer than that). */
+   *  when it is already closer than that). In the open (line of sight at ear height) the route is the straight line;
+   *  otherwise a route search bounded to mimic.placeMaxExpand cells (it is near the group: the route is short). */
   private placeNear(w: AIWorld, c: Vec3, d: number, mid: number): Vec3 {
-    const path = w.nav.findPath(c, this.pos);
+    if (d >= mid && w.collision.lineOfSight(withY(c, AI.earHeight), withY(this.pos, AI.earHeight))) {
+      const f = mid / Math.max(1e-6, d);
+      const q = { x: c.x + (this.pos.x - c.x) * f, y: 0, z: c.z + (this.pos.z - c.z) * f };
+      if (w.nav.isWalkable(q)) return q;
+    }
+    const path = w.nav.findPath(c, this.pos, { maxExpand: MIMIC.placeMaxExpand });
     if (path && path.length) {
       let acc = 0, prev = c;
       for (const q of path) {

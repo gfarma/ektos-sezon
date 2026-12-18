@@ -11,17 +11,18 @@ import type {
   SimHost, Snapshot, Vec3,
 } from './types';
 import {
-  CAMCORDER, DIRECTOR, DOWNED_EYE_Y, HUNT, OBJECTIVES, RULES, SCORING, TUNING, gearMultipliers, huntAbilities, monsterConfig, noiseRadius,
+  CAMCORDER, DIRECTOR, DOWNED_EYE_Y, HUNT, OBJECTIVES, RULES, SCORING, STATUE, TUNING, gearMultipliers, huntAbilities, monsterConfig,
+  noiseRadius,
 } from './params';
-import { clamp, copy, dist2, withY } from './geom';
+import { clamp, copy, dist2, pathLength, withY, wrap } from './geom';
 import {
-  emptyStats, gearMult, makeDoor, type DoorRuntime, type HideRuntime, type ItemRuntime, type LightRuntime, type NoiseRec, type PlayerState,
+  closedDoorsCrossed, emptyStats, gearMult, makeDoor, type DoorRuntime, type HideRuntime, type ItemRuntime, type LightRuntime, type NoiseRec, type PlayerState,
   type SimLevel,
 } from './state';
 import { propagate, type HearResult } from './noise';
 import { camView, camViewAny, losSlack, type CamPose } from './camview';
 import { chooseObjective, findShotTargets, type ObjectiveRuntime, type ShotTarget } from './objective';
-import { ClipRecorder, topClips } from './clips';
+import { ClipRecorder, clipPoints, topClips } from './clips';
 import { createBrain, spawnBodies, type MimicBrain } from './ai/brains';
 import type { AIWorld, HeardNoise, MonsterBrain, MonsterDebug, SurvivorView } from './ai/world';
 import { Director, type DirectorSurvivor, type DirectorWorld } from './director/director';
@@ -165,6 +166,7 @@ export class SimCore {
   private readonly monsterPrev = new Map<EntityId, Vec3>();
   /** The finale's exit item was picked up: the monster hunts relentlessly. */
   private finaleRelentless = false;
+  private finaleKeyTaken = false;
   private finaleDone = false;
   private readonly testQueue: Array<() => void> = [];
   private forcing = false;
@@ -206,6 +208,10 @@ export class SimCore {
       this.nav.setDoorState(d.def.id, d.open, d.locked);
     }
     this.objective = chooseObjective({ layout: this.layout, nav: this.nav, collision: this.collision, floor: opts.start.floor, monster: opts.start.monster }, rngObj);
+    // Load-time work instead of a hitch in the middle of the round (measured 10-50 ms each on the real level): the
+    // director's bell/elevator targets (cached per layout) and the nav's reachable-point list (randomPoint).
+    for (const k of WARM_TARGETS) findShotTargets(k, this);
+    this.nav.randomPoint(new Rng(0));
     const exitDoor = this.doorById.get(this.layout.exit.doorId);
     if (exitDoor && this.objective.state.exit.open) {
       exitDoor.locked = false; exitDoor.open = true;
@@ -232,7 +238,10 @@ export class SimCore {
 
     survivors.forEach((r, i) => {
       const sp = this.layout.spawn.players[i % Math.max(1, this.layout.spawn.players.length)] ?? this.nav.randomPoint(this.rngMisc);
-      const p = newPlayer(r.id, r.name, i, sp, this.layout.spawn.yaw, Math.max(1, Math.round(RULES.speedWindowS / this.dt)));
+      const p = newPlayer(r.id, r.name, i, sp, this.layout.spawn.yaw, {
+        speed: Math.max(1, Math.round(RULES.speedWindowS / this.dt)), turn: Math.max(1, Math.round(STATUE.turnWindowS / this.dt)),
+        rewind: hunterEntry ? Math.ceil(HUNT.abilities.grab.rewindS / this.dt) + 1 : 0,
+      });
       const g = gearMultipliers(r.gear);
       p.gear = g.mult;
       this.gearUsed[r.id] = { used: g.used, ignored: g.ignored };
@@ -313,6 +322,7 @@ export class SimCore {
         if (!p || !pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.z)) return;
         if (p.hiddenIn) this.leaveHide(p, true);
         p.pos = { x: pos.x, y: clamp(Number.isFinite(pos.y) ? pos.y : 0, 0, RULES.maxStepUpM), z: pos.z };
+        for (const h of p.posHist) h.t = -Infinity; // a teleport: where it stood before is not where it was seen
         p.moveBudget = 0;
         this.stopMotion(p);
         this.correct(p);
@@ -364,7 +374,7 @@ export class SimCore {
       if (d - allowed > TUNING.net.maxCorrectionM) this.pendingCorrect(p);
     } else p.moveBudget -= d;
     const h = p.stance === 'crouch' ? P.crouchHeight : P.height;
-    if (this.collision.overlapsCapsule(accepted, P.radius * RULES.validateRadiusFactor, h)) {
+    if (this.collision.overlapsCapsule(accepted, P.radius * RULES.validateRadiusFactor, h) || this.moveCrosses(p.pos, accepted)) {
       accepted = copy(p.pos);
       this.pendingCorrect(p);
     }
@@ -480,19 +490,24 @@ export class SimCore {
 
   private updatePhase(): void {
     const dur = this.start.durationSeconds;
-    if (this.phase === 'arrival' && this.time >= TUNING.round.arrivalSeconds) {
-      this.setPhase(this.objective.state.exit.open ? 'escape' : 'play');
-      this.playStartT = this.time;
-    }
+    if (this.phase === 'arrival' && this.time >= TUNING.round.arrivalSeconds) this.startPlay();
     if ((this.phase === 'play' || this.phase === 'escape') && this.time >= dur) this.beginClosing();
     if (this.phase === 'closing' && this.time >= dur + TUNING.round.closingSeconds) this.endRound();
+  }
+
+  /** The arrival is over (its timer, or the finale's key was taken): the monster wakes, shots start counting. */
+  private startPlay(): void {
+    if (this.phase !== 'arrival') return;
+    this.setPhase(this.objective.state.exit.open ? 'escape' : 'play');
+    this.playStartT = this.time;
   }
 
   private beginClosing(): void {
     this.setPhase('closing');
     const C = DIRECTOR.closing;
     for (const l of this.lights) {
-      if (l.mode === 'off') continue;
+      // off for a while (a hunter's cut_lights): it stays off, its pending restore must not light it in the closing
+      if (l.mode === 'off') { l.working = false; continue; }
       const at = this.time + this.rngMisc.float(0, C.lightsDieOverS);
       this.schedule(at, () => this.setLight(l, 'dying', C.dyingS, 'off', false));
     }
@@ -509,6 +524,7 @@ export class SimCore {
 
   private endRound(): void {
     if (this.ended) return;
+    if (this.holdEnd) { this.endHeld = true; return; }
     this.ended = true;
     this.phase = 'ended';
     this.emit({ e: 'phase', phase: 'ended' });
@@ -536,14 +552,14 @@ export class SimCore {
       p.stats.escaped = p.life === 'escaped';
       const b: PointsBreakdown = { objectiveTeam: 0, objectiveOwn: 0, shotTeam: 0, shotOwn: 0, escape: 0, allEscaped: 0, revives: 0, clips: 0, finale: 0, total: 0 };
       // objective: a team share for everyone once the exit opened (or the finale completed), the rest by items delivered
-      if (ex.open) b.objectiveTeam = S.objective * team;
+      if (ex.open || this.finaleDone) b.objectiveTeam = S.objective * team;
       if (ex.required > 0) b.objectiveOwn = S.objective * (1 - team) * Math.min(1, p.stats.itemsDelivered / ex.required);
       // shot: a team share for everyone, the rest to whoever filmed it
       if (shotDone) { b.shotTeam = S.shot * team; if (this.objective.state.shot.by === p.id) b.shotOwn = S.shot * (1 - team); }
       if (p.stats.escaped) b.escape = S.escape * (shotDone ? 1 : S.noShotEscapeFactor);
       if (outcome === 'all_escaped' && surv.length > 1) b.allEscaped = S.allEscapedBonus;
       b.revives = p.stats.revives * S.revive;
-      b.clips = topMine.reduce((a, c) => a + c.score, 0) * S.clip;
+      b.clips = topMine.reduce((a, c) => a + clipPoints(c), 0);
       if (this.finaleDone && (p.life === 'alive' || p.life === 'downed')) b.finale = SCORING.finaleComplete;
       b.total = b.objectiveTeam + b.objectiveOwn + b.shotTeam + b.shotOwn + b.escape + b.allEscaped + b.revives + b.clips + b.finale;
       p.stats.points = Math.round(b.total);
@@ -581,6 +597,15 @@ export class SimCore {
   private updatePlayers(dt: number): void {
     for (const p of this.survivorList()) {
       p.graceT = Math.max(0, p.graceT - dt);
+      // turn rate: the larger of the last tick's and the average over statue.turnWindowS (the ring's oldest yaw is that
+      // many ticks old): a flick counts from its first tick, a jittery intent stream does not hide a turn
+      const nTurn = p.yawHist.length;
+      const old = p.yawHist[p.yawHistI], last = p.yawHist[(p.yawHistI + nTurn - 1) % nTurn];
+      p.yawHist[p.yawHistI] = p.yaw;
+      p.yawHistI = (p.yawHistI + 1) % nTurn;
+      const rateW = dt > 0 ? wrap(p.yaw - old) / (nTurn * dt) : 0, rate1 = dt > 0 ? wrap(p.yaw - last) / dt : 0;
+      p.yawRate = Math.abs(rate1) > Math.abs(rateW) ? rate1 : rateW;
+      if (p.posHist.length) { p.posHist[p.posHistI] = { t: this.time, pos: copy(p.pos) }; p.posHistI = (p.posHistI + 1) % p.posHist.length; }
       if (p.life === 'alive') {
         p.aliveT += dt;
         // speed = distance travelled over the last speedWindowS (robust to bursty or sparse intents)
@@ -690,6 +715,23 @@ export class SimCore {
     this.emit({ e: 'correct', id: p.id, pos: copy(p.pos) }, p.id);
   }
 
+  /**
+   * Host validation of the way, not only the destination: a straight move from a to b that crosses a closed door's leaf
+   * is refused; one that a wall or solid prop blocks (a ray at objectives.json rules.sweepHeightM) is accepted only
+   * when a walking route no longer than the move x sweepPathFactor + sweepPathSlackM exists (a corner cut after a
+   * network hitch is legal; one intent through a wall is not).
+   */
+  private moveCrosses(a: Vec3, b: Vec3): boolean {
+    const d = dist2(a, b);
+    if (d < RULES.sweepMinM) return false;
+    const h = RULES.sweepHeightM;
+    const ra = withY(a, a.y + h), rb = withY(b, b.y + h);
+    if (closedDoorsCrossed(this.doors, ra, rb) > 0) return true;
+    if (this.collision.lineOfSight(ra, rb)) return false;
+    const path = this.nav.findPath(a, b, { maxExpand: RULES.sweepMaxExpand });
+    return !path || pathLength(a, path) > d * RULES.sweepPathFactor + RULES.sweepPathSlackM;
+  }
+
   private checkEscapeByPosition(p: PlayerState): void {
     if (p.life !== 'alive' || p.hiddenIn || !this.objective.state.exit.open) return;
     if (dist2(p.pos, this.layout.exit.outside) <= RULES.escapeRadiusM) this.escape(p);
@@ -793,7 +835,14 @@ export class SimCore {
     } else {
       it.heldBy = p.id;
       p.carrying.push(it.def.id);
-      if (this.objective.relentlessAfterPickup && (this.objective.needs[it.kind] ?? 0) > 0 && it.real) this.finaleRelentless = true;
+      if (this.objective.relentlessAfterPickup && (this.objective.needs[it.kind] ?? 0) > 0 && it.real && !this.finaleKeyTaken) {
+        // the true ending's key: taken in the arrival, the arrival ends here (a dormant monster hunts nobody: no free
+        // finale before the hunt starts); relentlessDelayS later the monster hunts relentlessly (a head start)
+        this.finaleKeyTaken = true;
+        this.startPlay();
+        const go = () => { this.finaleRelentless = true; };
+        if (this.objective.relentlessDelayS > 0) this.schedule(this.time + this.objective.relentlessDelayS, go); else go();
+      }
     }
     this.noise('item_pick', it.pos, p.id);
     this.emit({ e: 'item', item: this.itemMsg(it) });
@@ -852,7 +901,8 @@ export class SimCore {
    *  ends with outcome finale_complete (RoundResult.finale = true). */
   private completeFinale(p: PlayerState, at: Vec3): void {
     const ex = this.objective.state.exit;
-    ex.open = true;
+    // exit.open stays false: no exit door opens (clients play 'exit open' on false -> true); the HUD reads the finale
+    // as done from inserted >= required (objectiveText) and RoundResult.finale.
     this.finaleDone = true;
     this.emit({ e: 'objective', objective: cloneObjective(this.objective.state) });
     this.emit({ e: 'scare', kind: 'bell_ring', id: ex.targetId, pos: copy(at), params: { by: p.id, finale: 1 } });
@@ -1017,7 +1067,10 @@ export class SimCore {
       this.hunterBudget = 0;
       if (d - allowed > TUNING.net.maxCorrectionM) this.pendingHunterCorrect = true;
     } else this.hunterBudget -= d;
-    if (this.collision.overlapsCapsule(pos, c.radius * RULES.validateRadiusFactor, c.height)) { pos = copy(m.pos); this.pendingHunterCorrect = true; }
+    if (this.collision.overlapsCapsule(pos, c.radius * RULES.validateRadiusFactor, c.height) || this.moveCrosses(m.pos, pos)) {
+      pos = copy(m.pos);
+      this.pendingHunterCorrect = true;
+    }
     const moved = dist2(m.pos, pos);
     const yaw = Number.isFinite(intent.yaw) ? intent.yaw : m.yaw;
     const pitch = Number.isFinite(intent.pitch) ? clamp(intent.pitch, -P.pitchLimitDeg * Math.PI / 180, P.pitchLimitDeg * Math.PI / 180) : 0;
@@ -1026,12 +1079,26 @@ export class SimCore {
   }
   private pendingHunterCorrect = false;
 
+  /** A grab that downs the last survivor ends the round inside the ability: the end waits until the ability's own
+   *  event is out, so nothing follows roundEnd (the wave-1 invariant). */
+  private holdEnd = false;
+  private endHeld = false;
+
   private applyMonsterAction(action: Action): void {
     const m = this.hunterBody();
     if (!m || this.phase === 'arrival' || !this.huntCtx) return;
-    if (action.a === 'use') { this.hunterUse(m, action.id); return; }
-    if (action.a !== 'ability') return;
-    const out = this.hunt.use(this.huntCtx, m, String(action.id), action.aim ?? null, huntAbilities(m.kind));
+    this.holdEnd = true;
+    try {
+      if (action.a === 'use') this.hunterUse(m, action.id);
+      else if (action.a === 'ability') this.hunterAbility(m, action);
+    } finally {
+      this.holdEnd = false;
+    }
+    if (this.endHeld) { this.endHeld = false; this.endRound(); }
+  }
+
+  private hunterAbility(m: MonsterBrain, action: Extract<Action, { a: 'ability' }>): void {
+    const out = this.hunt.use(this.huntCtx!, m, String(action.id), action.aim ?? null, huntAbilities(m.kind));
     if (!out || !out.res.ok) return;
     const body = this.hunterBody() ?? m; // swap moved control: the event names the body that acted
     this.emit({ e: 'ability', by: m.id, id: String(action.id), pos: out.res.pos ? copy(out.res.pos) : copy(body.pos), cooldown: out.cfg.cooldownS }, out.cfg.announce === 'all' ? 'all' : 'hunter');
@@ -1069,10 +1136,17 @@ export class SimCore {
     let best: PlayerState | null = null, bd = Infinity;
     for (const p of this.survivorList()) {
       if (p.life !== 'alive' || p.hiddenIn || p.graceT > 0) continue;
-      const d = dist2(p.pos, m.pos);
-      if (d > TUNING.catch.rangeM || d >= bd) continue;
-      if (!this.collision.lineOfSight(eye, this.chest(p)) && !this.collision.lineOfSight(eye, this.eye(p))) continue;
-      best = p; bd = d;
+      // lag compensation: where the survivor stood up to hunt.json grab.rewindS ago counts too (the hunter's screen
+      // shows survivors net.interpDelayMs late)
+      const chestY = p.stance === 'crouch' ? RULES.chestCrouch : RULES.chestStand, eyeY = p.stance === 'crouch' ? P.eyeCrouch : P.eyeStand;
+      const back = [p.pos];
+      for (const h of p.posHist) if (this.time - h.t <= HUNT.abilities.grab.rewindS + 1e-9) back.push(h.pos);
+      for (const q of back) {
+        const d = dist2(q, m.pos);
+        if (d > TUNING.catch.rangeM || d >= bd) continue;
+        if (!this.collision.lineOfSight(eye, withY(q, q.y + chestY)) && !this.collision.lineOfSight(eye, withY(q, q.y + eyeY))) continue;
+        best = p; bd = d;
+      }
     }
     if (!best) return null;
     return this.catchPlayer(best.id, m.id) ? best.id : null;
@@ -1100,13 +1174,13 @@ export class SimCore {
         });
         return true;
       },
-      ringBell: (seconds) => {
+      ringBell: (seconds, at) => {
         const bell = findShotTargets('bell', this)[0];
         const prop = bell ? null : this.layout.props.find((q) => q.kind === 'bell');
-        const pos = bell?.pos ?? prop?.pos ?? null;
+        // a floor without the reception bell: a bell rings where the monster stands (nobody sees one there)
+        const pos = bell?.pos ?? prop?.pos ?? withY(at, HUNT_PHANTOM_BELL_Y);
         const id = bell?.id ?? prop?.id ?? undefined;
-        if (!pos) return null;
-        this.emit({ e: 'scare', kind: 'bell_ring', id, pos: copy(pos), params: { seconds } });
+        this.emit({ e: 'scare', kind: 'bell_ring', id, pos: copy(pos), params: id ? { seconds } : { seconds, phantom: 1 } });
         // The bell rang by itself, as far as anyone filming can tell: the bell shot is filmable now.
         const o = this.objective;
         if (o.target.kind === 'bell' && !o.state.shot.done) o.activeUntil = Math.max(o.activeUntil, this.time + DIRECTOR.shotTriggers.recordableS);
@@ -1315,6 +1389,7 @@ export class SimCore {
         yaw: p.yaw, pitch: p.pitch, life: p.life, hiddenIn: p.hiddenIn, stance: p.stance, gait: this.effectiveGait(p),
         moving: p.moving, flashlight: p.flashlight, camcorder: p.camcorder, lit: p.lit, graceT: p.graceT, draggedBy: p.draggedBy,
         flashRangeM: TUNING.equipment.flashlight.distance * gearMult(p, 'equipment.flashlight.distance'),
+        yawRate: p.yawRate,
         flashBattery: p.flashBattery,
       };
       list.push(v);
@@ -1485,12 +1560,15 @@ export class SimCore {
   monsterSnaps(): MonsterSnap[] { return this.monsters.map((m) => m.snapshot()); }
 }
 
-function newPlayer(id: PlayerId, name: string, slot: number, pos: Vec3, yaw: number, speedWindowTicks: number): PlayerState {
+/** ticks: speed window, turn-rate window (statue rule), position history for the hunter's grab (0 = none). */
+function newPlayer(id: PlayerId, name: string, slot: number, pos: Vec3, yaw: number, ticks: { speed: number; turn: number; rewind: number }): PlayerState {
   return {
     id, name, role: 'survivor', slot, pos: withY(pos, 0), yaw, pitch: 0, stance: 'stand', gait: 'idle',
     flashlight: false, camcorder: false, holdBreath: false, life: 'alive', hiddenIn: null, carrying: [],
     flashBattery: 1, camBattery: 1, stamina: 1, sinceStaminaUse: 0, exhausted: false, stepDist: 0, breathT: 0,
-    tickMoved: 0, moveHist: new Array<number>(speedWindowTicks).fill(0), moveHistI: 0,
+    tickMoved: 0, moveHist: new Array<number>(ticks.speed).fill(0), moveHistI: 0,
+    yawHist: new Array<number>(ticks.turn).fill(yaw), yawHistI: 0, yawRate: 0,
+    posHist: Array.from({ length: ticks.rewind }, () => ({ t: -Infinity, pos: withY(pos, 0) })), posHistI: 0,
     moveBudget: P.speedRun * TUNING.net.speedTolerance * RULES.moveBudgetStartS, speed: 0, moving: false, lastIntentT: 0, intentSeq: -Infinity,
     reviveProgress: 0, reviveNeeded: 0, bleedout: 1, downs: 0, sinceHit: Infinity, graceT: 0, lastHitAt: {}, pingAt: -Infinity,
     draggedBy: null, lit: false, connected: true, stats: emptyStats(), aliveT: 0, gear: {}, flickerUntil: -Infinity,
@@ -1520,4 +1598,9 @@ function stripUndefined<T extends object>(o: T): T {
 }
 
 const round3 = (v: number) => Math.round(v * 1000) / 1000;
+/** Height of a bell that rings where no bell is (hunt 'bell' on a floor without the reception desk bell): about a
+ *  desk's height, like the real one. */
+const HUNT_PHANTOM_BELL_Y = OBJECTIVES.shotEval.targetMinY.bell;
+/** Shot finders the director (bell_ring / elevator_move scares) and the hunter's bell use mid-round. */
+const WARM_TARGETS = ['bell', 'elevator'] as const;
 const NO_NOISE: readonly HeardNoise[] = [];

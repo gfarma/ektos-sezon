@@ -295,6 +295,50 @@ describe('hunt mode: every ability of every monster kind fires, makes its events
     });
   }
 
+  it("the Clerk's bell on a floor without the reception bell: a bell rings where the monster stands (phantom), flashlights flicker", () => {
+    const level = fixtureLevel();
+    level.layout.props = level.layout.props.filter((p) => p.kind !== 'bell');
+    level.layout.shotTargets = level.layout.shotTargets.filter((t) => t.kind !== 'bell');
+    const s = new SimCore({ start: makeStart({ seed: 4, players: 2, monster: 'clerk', hunter: H }), host: memoryHost(), level, flags: { directorDisabled: true } });
+    toPlay(s);
+    s.players.get('p1')!.flashlight = true;
+    const m = s.hunterBody()!;
+    m.pos = { x: 20, y: 0, z: 6.25 };
+    const evs = ability(s, 'bell');
+    const ring = evs.find((e) => e.ev.e === 'scare' && e.ev.kind === 'bell_ring')?.ev as Extract<GameEvent, { e: 'scare' }> | undefined;
+    const fired = abilityEv(evs, 'bell');
+    log(`no bell on the floor: ability fired ${!!fired}, bell_ring at ${JSON.stringify(ring?.pos)} params ${JSON.stringify(ring?.params)}, flicker ${s.snapshot().players[0].flashFlicker}`);
+    expect(fired).toBeDefined();
+    expect(ring).toBeDefined();
+    expect(ring!.id).toBeUndefined();
+    expect(dist2(ring!.pos!, m.pos)).toBeLessThan(1e-9);
+    expect(ring!.pos!.y).toBeGreaterThan(0); // at desk height, never under the floor
+    expect(ring!.params?.phantom).toBe(1);
+    expect(s.snapshot().players[0].flashFlicker).toBe(true);
+  });
+
+  it('lights cut just before the hotel closes stay dark (their restore does not light them in the closing); planted: a restore-able light comes back', () => {
+    const run = (planted: boolean) => {
+      const s = new SimCore({
+        start: makeStart({ seed: 2, players: 2, monster: 'clerk', hunter: H, durationSeconds: TUNING.round.arrivalSeconds + 4 }),
+        host: memoryHost(), level: fixtureLevel(), flags: { directorDisabled: true },
+      });
+      toPlay(s);
+      s.hunterBody()!.pos = { x: 12, y: 0, z: 6.25 };
+      const ev = ability(s, 'cut_lights', { x: 11.25, y: 0, z: 6.25 });
+      const cut = ev.filter((e) => e.ev.e === 'light' && e.ev.light.mode === 'off').map((e) => (e.ev as Extract<GameEvent, { e: 'light' }>).light.id);
+      while (s.phase !== 'closing') s.step(dt);
+      if (planted) for (const l of s.lights) if (cut.includes(l.def.id)) l.working = true; // the pre-fix state
+      const relit = stepFor(s, (abilityConfig('cut_lights')!.durationS ?? 0) + 1).filter((e) => e.ev.e === 'light' && cut.includes(e.ev.light.id) && e.ev.light.mode !== 'off');
+      return { cut: cut.length, relit: relit.length };
+    };
+    const real = run(false), planted = run(true);
+    log(`cut ${real.cut} lights 4 s before closing: relit in the closing ${real.relit} | planted: ${planted.relit}`);
+    expect(real.cut).toBeGreaterThan(0);
+    expect(real.relit).toBe(0);
+    expect(planted.relit).toBeGreaterThan(0);
+  });
+
   it('after its cooldown an ability fires again (cut_lights, clerk)', () => {
     const s = huntSim('clerk', { players: 2 });
     toPlay(s);
@@ -354,20 +398,173 @@ describe('hunt mode: rounds', () => {
 
   it('a scripted hunter bot vs random survivor bots (20 rounds, 2-4 survivors): no exceptions; downs and outcomes reported', () => {
     const rows: Array<{ outcome: string; monsterWon: boolean; downs: number; hunterPts: number }> = [];
+    let afterEnd = 0, endedByGrab = 0;
     for (let i = 0; i < 20; i++) {
       const n = 2 + (i % 3);
       const kind = (['clerk', 'mannequins', 'pool_lady', 'guest214'] as MonsterKind[])[i % 4];
       const s = huntSim(kind, { players: n, seed: 900 + i, flags: { directorDisabled: false } });
       const bots: Record<PlayerId, Bot> = { [H]: new HunterBot({ lunge: true }) };
       for (let k = 1; k <= n; k++) bots[`p${k}`] = new RandomBot(new Rng(9000 + i * 10 + k));
-      runRound(s, bots);
+      const { log: L } = runRound(s, bots);
+      const end = L.findIndex((e) => e.ev.e === 'roundEnd');
+      afterEnd += L.length - 1 - end;
+      if (L.slice(Math.max(0, end - 6), end).some((e) => e.ev.e === 'ability' && e.ev.id === 'grab')) endedByGrab++;
       const r = s.result!;
       rows.push({ outcome: r.outcome, monsterWon: r.monsterWon, downs: Object.keys(r.stats).filter((k) => k !== H).reduce((a, k) => a + r.stats[k].downs, 0), hunterPts: r.stats[H].points });
     }
     const won = rows.filter((r) => r.monsterWon).length;
     const outcomes: Record<string, number> = {};
     for (const r of rows) outcomes[r.outcome] = (outcomes[r.outcome] ?? 0) + 1;
-    log(`hunter bot vs random bots, 20 rounds: monster won ${won}/20, outcomes ${JSON.stringify(outcomes)}, downs/round ${(rows.reduce((a, r) => a + r.downs, 0) / 20).toFixed(2)}`);
+    log(`hunter bot vs random bots, 20 rounds: monster won ${won}/20, outcomes ${JSON.stringify(outcomes)}, downs/round ${(rows.reduce((a, r) => a + r.downs, 0) / 20).toFixed(2)}; rounds ended by a grab ${endedByGrab}, events after roundEnd ${afterEnd}`);
     for (const r of rows) expect(r.monsterWon).toBe(r.outcome === 'none_escaped');
+    expect(afterEnd).toBe(0);
+  }, 180_000);
+});
+
+describe('hunt mode: review fixes (r3)', () => {
+  it('a grab that downs the last survivor: the ability event comes out BEFORE roundEnd and nothing follows roundEnd (1 survivor, and 2 with one a spectator); planted r2 order: 1 event after roundEnd', () => {
+    const run = (players: number, plant: boolean) => {
+      const s = huntSim('clerk', { players });
+      toPlay(s);
+      if (plant) {
+        // the r2 code: the ability ran without holding the end, its event after the catch ended the round
+        (s as unknown as { applyMonsterAction: (a: Action) => void }).applyMonsterAction = function (this: SimCore, a: Action) {
+          (this as unknown as { hunterAbility: (m: unknown, a: Action) => void }).hunterAbility(this.hunterBody(), a);
+        };
+      }
+      if (players === 2) { s.test.spectator('p2'); s.step(dt); s.drainEvents(); }
+      s.hunterBody()!.pos = { x: 16.8, y: 0, z: 6.25 };
+      place(s, 'p1', { x: 16, y: 0, z: 6.25 });
+      const evs = ability(s, 'grab');
+      const order = evs.map((e) => (e.ev.e === 'ability' ? `ability:${e.ev.id}` : e.ev.e));
+      const end = order.indexOf('roundEnd');
+      return { order, after: end < 0 ? -1 : order.length - 1 - end, ended: s.ended };
+    };
+    const a = run(1, false), b = run(2, false), p = run(1, true);
+    log(`last survivor grabbed: 1 survivor [${a.order.join(', ')}] -> after roundEnd ${a.after}; 2 survivors [${b.order.join(', ')}] -> ${b.after} | planted r2: [${p.order.join(', ')}] -> ${p.after}`);
+    expect(a.ended && b.ended).toBe(true);
+    expect(a.after).toBe(0);
+    expect(b.after).toBe(0);
+    expect(a.order).toContain('ability:grab');
+    expect(a.order.indexOf('ability:grab')).toBeLessThan(a.order.indexOf('roundEnd'));
+    expect(p.after).toBe(1); // the check can fail
+  });
+
+  it('grab is lag compensated (hunt.json grab.rewindS): a survivor who ran out of range within rewindS is caught, one who left range earlier is not; planted no rewind: not caught', () => {
+    const R = TUNING.catch.rangeM, v = TUNING.player.speedRun, rewind = HUNT.abilities.grab.rewindS;
+    // p1 runs east along the corridor from 0.8 m in front of the hunter; grab when it is `ahead` metres beyond range
+    const run = (ahead: number, plant: boolean) => {
+      const s = huntSim('clerk', { players: 2 });
+      toPlay(s);
+      const m = s.hunterBody()!;
+      m.pos = { x: 16, y: 0, z: 6.25 };
+      place(s, 'p1', { x: 16.8, y: 0, z: 6.25 });
+      place(s, 'p2', { x: 30, y: 0, z: 13.75 });
+      const p = s.players.get('p1')!;
+      if (plant) p.posHist.length = 0;
+      for (let i = 0; i < 10; i++) { s.step(dt); s.drainEvents(); } // a still start: the history fills at 0.8 m
+      let x = 16.8, n = 0;
+      const track: Array<{ t: number; x: number }> = [];
+      while (x - 16 < R + ahead - 1e-9 && n < 200) {
+        x = Math.min(x + v * dt, 16 + R + ahead);
+        s.applyIntent('p1', intent({ x, y: 0, z: 6.25 }));
+        s.step(dt);
+        s.drainEvents();
+        track.push({ t: s.time, x: p.pos.x });
+        n++;
+      }
+      // the nearest p1 has been to the hunter within rewindS before the grab (what the hunter saw, at worst)
+      const seen = Math.min(...track.filter((q) => s.time - q.t <= rewind + 1e-9).map((q) => q.x - 16), p.pos.x - 16);
+      const evs = ability(s, 'grab');
+      return { now: p.pos.x - 16, seen, caught: evs.some((e) => e.ev.e === 'caught') };
+    };
+    const inWin = run(0.3, false), outWin = run(1.2, false), planted = run(0.3, true);
+    log(`rewind ${rewind} s at run speed ${v} m/s (range ${R} m): grab at ${inWin.now.toFixed(2)} m (nearest within the rewind ${inWin.seen.toFixed(2)} m) caught ${inWin.caught}; at ${outWin.now.toFixed(2)} m (nearest ${outWin.seen.toFixed(2)} m) caught ${outWin.caught} | planted no rewind at ${planted.now.toFixed(2)} m: caught ${planted.caught}`);
+    expect(inWin.now).toBeGreaterThan(R);
+    expect(inWin.seen).toBeLessThanOrEqual(R);
+    expect(inWin.caught).toBe(true);
+    expect(outWin.seen).toBeGreaterThan(R);
+    expect(outWin.caught).toBe(false);
+    expect(planted.caught).toBe(false);
+  });
+
+  it('the way of a move is validated, not only its end: one intent through a wall (hunter and survivor) or through a closed door is refused + corrected; a corner cut after a 0.4 s hitch through an open doorway passes; planted end-only check: they cross', () => {
+    const run = (plant: boolean) => {
+      const s = huntSim('clerk', { players: 2 });
+      toPlay(s);
+      if (plant) (s as unknown as { moveCrosses: () => boolean }).moveCrosses = () => false;
+      const m = s.hunterBody()!;
+      // hunter: corridor (z 6.90) -> room 104 (z 8.40) across the corridor's south wall, 1.5 m (within its budget)
+      for (let i = 0; i < 12; i++) s.step(dt);
+      s.drainEvents();
+      m.pos = { x: 16, y: 0, z: 6.9 };
+      s.applyIntent(H, intent({ x: 16, y: 0, z: 8.4 }));
+      const hEv = s.drainEvents();
+      const hunterCrossed = m.pos.z > 7.5;
+      // survivor: the same wall
+      place(s, 'p1', { x: 16, y: 0, z: 6.9 });
+      s.applyIntent('p1', intent({ x: 16, y: 0, z: 6.9 }));
+      for (let i = 0; i < 12; i++) s.step(dt);
+      s.drainEvents();
+      s.applyIntent('p1', intent({ x: 16, y: 0, z: 8.4 }));
+      const sEv = s.drainEvents();
+      const survivorCrossed = s.players.get('p1')!.pos.z > 7.5;
+      // survivor: through door 104 (closed) at x 13.75, z 7.5
+      const door = s.doors.find((d) => d.def.label === '104')!;
+      expect(door.open).toBe(false);
+      place(s, 'p1', { x: 13.75, y: 0, z: 6.9 });
+      for (let i = 0; i < 12; i++) s.step(dt);
+      s.drainEvents();
+      s.applyIntent('p1', intent({ x: 13.75, y: 0, z: 8.1 }));
+      const doorCrossed = s.players.get('p1')!.pos.z > 7.5;
+      // survivor: a hitch while turning through the open double door (x 27.85-29.65, z 15): the straight line clips the
+      // jamb, the walk around it is legal
+      const dbl = s.doors.find((d) => d.def.kind === 'double')!;
+      expect(dbl.open).toBe(true);
+      place(s, 'p2', { x: 30.6, y: 0, z: 14.5 });
+      s.applyIntent('p2', intent({ x: 30.6, y: 0, z: 14.5 }));
+      for (let i = 0; i < 12; i++) s.step(dt);
+      s.drainEvents();
+      const a = { x: 30.6, y: 0, z: 14.5 }, b = { x: 28.6, y: 0, z: 15.7 };
+      const clipsJamb = !s.collision.lineOfSight({ ...a, y: 0.9 }, { ...b, y: 0.9 });
+      s.applyIntent('p2', intent(b));
+      const hitchEv = s.drainEvents();
+      const hitchOk = dist2(s.players.get('p2')!.pos, b) < 1e-6;
+      return {
+        hunterCrossed, survivorCrossed, doorCrossed, hitchOk, clipsJamb,
+        hCorr: hEv.some((e) => e.ev.e === 'correct' && e.to === H), sCorr: sEv.some((e) => e.ev.e === 'correct' && e.to === 'p1'),
+        hitchCorr: hitchEv.some((e) => e.ev.e === 'correct'),
+      };
+    };
+    const real = run(false), planted = run(true);
+    log(`through a wall: hunter crossed ${real.hunterCrossed} (corrected ${real.hCorr}), survivor crossed ${real.survivorCrossed} (corrected ${real.sCorr}); through a closed door: crossed ${real.doorCrossed}; hitch corner cut (straight line clips the jamb ${real.clipsJamb}): accepted ${real.hitchOk}, corrected ${real.hitchCorr} | planted end-only: hunter ${planted.hunterCrossed}, survivor ${planted.survivorCrossed}, door ${planted.doorCrossed}`);
+    expect(real.hunterCrossed || real.survivorCrossed || real.doorCrossed).toBe(false);
+    expect(real.hCorr && real.sCorr).toBe(true);
+    expect(real.clipsJamb).toBe(true);
+    expect(real.hitchOk).toBe(true);
+    expect(real.hitchCorr).toBe(false);
+    expect(planted.hunterCrossed && planted.survivorCrossed && planted.doorCrossed).toBe(true);
+  });
+
+  it('ability aim points lie on the floor: an aim below the floor (the pool basin) or at the ceiling gives events and prints at y 0', () => {
+    const ys: number[] = [];
+    for (const [kind, id] of [['clerk', 'cut_lights'], ['pool_lady', 'drip'], ['guest214', 'fake_ping']] as Array<[MonsterKind, string]>) {
+      for (const aimY of [-3, 4]) {
+        const s = huntSim(kind, { players: 2 });
+        toPlay(s);
+        s.hunterBody()!.pos = { x: 12, y: 0, z: 6.25 };
+        const evs = [...ability(s, id, { x: 11.25, y: aimY, z: 6.25 }), ...stepFor(s, 4)];
+        const ab = abilityEv(evs, id);
+        expect(ab).toBeDefined();
+        ys.push((ab!.ev as Extract<GameEvent, { e: 'ability' }>).pos?.y ?? Number.NaN);
+        for (const e of evs) {
+          if (e.ev.e === 'scare' && e.ev.kind === 'wet_print' && e.ev.pos) ys.push(e.ev.pos.y);
+          if (e.ev.e === 'ping') ys.push(e.ev.pos.y);
+        }
+      }
+    }
+    log(`aim y -3 / +4: ${ys.length} positions (ability events, wet prints, pings), y values ${[...new Set(ys)].join(',')}`);
+    expect(ys.length).toBeGreaterThanOrEqual(6);
+    expect(ys.every((y) => y === 0)).toBe(true);
   });
 });

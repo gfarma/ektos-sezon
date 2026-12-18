@@ -1,7 +1,8 @@
 // NoiseRings, DecalPool and the water normal map, in Node (no WebGL): fixed allocation, placement, never under the
 // floor, the right layer, fade bookkeeping, tileable ripples.
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
+import { WebGLAttributes } from 'three/src/renderers/webgl/WebGLAttributes.js';
 import { NoiseRings } from './noiseRings';
 import { DecalPool } from './decals';
 import { createWaterMaterial, createWaterNormalMap, WaterSurface } from './water';
@@ -17,6 +18,7 @@ beforeAll(() => {
   };
   (globalThis as { document?: unknown }).document = { createElement: () => ({ width: 0, height: 0, getContext: () => ctx }) };
 });
+afterEach(() => vi.restoreAllMocks());
 
 describe('NoiseRings', () => {
   it('fixed pool on HUNTER_ONLY, seen through walls; adding never allocates; the oldest is overwritten', () => {
@@ -36,9 +38,9 @@ describe('NoiseRings', () => {
     const c = geo.getAttribute('aCenter') as THREE.InstancedBufferAttribute;
     const xs = [0, 1, 2, 3].map((i) => c.getX(i * 2)).sort((a, b) => a - b);
     expect(xs).toEqual([6, 7, 8, 9]);
-    // only the written slot is uploaded
+    // 10 writes with no render in between: more than the 4 slots, so the queue collapsed into one whole upload
     const p = geo.getAttribute('aParams') as THREE.InstancedBufferAttribute;
-    expect(p.updateRanges).toEqual([{ start: ((10 - 1) % 4) * 2 * 4, count: 2 * 4 }]);
+    expect(p.updateRanges).toEqual([{ start: 0, count: 8 * 4 }]);
     r.update(2.5);
     expect(r.live).toBe(0);
     expect(r.mesh.visible).toBe(false);
@@ -60,8 +62,104 @@ describe('NoiseRings', () => {
   });
 });
 
+/**
+ * three's own buffer upload (WebGLAttributes: merges the queued ranges, bufferSubData, then clears them) with a GL
+ * that only records what reaches the GPU. upload() = what one render does to an attribute.
+ */
+function recorder(): { upload(a: THREE.BufferAttribute): void; covered(a: THREE.BufferAttribute): Set<number>; reset(): void } {
+  let cur: Array<{ arr: ArrayBufferView; start: number; count: number }> = [];
+  const gl = {
+    ARRAY_BUFFER: 0x8892, FLOAT: 0x1406,
+    createBuffer: () => ({}), bindBuffer: () => undefined, bufferData: () => undefined,
+    bufferSubData: (_t: number, _dst: number, arr: ArrayBufferView, start?: number, count?: number) => {
+      cur.push({ arr, start: start ?? 0, count: count ?? (arr as Float32Array).length });
+    },
+  };
+  const attrs = new WebGLAttributes(gl as unknown as WebGL2RenderingContext);
+  return {
+    upload: (a) => attrs.update(a, gl.ARRAY_BUFFER),
+    /** element indices of `a` uploaded since the last reset */
+    covered: (a) => {
+      const s = new Set<number>();
+      for (const u of cur) if (u.arr === a.array) for (let i = u.start; i < u.start + u.count; i++) s.add(i);
+      return s;
+    },
+    reset: () => { cur = []; },
+  };
+}
+const slotElems = (a: THREE.BufferAttribute, slot: number, itemsPerSlot: number): number[] =>
+  Array.from({ length: itemsPerSlot * a.itemSize }, (_, k) => slot * itemsPerSlot * a.itemSize + k);
+
+describe('slot uploads (three upload path, GPU writes recorded)', () => {
+  it('every noise added in one frame reaches the GPU (several noises of one host tick), and only those slots', () => {
+    const r = new NoiseRings({ capacity: 8, lifeS: 2 });
+    const geo = r.mesh.geometry;
+    const attrs = ['aCenter', 'aParams', 'aColor'].map((k) => geo.getAttribute(k) as THREE.InstancedBufferAttribute);
+    const gpu = recorder();
+    for (const a of attrs) gpu.upload(a); // first render: buffers created from the whole arrays
+    const addSpy = vi.spyOn(THREE.BufferAttribute.prototype, 'addUpdateRange'); // three's own allocates a range object
+    // frame 1: two noises in one tick (slots 0, 1), then a render
+    r.add({ x: -3.2, y: 0, z: 0.2 }, 14, 'step_run');
+    r.add({ x: 3.6, y: 0, z: -2.6 }, 20, 'door_slam');
+    gpu.reset();
+    for (const a of attrs) gpu.upload(a);
+    for (const a of attrs) {
+      const c = gpu.covered(a);
+      for (const e of [...slotElems(a, 0, 2), ...slotElems(a, 1, 2)]) expect(c.has(e)).toBe(true);
+      expect(c.size).toBe(2 * 2 * a.itemSize); // nothing else
+      expect(a.updateRanges.length).toBe(0); // three cleared them after the upload
+    }
+    // frame 2: one noise (slot 2): only that slot; the range object is reused (no allocation per noise)
+    const p = attrs[1];
+    r.add({ x: 0, y: 0, z: 0 }, 5.5);
+    const rangeObj = p.updateRanges[0];
+    gpu.reset();
+    for (const a of attrs) gpu.upload(a);
+    expect([...gpu.covered(p)].sort((a, b) => a - b)).toEqual(slotElems(p, 2, 2));
+    r.add({ x: 1, y: 0, z: 0 }, 5.5);
+    expect(p.updateRanges[0]).toBe(rangeObj);
+    // frame 3: 30 noises in one frame (more than the 8 slots): one whole-buffer upload, the 8 newest live
+    for (let i = 0; i < 30; i++) r.add({ x: i, y: 0, z: 0 }, 6);
+    expect(p.updateRanges.length).toBe(1);
+    gpu.reset();
+    for (const a of attrs) gpu.upload(a);
+    for (const a of attrs) expect(gpu.covered(a).size).toBe(a.array.length);
+    expect(r.live).toBe(8);
+    expect(addSpy).not.toHaveBeenCalled();
+    r.dispose();
+  });
+
+  it('two prints in one frame both reach the GPU (matrix and decal attribute)', () => {
+    const pool = new DecalPool('wet', { capacity: 8 });
+    const im = pool.mesh.instanceMatrix;
+    const ad = pool.mesh.geometry.getAttribute('aDecal') as THREE.InstancedBufferAttribute;
+    const gpu = recorder();
+    gpu.upload(im); gpu.upload(ad);
+    const a = pool.addStep('wet_foot', -0.35, 0, -1.6, Math.PI, true);
+    const b = pool.addStep('wet_foot', 0.55, 0, -2.4, Math.PI, false);
+    gpu.reset();
+    gpu.upload(im); gpu.upload(ad);
+    for (const attr of [im, ad]) {
+      const c = gpu.covered(attr);
+      for (const e of [...slotElems(attr, a, 1), ...slotElems(attr, b, 1)]) expect(c.has(e)).toBe(true);
+      expect(c.size).toBe(2 * attr.itemSize);
+    }
+    expect(pool.live).toBe(2);
+    pool.dispose();
+  });
+
+  it('ranges queued while the mesh is not drawn stay bounded (one whole upload)', () => {
+    const r = new NoiseRings({ capacity: 4 });
+    const p = r.mesh.geometry.getAttribute('aParams') as THREE.InstancedBufferAttribute;
+    for (let i = 0; i < 1000; i++) r.add({ x: i, y: 0, z: 0 }, 6); // e.g. a survivor's client: never on its layers
+    expect(p.updateRanges.length).toBe(1);
+    expect(p.updateRanges[0]).toEqual({ start: 0, count: p.array.length });
+    r.dispose();
+  });
+});
+
 describe('DecalPool', () => {
-  const corners = (pool: DecalPool, i: number): THREE.Vector3[] => {
+  const corners =(pool: DecalPool, i: number): THREE.Vector3[] => {
     const m = new THREE.Matrix4();
     pool.mesh.getMatrixAt(i, m);
     return [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]].map(([x, y]) => new THREE.Vector3(x, y, 0).applyMatrix4(m));

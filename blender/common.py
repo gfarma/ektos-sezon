@@ -34,7 +34,9 @@ from mathutils import Matrix, Vector
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
-MODELS_DIR = os.path.join(REPO, "public", "assets", "models").replace("\\", "/")
+# ES_MODELS_OUT (set by tools/blender.mjs from its own environment) redirects the GLBs, e.g. for a rebuild whose sha256
+# is compared with the shipped files without touching them.
+MODELS_DIR = (os.environ.get("ES_MODELS_OUT") or os.path.join(REPO, "public", "assets", "models")).replace("\\", "/")
 
 # Pipeline settings (not gameplay numbers).
 BAKE_SAMPLES = 64

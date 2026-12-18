@@ -174,6 +174,8 @@ export interface FloorParams {
   minHideSpotsPerZone: number;
   maxHideDistanceM: number;
   hideExitClearM: number;
+  /** hide spot sight lines kept open (generator; see floors.json) */
+  hideView: { clearM: number; halfDeg: number; degStep: number; stepM: number };
   minItemSpacing: number;
   minExitDistance: number;
   monsterMinSpawnDistanceM: number;
@@ -203,6 +205,8 @@ export interface FloorParams {
   coverKinds?: { corridor: string[]; room: string[] };
   /** extra monster spawn candidates (shotTargets kind 'monster_spawn'): far from the players, spread apart */
   monsterSpawns?: { count: number; minFromSpawnM: number; spacingM: number };
+  /** sign key remap of a floor that reuses another floor's templates (the finale's directory lists its 2xx rooms) */
+  signKeys?: Record<string, string>;
 }
 export interface FloorDef {
   nameKey: string;
@@ -232,7 +236,7 @@ export interface SignStyleDef {
 export interface FlickerDef { flickerHz: number; flickerDuty: number; burstS: number[]; calmS: number[]; dyingHz: number; dyingMin: number; deadEmissive: number }
 export interface FloorsFile {
   order: FloorId[];
-  nav: { res: number; inflate: number; bandMin: number; bandMax: number; basinBarrierTop: number };
+  nav: { res: number; inflate: number; bandMin: number; bandMax: number; basinBarrierTop: number; pathClearM: number };
   kitExtra: { doorT: number; archW: number; archH: number; elevatorW: number; propGap: number };
   kitSlots: Record<string, string>;
   floorSteps: Record<string, string>;
@@ -342,9 +346,85 @@ export function sideFromDir(dx: number, dz: number): Side {
   if (dz > 0) return 2;
   return 3;
 }
+// ───────────────────────────── engine-independent math ─────────────────────────────
+// Math.sin / cos / atan2 / log are implementation-approximated in ECMAScript and DO differ between engines (measured:
+// Node 24 vs the Playwright Chromium give different bits for sin, cos, atan2, exp, log). Every client builds the level
+// from the seed, so the layout may only use exactly rounded operations (+ - * /, sqrt, floor/round) and these
+// fdlibm-style kernels, which are built from nothing else and give the same bits on every IEEE-754 engine.
+
+const PIO2_HI = 1.57079632673412561417e+00, PIO2_LO = 6.07710050650619224932e-11, INV_PIO2 = 6.36619772367581382433e-01;
+function kSin(x: number): number {
+  const z = x * x, v = z * x;
+  const r = 8.33333333332248946124e-03 + z * (-1.98412698298579493134e-04 + z * (2.75573137070700676789e-06 + z * (-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)));
+  return x + v * (-1.66666666666666324348e-01 + z * r);
+}
+function kCos(x: number): number {
+  const z = x * x;
+  const r = z * (4.16666666666666019037e-02 + z * (-1.38888888888741095749e-03 + z * (2.48015872894767294178e-05 + z * (-2.75573143513906633035e-07 + z * (2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))));
+  return 1 - (0.5 * z - z * r);
+}
+/** [sin, cos] of x: Cody-Waite reduction by pi/2 (exact for |x| < ~1e5) and the fdlibm kernels. */
+export function dSinCos(x: number): [number, number] {
+  const n = Math.round(x * INV_PIO2);
+  const r = (x - n * PIO2_HI) - n * PIO2_LO;
+  const s = kSin(r), c = kCos(r);
+  switch (((n % 4) + 4) % 4) {
+    case 0: return [s, c];
+    case 1: return [c, -s];
+    case 2: return [-s, -c];
+    default: return [-c, s];
+  }
+}
+export function dsin(x: number): number { return dSinCos(x)[0]; }
+export function dcos(x: number): number { return dSinCos(x)[1]; }
+const ATAN_HI = [4.63647609000806093515e-01, 7.85398163397448278999e-01, 9.82793723247329054082e-01, 1.57079632679489655800e+00];
+const ATAN_LO = [2.26987774529616870924e-17, 3.06161699786838301793e-17, 1.39033110312309984516e-17, 6.12323399573676603587e-17];
+const AT = [3.33333333333329318027e-01, -1.99999999998764832476e-01, 1.42857142725034663711e-01, -1.11111104054623557880e-01,
+  9.09088713343650656196e-02, -7.69187620504482999495e-02, 6.66107313738753120669e-02, -5.83357013379057348645e-02,
+  4.97687799461593236017e-02, -3.65315727442169155270e-02, 1.62858201153657823623e-02];
+/** fdlibm atan (argument reduction to |x| < 7/16 and a degree-11 odd polynomial). */
+export function datan(x: number): number {
+  const neg = x < 0;
+  let a = neg ? -x : x;
+  let id = -1;
+  if (a >= 2.4375) { id = 3; a = -1 / a; } else if (a >= 1.1875) { id = 2; a = (a - 1.5) / (1 + 1.5 * a); } else if (a >= 0.6875) { id = 1; a = (a - 1) / (a + 1); } else if (a >= 0.4375) { id = 0; a = (2 * a - 1) / (2 + a); }
+  const z = a * a, w = z * z;
+  const s1 = z * (AT[0] + w * (AT[2] + w * (AT[4] + w * (AT[6] + w * (AT[8] + w * AT[10])))));
+  const s2 = w * (AT[1] + w * (AT[3] + w * (AT[5] + w * (AT[7] + w * AT[9]))));
+  const r = id < 0 ? a - a * (s1 + s2) : ATAN_HI[id] - ((a * (s1 + s2) - ATAN_LO[id]) - a);
+  return neg ? -r : r;
+}
+/** atan2(y, x) from datan (quadrants by sign; atan2(0, 0) = 0). */
+export function datan2(y: number, x: number): number {
+  if (x === 0) return y > 0 ? Math.PI / 2 : y < 0 ? -Math.PI / 2 : 0;
+  const a = datan(Math.abs(y / x));
+  if (x > 0) return y < 0 ? -a : a;
+  return y < 0 ? -(Math.PI - a) : Math.PI - a;
+}
+/** fdlibm log for x > 0: x = 2^k (1 + f), sqrt(2)/2 < 1 + f < sqrt(2), the exponent read from the bits (exact). */
+const LOG_DV = new DataView(new ArrayBuffer(8));
+export function dlog(x: number): number {
+  if (!(x > 0)) return x === 0 ? -Infinity : NaN;
+  if (x === Infinity) return x;
+  LOG_DV.setFloat64(0, x);
+  let hi = LOG_DV.getUint32(0);
+  let k = (hi >>> 20) - 1023;
+  if (k === -1023) { LOG_DV.setFloat64(0, x * 18014398509481984); hi = LOG_DV.getUint32(0); k = (hi >>> 20) - 1023 - 54; } // subnormal
+  LOG_DV.setUint32(0, (hi & 0x000fffff) | 0x3ff00000);
+  let m = LOG_DV.getFloat64(0);
+  if (m > Math.SQRT2) { m /= 2; k++; }
+  const f = m - 1, s = f / (2 + f), z = s * s, w = z * z;
+  const t1 = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01));
+  const t2 = z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)));
+  const R = t2 + t1, hfsq = 0.5 * f * f;
+  return k * 6.93147180369123816490e-01 - ((hfsq - (s * (hfsq + R) + k * 1.90821492927058770002e-10)) - f);
+}
+/** sqrt(x² + y²) with the exactly rounded sqrt (Math.hypot is implementation-approximated). */
+export function dhypot(x: number, y: number): number { return Math.sqrt(x * x + y * y); }
+
 /** Object yaw (+Z local = (sin yaw, cos yaw)) of a piece standing on side s and facing into its owner cell. */
 export function sideYaw(s: Side): number { return [0, -Math.PI / 2, Math.PI, Math.PI / 2][s]; }
-export function yawDir(yaw: number): [number, number] { return [Math.sin(yaw), Math.cos(yaw)]; }
+export function yawDir(yaw: number): [number, number] { return dSinCos(yaw); }
 /** Camera yaw (0 = looking toward -Z) that looks along the object-convention yaw. */
 export function cameraYaw(objectYaw: number): number { return wrap(objectYaw + Math.PI); }
 export function wrap(a: number): number {
@@ -536,7 +616,7 @@ export function propLocalColBoxes(kind: string): number[][] {
 
 /** Rotate local (x, z) by an object yaw (three.js rotation.y). */
 export function rotXZ(x: number, z: number, yaw: number): [number, number] {
-  const c = Math.cos(yaw), s = Math.sin(yaw);
+  const [s, c] = dSinCos(yaw);
   return [x * c + z * s, -x * s + z * c];
 }
 export function localToWorld(p: { pos: Vec3; yaw: number }, v: readonly number[]): Vec3 {
@@ -583,28 +663,29 @@ export function lightAnchorWorld(p: Pick<PropDef, 'kind' | 'pos' | 'yaw'>): Vec3
 /** Distance in XZ from a point to an oriented box footprint (0 inside). */
 export function pointBoxDistXZ(px: number, pz: number, b: Pick<SolidBox, 'cx' | 'cz' | 'hx' | 'hz' | 'yaw'>): number {
   const dx = px - b.cx, dz = pz - b.cz;
-  const c = Math.cos(b.yaw), s = Math.sin(b.yaw);
+  const [s, c] = dSinCos(b.yaw);
   const lx = dx * c - dz * s;
   const lz = dx * s + dz * c;
   const ex = Math.max(Math.abs(lx) - b.hx, 0), ez = Math.max(Math.abs(lz) - b.hz, 0);
-  return Math.hypot(ex, ez);
+  return dhypot(ex, ez);
 }
 /** World XZ half extents of a rotated box's AABB. */
 export function boxAabbXZ(b: Pick<SolidBox, 'hx' | 'hz' | 'yaw'>): [number, number] {
-  const c = Math.abs(Math.cos(b.yaw)), s = Math.abs(Math.sin(b.yaw));
+  const sc = dSinCos(b.yaw);
+  const c = Math.abs(sc[1]), s = Math.abs(sc[0]);
   return [c * b.hx + s * b.hz, s * b.hx + c * b.hz];
 }
 /** Separating-axis overlap test of two oriented rectangles in XZ (shrink = tolerance subtracted from both). */
 export function boxesOverlapXZ(a: Pick<SolidBox, 'cx' | 'cz' | 'hx' | 'hz' | 'yaw'>, b: Pick<SolidBox, 'cx' | 'cz' | 'hx' | 'hz' | 'yaw'>, shrink = 0): boolean {
   const axes: Array<[number, number]> = [];
   for (const o of [a, b]) {
-    const c = Math.cos(o.yaw), s = Math.sin(o.yaw);
+    const [s, c] = dSinCos(o.yaw);
     axes.push([c, -s], [s, c]); // local X and local Z in world
   }
   const dx = b.cx - a.cx, dz = b.cz - a.cz;
   for (const [axX, axZ] of axes) {
     const proj = (o: typeof a): number => {
-      const c = Math.cos(o.yaw), s = Math.sin(o.yaw);
+      const [s, c] = dSinCos(o.yaw);
       return Math.abs((c * axX - s * axZ) * (o.hx - shrink)) + Math.abs((s * axX + c * axZ) * (o.hz - shrink));
     };
     if (Math.abs(dx * axX + dz * axZ) >= proj(a) + proj(b)) return false;

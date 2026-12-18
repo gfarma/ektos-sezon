@@ -2,6 +2,10 @@
 // Browsers throttle main-thread timers in hidden tabs (Chrome: ≥ 1 s per wake-up), which would turn a 30 Hz sim into
 // slow motion for everyone when the host alt-tabs. A dedicated Worker's timers are not throttled that way, so when
 // Worker exists the beat comes from a tiny inline worker; otherwise (Node, tests) from setInterval.
+// The worker kind ALSO runs a main-thread setInterval at the same period: on a loaded machine the worker's beats can
+// stop arriving while the main thread itself runs on time (measured: a host dropped 72 Sim steps, ~2.4 s, while its
+// main thread never stalled for 250 ms), and then the main-thread beat keeps the loop going; in a hidden tab it is the
+// other way round. fn must tolerate extra calls: the host loop steps by elapsed time, so a second beat steps nothing more.
 
 export interface Ticker { readonly kind: 'worker' | 'interval'; stop(): void }
 
@@ -15,7 +19,8 @@ export function startTicker(periodMs: number, fn: () => void, prefer: 'worker' |
       URL.revokeObjectURL(url);
       w.onmessage = () => fn();
       w.postMessage(periodMs);
-      return { kind: 'worker', stop: () => { w.postMessage(0); w.terminate(); } };
+      const backup = setInterval(fn, periodMs);
+      return { kind: 'worker', stop: () => { clearInterval(backup); w.postMessage(0); w.terminate(); } };
     } catch {
       // fall through to setInterval (e.g. a CSP that forbids blob: workers)
     }

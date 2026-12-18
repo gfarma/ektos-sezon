@@ -131,6 +131,26 @@ test('4-player co-op over local transport', async ({ context }, info) => {
   expect(sp.life).toBe('spectator');
   expect(sp.camMode).toBe('camcorder');
 
+  // ── p3 films the (dormant) monster for a clip, so the debrief has a reel playing when the host leaves
+  const film = await es(host, `(() => { const sim = ES.sim(); const p = sim.players.get('p3'); const m = sim.monsters[0];
+    for (const d of [3, 2.5, 3.5, 4]) for (let k = 0; k < 16; k++) { const a = k * Math.PI / 8; const q = { x: p.pos.x + Math.cos(a) * d, y: 0, z: p.pos.z + Math.sin(a) * d };
+      if (!sim.nav.isWalkable(q) || sim.collision.overlapsCapsule(q, 0.3, 2)) continue;
+      if (!sim.collision.lineOfSight({ ...p.pos, y: 1.6 }, { x: q.x, y: 1.6, z: q.z })) continue;
+      m.pos = q; const dx = p.pos.x - q.x, dz = p.pos.z - q.z; m.yaw = Math.atan2(-dx, -dz);
+      return { at: q, p3: p.pos };
+    }
+    return null; })()`);
+  note('p3 films', JSON.stringify(film));
+  expect(film).not.toBeNull();
+  await p3.bringToFront();
+  await sleep(700);
+  await es(p3, `(() => { const e = ES.state().eye; const dx = ${film.at.x} - e.x, dy = 1.4 - e.y, dz = ${film.at.z} - e.z; ES.setLook(Math.atan2(-dx, -dz), Math.atan2(dy, Math.hypot(dx, dz))); })()`);
+  await p3.mouse.move(480, 270);
+  await p3.mouse.down({ button: 'right' });
+  await sleep(4500);
+  await p3.mouse.up({ button: 'right' });
+  await sleep(1500);
+
   // ── the round ends for everybody with the same outcome
   note('debugEnd', JSON.stringify(await es(host, `ES.debugEnd()`)));
   note('host sim after end', JSON.stringify(await es(host, `({ ended: ES.sim()?.ended, phase: ES.sim()?.phase, result: !!ES.sim()?.result })`)));
@@ -151,6 +171,60 @@ test('4-player co-op over local transport', async ({ context }, info) => {
   expect(outcomes, 'a page never got the round result').not.toContain('(none)');
   for (const o of outcomes) expect(o).toBe(outcomes[0]);
 
+  // ── the host leaves during the debrief: the others keep their debrief and its reel, they are only told
+  await p3.waitForFunction(() => (window as unknown as { __ES: { screen(): string } }).__ES.screen() === 'debrief', null, { timeout: 20_000 });
+  await sleep(500);
+  const before = await es(p3, '({ clips: ES.result().clips.length, reel: ES.reel() })');
+  note('p3 debrief before the host left', JSON.stringify(before));
+  expect(before.reel.playing, 'no reel plays on p3 (the case below needs one)').toBe(true);
+  await host.close();
+  await sleep(1500);
+  const mid = await es(p3, '({ screen: ES.screen(), err: ES.lastError(), reel: ES.reel(), toast: [...document.querySelectorAll(".es-toast, [class*=toast]")].map((e) => e.textContent).join(" | ") })');
+  note('p3 1.5 s after the host left', JSON.stringify(mid));
+  await sleep(1500);
+  const after = await es(p3, '({ screen: ES.screen(), err: ES.lastError(), reel: ES.reel() })');
+  note('p3 3 s after the host left', JSON.stringify(after));
+  expect(after.screen, 'the debrief was replaced by an error screen').toBe('debrief');
+  expect(after.err).toBe('host_left');
+  expect(mid.reel.framesDrawn, 'the reel stopped drawing when the host left').toBeGreaterThan(before.reel.framesDrawn);
+
+  const errors = logs.flatMap((l) => l.errors);
+  note('console errors', String(errors.length));
+  for (const e of errors) console.log('  ' + e);
+  expect(errors).toEqual([]);
+});
+
+// The host leaves in the seconds between the round's end and the debrief (tuning round.endScreenDelayS: the last
+// moments play out first). The client already has the result: it must still open its debrief, not an error screen.
+test('co-op: the host leaves right after the round ends', async ({ context }, info) => {
+  test.setTimeout(300_000);
+  const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[coop-end] ${type}: ${description}`); };
+  const host = await context.newPage();
+  const logs = [collect(host, 'host ')];
+  await host.goto(`/?${Q}&autostart=host&players=2&seed=778&name=Host`);
+  await host.waitForFunction(() => !!(window as unknown as { __ES?: { joinCode(): string | null } }).__ES?.joinCode(), null, { timeout: 30_000 });
+  const code = await es<string>(host, 'ES.joinCode()');
+  const p2 = await context.newPage();
+  logs.push(collect(p2, 'p2 '));
+  await p2.goto(`/?${Q}&autostart=join&code=${code}&name=Bot2`);
+  await waitReady(host, 120_000);
+  await waitReady(p2, 120_000);
+  await sleep(1000);
+  note('debugEnd', JSON.stringify(await es(host, 'ES.debugEnd()')));
+  await p2.waitForFunction(() => !!(window as unknown as { __ES: { result(): unknown } }).__ES.result(), null, { timeout: 20_000 });
+  const atEnd = await es(p2, '({ screen: ES.screen(), result: ES.result().outcome })');
+  note('p2 when the result came', JSON.stringify(atEnd));
+  expect(atEnd.screen, 'the case needs the result to arrive before the debrief opens').toBe('round');
+  await host.close();
+  await sleep(500);
+  const mid = await es(p2, '({ screen: ES.screen(), err: ES.lastError() })');
+  note('p2 0.5 s after the host left', JSON.stringify(mid));
+  await p2.waitForFunction(() => (window as unknown as { __ES: { screen(): string } }).__ES.screen() !== 'round', null, { timeout: 15_000 });
+  await sleep(500);
+  const after = await es(p2, '({ screen: ES.screen(), err: ES.lastError(), reel: ES.reel() })');
+  note('p2 after', JSON.stringify(after));
+  expect(after.err).toBe('host_left');
+  expect(after.screen, 'the debrief was replaced by an error screen').toBe('debrief');
   const errors = logs.flatMap((l) => l.errors);
   note('console errors', String(errors.length));
   for (const e of errors) console.log('  ' + e);

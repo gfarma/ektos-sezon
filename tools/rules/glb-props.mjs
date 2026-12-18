@@ -18,7 +18,9 @@
 //   kit: as kit.json "pieces"; door leaves (incl. wave 2 KIT_door_fire_leaf): hinge axis at the origin on the leaf's -X
 //        edge, leaf x in [0, w], bottom 1 cm above the floor (y in [gapH/2, gapH/2 + h]); z is the leaf thickness plus
 //        handles (not checked). Doorway-type pieces (doorway, double, exit, stairs) carry ANCHOR_hinge_L*/R* at
-//        -/+(opening/2 - gapW/2) on the edge line; exit and stairs carry ANCHOR_sign* at (0, exit_sign.mount, wallT + 0.01).
+//        -/+(opening/2 - gapW/2) on the edge line; exit and stairs carry ANCHOR_sign* at (0, exit_sign.mount, wallT + d),
+//        d = 0.01 on the exit (its sign plate) and 0.003 on the stairs (its transom panel). Sign zones: no geometry of a
+//        doorway-type piece stands in front of the level's plaques (floors.json door_out / door_above_out rules, see SIGN_*).
 //   pool (wave 2, the only kit allowed below y = 0): KIT_pool_basin is x, z in [-cell/2, cell/2], y in
 //        [-poolDepth, poolWaterY] with a flat M_pool_water plane at poolWaterY and a flat M_pool_tile floor at
 //        -poolDepth; KIT_pool_side (half-wall frame) is x in [-cell/2, cell/2], y in [-poolDepth, 0], z in [0, coping]
@@ -68,7 +70,20 @@ const POOL_COPING = (kit) => kit.poolCoping ?? 0.3;
 const POOL_TOL = 0.002; // m, water plane / basin floor / coping top heights
 // Doorway pieces and their opening width (hinge anchors at -/+(opening/2 - gapW/2) on the edge line).
 const HINGED = (kit) => ({ KIT_wall_doorway: kit.doorW, KIT_wall_exit: kit.doorW, KIT_wall_double: kit.doubleDoorW, KIT_wall_stairs: kit.doorW });
-const SIGNED = new Set(['KIT_wall_exit', 'KIT_wall_stairs']); // carry ANCHOR_sign* = the exit_sign's final pose
+// pieces carrying ANCHOR_sign* = the exit_sign's final pose, and its z beyond the wall face: the exit's sign plate
+// face (1 cm), the stairs' transom panel face (kit.py TRANSOM_P, 3 mm)
+const SIGNED = new Map([['KIT_wall_exit', 0.01], ['KIT_wall_stairs', 0.003]]);
+// Where the level hangs its plaques (level/generator.ts placeSign): SIGN_PROUD in front of the wall face, door_out signs
+// beside the opening from opening/2 + SIGN_GAP, door_above_out signs centred over the door. Nothing of a doorway-type
+// piece may stand in front of them (wave-2 review: a blank plate on KIT_wall_stairs hid the stair signs above the door
+// and its 11 cm fire frame covered the inner centimetre of the plaques beside it). door_above_out zones apply to the
+// pieces a floors.json zone maps its doorway to (KIT_wall_stairs: a transom panel under them); the wave-1 doorway,
+// double and exit pieces run the picture rail (12 mm proud, y 2.3875..2.4125) across that band by contract (kit.py
+// header: whatever sits on a trim band stands >= 1.9 cm proud), which is the level's to honour.
+const SIGN_PROUD = 0.006;
+const SIGN_GAP = 0.1;
+const SIGN_STEP = 0.01; // m, sample spacing over a sign rectangle
+const SIGN_EPS = 0.0002; // m, geometry this far in front of the sign plane counts as covering it
 
 // ------------------------------------------------------------------------------------------- math
 
@@ -298,8 +313,80 @@ function minDist(triPos, p) {
   return best;
 }
 
-/** Expected root nodes per GLB, derived from the configs (single source). */
-export function expectations(kit, props) {
+/** Sign rectangles (piece frame: x along the wall, y up) per doorway-type piece, from floors.json template signs:
+ * Map piece -> [{ x0, x1, y0, y1, key, at }]. door_out rules go on every doorway-type piece (any can be a room's main
+ * door) where the generator can fit them; door_above_out rules on the piece the template's zone maps its doorway to. */
+export function signZones(kit, floors) {
+  const out = new Map();
+  if (!floors?.floors) return out;
+  const T = kit.wallT;
+  const add = (piece, z) => {
+    const l = out.get(piece) ?? [];
+    if (!l.some((q) => q.x0 === z.x0 && q.x1 === z.x1 && q.y0 === z.y0 && q.y1 === z.y1)) l.push(z);
+    out.set(piece, l);
+  };
+  const zonePiece = {};
+  for (const f of Object.values(floors.floors)) for (const [zid, z] of Object.entries(f.zones ?? {})) if (z?.pieces?.doorway) zonePiece[zid] = z.pieces.doorway;
+  const opening = HINGED(kit);
+  for (const f of Object.values(floors.floors)) {
+    for (const tpl of Object.values(f.templates ?? {})) {
+      for (const s of tpl?.signs ?? []) {
+        const [w, h] = s.size;
+        const y = s.y ?? floors.signDefaults?.y ?? 1.5;
+        const r = (x0, x1) => ({ x0, x1, y0: y - h / 2, y1: y + h / 2, key: s.key, at: s.at });
+        if (s.at === 'door_out') {
+          for (const [piece, ow] of Object.entries(opening)) {
+            const a = ow / 2 + SIGN_GAP;
+            if (a + w > kit.cell / 2 - T) continue; // the generator does not place it there
+            add(piece, r(a, a + w));
+            add(piece, r(-a - w, -a));
+          }
+        } else if (s.at === 'door_above_out' && zonePiece[tpl.zone]) {
+          if (y - h / 2 < kit.doorH + 0.02 || y + h / 2 > kit.wallH - 0.02) continue;
+          add(zonePiece[tpl.zone], r(-w / 2, w / 2));
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** Sample a sign rectangle every SIGN_STEP; a point is covered when a triangle of the piece stands in front of the sign
+ * plane zSign there. Returns { samples, hits, maxZ }. */
+export function signCover(triPos, z, zSign) {
+  const tris = [];
+  for (let i = 0; i < triPos.length; i += 9) {
+    const t = triPos.slice(i, i + 9);
+    if (Math.max(t[2], t[5], t[8]) <= zSign + SIGN_EPS) continue;
+    if (Math.max(t[0], t[3], t[6]) < z.x0 || Math.min(t[0], t[3], t[6]) > z.x1 || Math.max(t[1], t[4], t[7]) < z.y0 || Math.min(t[1], t[4], t[7]) > z.y1) continue;
+    tris.push(t);
+  }
+  let samples = 0, hits = 0, maxZ = -Infinity;
+  const nx = Math.max(1, Math.round((z.x1 - z.x0) / SIGN_STEP)), ny = Math.max(1, Math.round((z.y1 - z.y0) / SIGN_STEP));
+  for (let i = 0; i <= nx; i++) {
+    for (let j = 0; j <= ny; j++) {
+      // inset 1 mm: a face that only touches the sign's edge does not cover it
+      const x = z.x0 + 0.001 + (z.x1 - z.x0 - 0.002) * i / nx, y = z.y0 + 0.001 + (z.y1 - z.y0 - 0.002) * j / ny;
+      samples++;
+      let top = -Infinity;
+      for (const t of tris) {
+        const d = (t[4] - t[7]) * (t[0] - t[6]) + (t[6] - t[3]) * (t[1] - t[7]);
+        if (Math.abs(d) < 1e-12) continue; // edge-on to the wall: covers nothing
+        const a = ((t[4] - t[7]) * (x - t[6]) + (t[6] - t[3]) * (y - t[7])) / d;
+        const b = ((t[7] - t[1]) * (x - t[6]) + (t[0] - t[6]) * (y - t[7])) / d;
+        const c = 1 - a - b;
+        if (a < 0 || b < 0 || c < 0) continue;
+        top = Math.max(top, a * t[2] + b * t[5] + c * t[8]);
+      }
+      if (top > zSign + SIGN_EPS) { hits++; maxZ = Math.max(maxZ, top); }
+    }
+  }
+  return { samples, hits, maxZ };
+}
+
+/** Expected root nodes per GLB, derived from the configs (single source). floors (floors.json) adds the sign zones. */
+export function expectations(kit, props, floors = null) {
+  const zones = signZones(kit, floors);
   const out = [];
   const c = kit.cell, H = kit.wallH, T = kit.wallT, P = kit.pillar;
   // kit material slots, plus the material names the piece descriptions spell out (M_pool_water, M_pool_tile...)
@@ -329,11 +416,12 @@ export function expectations(kit, props) {
     if (hinged[piece] !== undefined) {
       anchors.push(['ANCHOR_hinge_L', [-hinged[piece] / 2 + L.gapW / 2, 0, 0]], ['ANCHOR_hinge_R', [hinged[piece] / 2 - L.gapW / 2, 0, 0]]);
     }
-    if (SIGNED.has(piece)) anchors.push(['ANCHOR_sign', [0, signMount, T + 0.01]]);
+    if (SIGNED.has(piece)) anchors.push(['ANCHOR_sign', [0, signMount, T + SIGNED.get(piece)]]);
     const slab = piece.startsWith('KIT_wall') ? { min: [-c / 2, 0, 0], max: [c / 2, H, T] } : null;
     const pillarBody = piece === 'KIT_pillar' ? T : null;
     const triBudget = piece.startsWith('KIT_wall') ? TRI_BUDGET_WALL_PIECE[piece] ?? TRI_BUDGET_WALL : null;
-    out.push({ glb: 'kit', node: piece, min, max, cls: 'kit', big: true, floor, mats: kitAllowed, children, anchors, slab, pillarBody, pool, triBudget });
+    const signs = zones.get(piece) ?? [];
+    out.push({ glb: 'kit', node: piece, min, max, cls: 'kit', big: true, floor, mats: kitAllowed, children, anchors, slab, pillarBody, pool, triBudget, signs });
   }
   for (const [node, w] of [['KIT_door_leaf', kit.doorW - L.gapW], ['KIT_door_double_leaf', (kit.doubleDoorW - L.gapW) / 2 - 0.005], ['KIT_door_exit_leaf', kit.doorW - L.gapW],
     ['KIT_door_fire_leaf', kit.doorW - L.gapW]]) {
@@ -427,6 +515,20 @@ export function check(expect, inspected, opts = {}) {
       const proud = n.max[2] - e.slab.max[2];
       if (proud > TRIM_PROUD_MAX) violations.push(`${e.glb}.glb ${e.node}: trims stand ${(proud * 100).toFixed(2)} cm proud of the wall face (> ${(TRIM_PROUD_MAX * 100).toFixed(2)} cm)`);
     }
+    let signStat = null;
+    if (e.signs?.length) {
+      const zSign = e.slab.max[2] + SIGN_PROUD;
+      signStat = { zones: e.signs.length, samples: 0, hits: 0 };
+      for (const z of e.signs) {
+        const r = signCover(n.triPos, z, zSign);
+        signStat.samples += r.samples;
+        signStat.hits += r.hits;
+        if (r.hits) {
+          violations.push(`${e.glb}.glb ${e.node}: ${r.hits} of ${r.samples} points of the level's ${z.at} sign ${z.key} (x ${z.x0.toFixed(3)}..${z.x1.toFixed(3)}, ` +
+            `y ${z.y0.toFixed(3)}..${z.y1.toFixed(3)}, ${SIGN_PROUD * 1000} mm proud) are covered by geometry up to ${((r.maxZ - e.slab.max[2]) * 1000).toFixed(1)} mm proud`);
+        }
+      }
+    }
     if (e.pillarBody !== null && e.pillarBody !== undefined) {
       const b = n.matBox.get('M_wall');
       if (!b) violations.push(`${e.glb}.glb ${e.node}: no M_wall body`);
@@ -475,7 +577,7 @@ export function check(expect, inspected, opts = {}) {
       if (eyeClear < EYE_CLEARANCE) violations.push(`${e.glb}.glb ${e.node}: hide eye ${f3(e.eye)} only ${(eyeClear * 100).toFixed(1)} cm from geometry (< ${EYE_CLEARANCE * 100} cm)`);
     }
     stats.push({ glb: e.glb, node: e.node, err, sizeErr: e.cls !== 'kit' ? sizeErr : null, minY: n.min[1], tris: n.tris, uv1: `${n.primsUV1}/${n.prims}`, eyeClear, decals: decalStat,
-      slab: e.slab ? n.matBox.get('M_wall') ?? null : null, proud: e.slab ? n.max[2] - e.slab.max[2] : null,
+      slab: e.slab ? n.matBox.get('M_wall') ?? null : null, proud: e.slab ? n.max[2] - e.slab.max[2] : null, signs: signStat,
       pillar: e.pillarBody != null && n.matBox.get('M_wall') ? n.matBox.get('M_wall').max[0] - e.pillarBody : null });
   }
   let bytes = 0;
@@ -506,7 +608,8 @@ export async function inspectAll(dir = MODELS) {
 export async function run() {
   const kit = loadJson('src/config/kit.json');
   const props = loadJson('src/config/props.json');
-  const { checked, violations } = check(expectations(kit, props), await inspectAll());
+  const floors = loadJson('src/config/floors.json');
+  const { checked, violations } = check(expectations(kit, props, floors), await inspectAll());
   return { checked, violations };
 }
 
@@ -555,12 +658,14 @@ function plantDoc(nodes) {
  * 2 cm bbox tolerance), a wall slab 6 mm too thick, trims 1.9 cm proud, a pillar body flush with the walls' room face,
  * a mirrored poster; wave 2: a boiler 5 cm too tall, a bar stool 3 cm too wide but centred (1.5 cm per side), a
  * 708-triangle window half-wall (budget 700), pool water 5 cm too high, a pool coping 2 cm above the floor, a
- * stairs hinge anchor 10 cm off, AO as JPEG, a 3072 KTX2 AO, a KTX2 AO without its last mips. Every kind must be caught
+ * stairs hinge anchor 10 cm off, a blank plate over the stair door's sign, an 11 cm fire frame over the plaques
+ * beside it, AO as JPEG, a 3072 KTX2 AO, a KTX2 AO without its last mips. Every kind must be caught
  * and every correct control must pass, or the self test reports nothing (INVALID). */
 export async function selftest() {
   const kit = loadJson('src/config/kit.json');
   const props = loadJson('src/config/props.json');
-  const exp = expectations(kit, props);
+  const floors = loadJson('src/config/floors.json');
+  const exp = expectations(kit, props, floors);
   const byNode = (nm) => exp.find((x) => x.node === nm);
   const kinds = [];
   const caughtBy = (res, re) => res.violations.filter((s) => re.test(s));
@@ -620,10 +725,19 @@ export async function selftest() {
   const st = plantDoc([{ name: 'KIT_wall_stairs', prims: [{ mat: 'M_wall', boxes: [[[-c / 2, 0, 0], [c / 2, H, T]]] }] }]);
   const L = LEAF(kit);
   const hinges = (dx) => new Map([['ANCHOR_hinge_L_stairs', { pos: [-kit.doorW / 2 + L.gapW / 2 + dx, 0, 0] }], ['ANCHOR_hinge_R_stairs', { pos: [kit.doorW / 2 - L.gapW / 2, 0, 0] }],
-    ['ANCHOR_sign_stairs', { pos: [0, props.props.exit_sign?.mount ?? 2.35, T + 0.01] }]]);
+    ['ANCHOR_sign_stairs', { pos: [0, props.props.exit_sign?.mount ?? 2.35, T + SIGNED.get('KIT_wall_stairs')] }]]);
   const stNode = st.nodes.get('KIT_wall_stairs');
   const stDoc = (dx) => ({ ...st, nodes: new Map([['KIT_wall_stairs', { ...stNode, children: hinges(dx) }]]) });
   kinds.push(['hinge', caughtBy(check([byNode('KIT_wall_stairs')], { kit: stDoc(0.1) }, { only: true }), /ANCHOR_hinge_L at/)]);
+  // 14b-c: the stairs piece with a blank 46 x 26 cm plate 1 cm proud over the door (the wave-2 review's finding: it hid
+  // the stair signs above the door) and with an 11 cm fire frame face reaching x = 0.61 (the door_out plaques start at 0.60)
+  const stE = { ...byNode('KIT_wall_stairs'), anchors: [] };
+  const stSigns = (extra) => plantDoc([{ name: 'KIT_wall_stairs', prims: [{ mat: 'M_wall', boxes: [[[-c / 2, 0, 0], [c / 2, H, T]]] }, { mat: 'M_metal_painted', boxes: extra }] }]);
+  const legs = (fw) => [[[-kit.doorW / 2 - fw, 0, T], [-kit.doorW / 2, H, T + 0.018]], [[kit.doorW / 2, 0, T], [kit.doorW / 2 + fw, H, T + 0.018]]];
+  const transom = [[[-kit.doorW / 2, kit.doorH + 0.07, T], [kit.doorW / 2, H, T + 0.003]]];
+  const signCheck = (extra) => check([stE], { kit: stSigns(extra) }, { only: true });
+  kinds.push(['sign-above', caughtBy(signCheck([...legs(0.07), ...transom, [[-0.23, 2.32, T], [0.23, 2.58, T + 0.01]]]), /door_above_out sign .* covered/)]);
+  kinds.push(['sign-beside', caughtBy(signCheck([...legs(0.11), ...transom]), /door_out sign .* covered/)]);
   // 15-17: AO stored as JPEG; a 3072 KTX2 (non-power-of-two BC7 chain); a 4096 KTX2 missing its last 3 mip levels
   const tex = (t, req = ['KHR_texture_basisu']) => ({ textures: [t], required: req });
   const ktx = (s, levels) => ({ name: 'AO', mime: 'image/ktx2', ktx2: { valid: true, vkFormat: 0, width: s, height: s, levels } });
@@ -648,6 +762,7 @@ export async function selftest() {
     ...caughtBy(check([byNode('KIT_pool_basin')], { kit: basin(WY) }, { only: true }), /water plane|basin floor|M_pool_tile reaches|no M_pool|below the floor|bbox \(/),
     ...caughtBy(check([byNode('KIT_pool_side')], { kit: side(0) }, { only: true }), /coping|above the floor beside|M_pool_tile reaches|no M_pool|below the floor|bbox \(/),
     ...caughtBy(check([byNode('KIT_wall_stairs')], { kit: stDoc(0) }, { only: true }), /ANCHOR_/),
+    ...caughtBy(signCheck([...legs(0.07), ...transom]), /sign .* covered/),
     ...checkAOTextures('props', tex(ktx(4096, 13))),
     ...checkAOTextures('held', tex({ name: 'AO', mime: 'image/jpeg', ktx2: null }, [])),
   ];

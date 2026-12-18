@@ -26,6 +26,10 @@ export interface ExitCfg {
   finale?: boolean;
   /** Once one of its items is picked up the monster hunts relentlessly. */
   relentlessAfterPickup?: boolean;
+  /** ... that many seconds after the pickup (a head start; the monster is awake and hunting normally meanwhile). */
+  relentlessDelayS?: number;
+  /** HUD text once this exit is done (default obj.exit.open: 'the exit is open, get out'). */
+  openTextKey?: string;
 }
 export interface ShotCfg {
   weight: number; target: string; params: Record<string, number[]>; textKey: string; perMonster: boolean; roomVariant?: boolean;
@@ -49,6 +53,7 @@ export interface ObjectiveRuntime {
   delivered: Record<string, number>;
   finale: boolean;
   relentlessAfterPickup: boolean;
+  relentlessDelayS: number;
   target: ShotTarget;
   holdS: number; // seconds of footage needed
   distM: number | null; // max distance (monster_close / anomaly)
@@ -143,12 +148,30 @@ export function filmPoint(ctx: FinderCtx, target: Vec3, range: number): Vec3 | n
       if (d > range || d < E.filmMinM) continue;
       const p = { x: target.x + dx, y: 0, z: target.z + dz };
       if (!nav.isWalkable(p)) continue;
-      if (!losSlack(collision, withY(p, TUNING.player.eyeStand), target, CAMCORDER.losSlackM)) continue;
+      if (!losSlack(collision, withY(p, TUNING.player.eyeStand), target, CAMCORDER.losSlackM, true)) continue;
       cands.push({ p, d });
     }
   }
   cands.sort((a, b) => a.d - b.d || a.p.x - b.p.x || a.p.z - b.p.z);
-  for (const c of cands.slice(0, E.filmPathTries)) if (reachable(ctx, c.p, false)) return c.p;
+  return firstReachable(ctx, cands);
+}
+
+/**
+ * The nearest candidate the players can walk to from the spawn (start door states). At most filmPathTries route
+ * searches, and at most filmRoomFailCap failures per room: a wall-mounted target is "seen" (within the line-of-sight
+ * slack) from the far side of its wall too, and a locked room behind it must not use up every try.
+ */
+function firstReachable(ctx: FinderCtx, cands: ReadonlyArray<{ p: Vec3; d: number }>): Vec3 | null {
+  const fails = new Map<string, number>();
+  let tries = 0;
+  for (const c of cands) {
+    if (tries >= E.filmPathTries) break;
+    const room = ctx.nav.zoneAt(c.p)?.room ?? '';
+    if ((fails.get(room) ?? 0) >= E.filmRoomFailCap) continue;
+    tries++;
+    if (reachable(ctx, c.p, false)) return c.p;
+    fails.set(room, (fails.get(room) ?? 0) + 1);
+  }
   return null;
 }
 
@@ -282,8 +305,7 @@ function interactSearch(ctx: FinderCtx, pos: Vec3, step: number): Vec3 | null {
     }
   }
   cands.sort((a, b) => a.d - b.d || a.p.x - b.p.x || a.p.z - b.p.z);
-  for (const c of cands.slice(0, E.filmPathTries)) if (reachable(ctx, c.p, false)) return c.p;
-  return null;
+  return firstReachable(ctx, cands);
 }
 const ipCache = new WeakMap<LevelLayout, Map<string, Vec3 | null>>();
 
@@ -361,7 +383,7 @@ export function chooseObjective(ctx: FinderCtx, rng: Rng): ObjectiveRuntime {
   const delivered: Record<string, number> = {};
   for (const k of Object.keys(needs)) delivered[k] = 0;
   return {
-    state, realItems, needs, delivered, finale: !!ex.finale, relentlessAfterPickup: !!ex.relentlessAfterPickup,
+    state, realItems, needs, delivered, finale: !!ex.finale, relentlessAfterPickup: !!ex.relentlessAfterPickup, relentlessDelayS: ex.relentlessDelayS ?? 0,
     target, holdS: seconds, distM, hold: {}, activeUntil: -Infinity,
   };
 }
@@ -375,7 +397,9 @@ function displayParam(v: string | number): string | number {
 /** String keys + params for the HUD. Keys live in src/config/strings/objectives.el.json. */
 export function objectiveText(s: ObjectiveState, monster: MonsterKind): { exit: { key: string; params: Record<string, string | number> }; shot: { key: string; params: Record<string, string | number> } } {
   const ex = EXIT_CFG[s.exit.kind];
-  const exitKey = s.exit.open ? 'obj.exit.open' : ex.textKey;
+  // a finale exit is done when its items are in (its exit door never opens: the round ends there)
+  const done = s.exit.open || (!!ex.finale && s.exit.required > 0 && s.exit.inserted >= s.exit.required);
+  const exitKey = done ? ex.openTextKey ?? 'obj.exit.open' : ex.textKey;
   const sc = SHOT_CFG[s.shot.kind];
   let shotKey = sc.textKey;
   if (sc.perMonster) shotKey += `.${monster}`;

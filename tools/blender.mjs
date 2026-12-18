@@ -13,6 +13,9 @@
 // read KTX2, so `preview` renders from that copy. UASTC, not ETC1S: measured in the browser on the 2048 props atlas,
 // ETC1S gave mean |err| 3.7/255 (p99 26, max 155), UASTC 0.7 (p99 6, max 14); RDO 1/3 saved 10-14 % of the file at
 // 1.7x / 2.8x the error.
+// ES_MODELS_OUT=<dir>: build, encode and verify into <dir> instead of public/assets/models (blender/common.py reads the
+// same variable), with the Blender JPEG copies beside them: a rebuild to compare sha256 against the shipped GLBs then
+// never touches the files other workstreams are loading.
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, openSync, closeSync, readFileSync, existsSync, readdirSync, copyFileSync, statSync } from 'node:fs';
 import { join, resolve, basename } from 'node:path';
@@ -24,7 +27,9 @@ import { expectations, check, inspectAll, ktx2Info, KTX2_GLBS } from './rules/gl
 const REPO = resolve(import.meta.dirname, '..');
 const BLENDER = process.env.BLENDER ?? 'C:/Program Files/Blender Foundation/Blender 5.1/blender.exe';
 const LOGS = join(REPO, 'blender', '_logs');
-const MODELS = join(REPO, 'public', 'assets', 'models');
+const OUT = process.env.ES_MODELS_OUT ? resolve(process.env.ES_MODELS_OUT) : null;
+const MODELS = OUT ?? join(REPO, 'public', 'assets', 'models');
+const JPEGS = OUT ?? LOGS; // where the Blender (JPEG AO) copy of a KTX2 GLB is kept
 const UASTC = { isUASTC: true, uastcLDRQualityLevel: 2, needSupercompression: true, enableRDO: false };
 // KTX2_GLBS (tools/rules/glb-props.mjs): kit, props, items; held.glb keeps its JPEG AO (see there).
 
@@ -35,7 +40,7 @@ async function aoToKTX2(name) {
   const doc = await io.read(path);
   const texs = doc.getRoot().listTextures().filter((t) => t.getMimeType() !== 'image/ktx2');
   if (!texs.length) { console.log(`KTX2 ${name}.glb: no JPEG/PNG texture (already KTX2?)`); return true; }
-  copyFileSync(path, join(LOGS, `${name}.jpeg.glb`));
+  copyFileSync(path, join(JPEGS, `${name}.jpeg.glb`));
   const sharp = (await import('sharp')).default;
   const { encodeToKTX2 } = await import('ktx2-encoder');
   for (const tex of texs) {
@@ -59,7 +64,7 @@ async function aoToKTX2(name) {
   }
   doc.createExtension(KHRTextureBasisu).setRequired(true);
   await io.write(path, doc);
-  console.log(`KTX2 ${name}.glb: ${(statSync(join(LOGS, `${name}.jpeg.glb`)).size / 1024).toFixed(0)} KB -> ${(statSync(path).size / 1024).toFixed(0)} KB, ` +
+  console.log(`KTX2 ${name}.glb: ${(statSync(join(JPEGS, `${name}.jpeg.glb`)).size / 1024).toFixed(0)} KB -> ${(statSync(path).size / 1024).toFixed(0)} KB, ` +
     `sha256 ${createHash('sha256').update(readFileSync(path)).digest('hex').slice(0, 16)}`);
   return true;
 }
@@ -69,8 +74,9 @@ function runBlender(script, args, token, logName) {
   const logPath = join(LOGS, `${logName}.log`);
   const fd = openSync(logPath, 'w');
   const t0 = Date.now();
+  // props.py alone took 2,522 s (42 min) on wave 2's 4096x2048 props AO bake: 45 min left no headroom on a busy machine
   const res = spawnSync(BLENDER, ['-b', '--factory-startup', '--python-exit-code', '1', '--python', join(REPO, 'blender', script), '--', ...args], {
-    stdio: ['ignore', fd, fd], cwd: REPO, timeout: 45 * 60 * 1000, windowsHide: true,
+    stdio: ['ignore', fd, fd], cwd: REPO, timeout: 120 * 60 * 1000, windowsHide: true,
   });
   closeSync(fd);
   const log = readFileSync(logPath, 'utf8');
@@ -88,8 +94,9 @@ function runBlender(script, args, token, logName) {
 async function verify(only) {
   const kit = JSON.parse(readFileSync(join(REPO, 'src/config/kit.json'), 'utf8'));
   const props = JSON.parse(readFileSync(join(REPO, 'src/config/props.json'), 'utf8'));
-  const ins = await inspectAll(join(REPO, 'public/assets/models'));
-  let exp = expectations(kit, props);
+  const floors = JSON.parse(readFileSync(join(REPO, 'src/config/floors.json'), 'utf8'));
+  const ins = await inspectAll(MODELS);
+  let exp = expectations(kit, props, floors);
   if (only) exp = exp.filter((e) => only.includes(e.glb));
   const sub = {};
   for (const g of only ?? Object.keys(ins)) sub[g] = ins[g];
@@ -159,7 +166,7 @@ if (cmd === 'preview') {
   const [glb, outdir, px = '320'] = rest;
   const name = basename(glb, '.glb');
   // Blender cannot decode KTX2: render the Blender (JPEG) copy of a pipeline GLB when there is one
-  const jpeg = join(LOGS, `${name}.jpeg.glb`);
+  const jpeg = join(JPEGS, `${name}.jpeg.glb`);
   const isKtx = (JSON.stringify(glbJsonSafe(resolve(glb)).extensionsUsed ?? [])).includes('KHR_texture_basisu');
   const src = isKtx && existsSync(jpeg) ? jpeg : resolve(glb);
   if (src !== resolve(glb)) console.log(`preview: ${basename(glb)} carries KTX2 AO; rendering its Blender copy ${src}`);

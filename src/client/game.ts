@@ -15,7 +15,7 @@ import { t } from '../core/strings';
 import { generateLevel } from '../level/generator';
 import { CollisionWorld } from '../level/collision';
 import { buildGrayLevelView, type BuildLevelView, type LevelView } from './grayview';
-import { LightPool } from '../render/lights';
+import { LightPool, layoutRoomOf, withLayoutRooms } from '../render/lights';
 import { Atmosphere } from '../render/atmosphere';
 import { PostChain } from '../render/post';
 import { LAYER, setCameraMode, type CameraMode } from '../render/layers';
@@ -34,20 +34,20 @@ import { CLIENT, DEG } from './config';
 import type { UrlParams } from './params';
 import { Input, resolveBindings } from './player/input';
 import { LocalPlayerController, NO_MOVE, StepClock, viewDir, wrapAngle, type MoveInput } from './player/controller';
-import { pickDowned, pickInteractable, promptKey, type InteractTarget } from './player/interact';
+import { pickDowned, pickInteractable, promptKey, type InteractKind, type InteractTarget } from './player/interact';
 import { clampHideLook, HideOverlay, HideTween, hideViewYaw } from './player/hiding';
 import { PingMarkers, PingWheel } from './player/pings';
 import { ReviveRings } from './player/rings';
 import { SpectatorCam } from './player/spectator';
 import { catchCamPose, catchDuration, type CamPose } from './player/catchcam';
 import { ViewModel } from './player/viewmodel';
-import { getMaterial, materialDef } from '../render/materials';
+import { getMaterial, materialDef, updateMaterials } from '../render/materials';
 import { RoundModel, doorSound, itemSound } from './model';
 import { cellAt, proximity01, smoothProximity, stepRate, stepSoundFor, stepVolume } from './present';
 import { loadHeldModels } from './assets';
 import { AbilityClock, DriftCheck, abilityKeys, hunterTuning, lungeOf, monsterDef } from './hunt';
 import { ReplayRecorder } from '../replay/log';
-import { createNoiseRings, createWetPrints, type DecalsLike, type NoiseRingsLike } from './fx';
+import { createNoiseRings, createWetPrints, guestFlashMount, type DecalsLike, type NoiseRingsLike } from './fx';
 
 // The real level view (level workstream) when it is in the build, else the client graybox (src/client/grayview.ts).
 const VIEW_MODULE = import.meta.glob<{ buildLevelView: BuildLevelView }>('../level/view.ts');
@@ -66,6 +66,8 @@ function hideSound(kind: string | undefined, i: 0 | 1): string {
   return (m[kind ?? ''] ?? m.default)[i];
 }
 const PLAY_PHASES: RoundPhase[] = ['arrival', 'play', 'escape', 'closing'];
+/** What the monster player's E reaches (simcore hunterUse): doors, and hide spots (opened: whoever is inside is caught). */
+const HUNTER_USE: ReadonlySet<InteractKind> = new Set<InteractKind>(['door', 'hide']);
 
 export interface GameDeps {
   rc: RenderContext;
@@ -95,6 +97,12 @@ interface RemoteMonster {
   los: boolean;
   losT: number;
   snap: MonsterSnap | null;
+  /** the body was moving in the last frame (client.json monsterMoveSounds: the cue when it starts again) */
+  moving: boolean;
+  /** seconds until the next 'near' cue may play (client.json monsterNearSounds) */
+  nearT: number;
+  /** pool remote light this body carries (the Guest in 214 passing as a survivor), -1 = none */
+  flashIdx: number;
 }
 
 /** Hunt mode: the local player plays the monster. */
@@ -129,6 +137,8 @@ export interface RoundStage {
   rc: RenderContext;
   /** frames + events recorded by this client during the round (used when RoundResult.reel is absent) */
   recorder: ReplayRecorder;
+  /** the hide-spot view overlay on the camera (hidden; the reel shows it while a clip is filmed from a hide spot) */
+  overlay: HideOverlay;
   /** free everything (the owner calls it once) */
   dispose(): void;
 }
@@ -195,7 +205,9 @@ interface Round {
   camMode: CameraMode;
   /** programs after the load-time compile (perf: must not grow) */
   programsAtStart: number;
-  stats: { framesIn: number; intentsSent: number; actionsSent: number; eventsIn: number; snapsIn: number; corrections: number; reconciles: number; abilitiesSent: number; noiseEvents: number; noiseRings: number; wetPrints: number };
+  /** seconds until a monster's 'spot' sting may play again (client.json monsterCues.spot) */
+  spotT: number;
+  stats: { framesIn: number; intentsSent: number; actionsSent: number; eventsIn: number; snapsIn: number; corrections: number; reconciles: number; abilitiesSent: number; noiseEvents: number; noiseRings: number; wetPrints: number; hunterUses: number; heldDenied: number; spotStings: number };
 }
 
 let audioInitFor: WeakSet<AudioEngine> | null = null;
@@ -302,9 +314,10 @@ export class GameClient {
       const hunting = role === 'monster' && start.mode === 'hunt';
 
       const lights = new LightPool(scene, quality);
-      lights.setFixtures(view.fixtures());
+      // fixtures carry their room from the layout (exact for wall-mounted ones, a cell lookup can land next door)
+      lights.setFixtures(withLayoutRooms(view.fixtures(), layout));
       // a pool light serves a fixture in the viewer's room or in sight of the viewer, never one behind a wall
-      lights.setVisibility((a, b) => collision.lineOfSight(a, b), (p) => cellAt(layout, p)?.room ?? null);
+      lights.setVisibility((a, b) => collision.lineOfSight(a, b), layoutRoomOf(layout));
       const amb = view.ambient?.(); // the level's fixed fill (the graybox has none)
       if (amb) lights.setAmbient(amb.color, amb.intensity);
       lights.attachToCamera(this.camera);
@@ -351,10 +364,18 @@ export class GameClient {
         remotes.set(r.id, { id: r.id, view: v, clock: new StepClock(), last: null, speed: 0, flashIdx: idx < 3 ? idx : -1, snap: null });
       }
 
-      // monsters exist from the start (ids m1..mN like the Sim): prewarm then compiles their materials too
+      // monsters exist from the start (ids m1..mN like the Sim): prewarm then compiles their materials too. The Guest
+      // in 214 copies a player's skin and hair as well as the outfit: it looks them up in the round's roster.
+      MonsterView.setRoster(start.roster);
       const monsterViews = new Map<EntityId, RemoteMonster>();
       const mcount = Math.max(1, monsterDef(start.monster).count ?? 1);
       for (let i = 1; i <= mcount; i++) monsterViews.set(`m${i}`, this.makeMonster(scene, `m${i}`, start.monster, layout.spawn.monster));
+      // a body passing as a survivor (the Guest in 214) holds a lit flashlight like them: it takes a free remote light
+      // (2-3 players leave one free; a dark lamp in the group would give the disguise away)
+      for (const m of monsterViews.values()) {
+        if (flashIdx >= 3 || !this.attachGuestLight(lights, m, flashIdx)) continue;
+        flashIdx++;
+      }
 
       const hunter: HunterState | null = hunting ? {
         kind: start.monster, abilities: abilityKeys(start.monster), clock: new AbilityClock(), drift: new DriftCheck(),
@@ -372,8 +393,8 @@ export class GameClient {
         flashOn: !hunting, camUp: false, holdBreath: false, hiddenIn: null, hideLook: { yaw: 0, pitch: 0 }, hideTween: new HideTween(),
         catchT: -1, catchStart: null, catchBy: null, scareFlickerT: 0, slapT: 0, hitCooldown: 0, reviving: null,
         proximity: 0, intentAcc: 0, seq: 0, recSeconds: 0, ended: false, buzz: new Map(), buzzT: 0, scheduled: [], hushT: 0,
-        lastPrompt: null, scoreboardOpen: false, camMode: hunting ? 'hunter' : 'eye', bodyTarget: null, catchLight: false, programsAtStart: 0,
-        stats: { framesIn: 0, intentsSent: 0, actionsSent: 0, eventsIn: 0, snapsIn: 0, corrections: 0, reconciles: 0, abilitiesSent: 0, noiseEvents: 0, noiseRings: 0, wetPrints: 0 },
+        lastPrompt: null, scoreboardOpen: false, camMode: hunting ? 'hunter' : 'eye', bodyTarget: null, catchLight: false, programsAtStart: 0, spotT: 0,
+        stats: { framesIn: 0, intentsSent: 0, actionsSent: 0, eventsIn: 0, snapsIn: 0, corrections: 0, reconciles: 0, abilitiesSent: 0, noiseEvents: 0, noiseRings: 0, wetPrints: 0, hunterUses: 0, heldDenied: 0, spotStings: 0 },
       };
       ui.loading(0.97, 'ui.loading.step.start');
       this.round = round;
@@ -438,8 +459,7 @@ export class GameClient {
     r.decals?.dispose();
     this.camera.remove(r.viewmodel.root);
     r.viewmodel.dispose();
-    this.camera.remove(r.overlay.mesh);
-    r.overlay.dispose();
+    r.overlay.show(null); // stays on the camera for the reel (a clip filmed from a hide spot), freed with the stage
     this.ui.camHud(null);
     this.ui.prompt(null);
     this.ui.pingWheel(null);
@@ -450,10 +470,12 @@ export class GameClient {
     let disposed = false;
     return {
       start: r.start, layout: r.layout, collision: r.collision, scene: r.scene, view: r.view, lights: r.lights,
-      atmosphere: r.atmosphere, post: r.post, camera, rc: this.deps.rc, recorder: r.recorder,
+      atmosphere: r.atmosphere, post: r.post, camera, rc: this.deps.rc, recorder: r.recorder, overlay: r.overlay,
       dispose: () => {
         if (disposed) return;
         disposed = true;
+        camera.remove(r.overlay.mesh);
+        r.overlay.dispose();
         r.lights.dispose();
         r.atmosphere.dispose();
         r.post.dispose();
@@ -513,6 +535,12 @@ export class GameClient {
       leave: () => this.deps.onLeave?.(),
     }, { solo: stopped, host: this.session.role === 'host' });
   }
+
+  /** The pause menu is up (local; the Sim stops only in solo, see setPaused). */
+  get isPaused(): boolean { return this.paused; }
+
+  /** Tests (headless runs never hold the pointer lock): what getting the lock back after the pause menu does. */
+  resumeForTest(): void { this.onLock(true); }
 
   /** Session.setPaused: honoured only when nobody else is in the round; returns whether the Sim is paused now. */
   private simPaused = false;
@@ -614,7 +642,9 @@ export class GameClient {
           r.view.setDoor(c.door);
           r.collision.setDoorOpen(c.door.id, c.door.open);
           const id = doorSound(c, isFull, SFX);
-          if (id) this.sfx(id, this.entityPos(c.door.id));
+          // queued for this frame, not played at once: an ability event in the same host tick may replace it
+          // (a hunter's slam_door plays its own heavier slam, client.json abilityReplacedSounds)
+          if (id) r.scheduled.push({ t: 0, kind: 'sound', id, pos: this.entityPos(c.door.id) ?? null });
           break;
         }
         case 'item': {
@@ -653,7 +683,7 @@ export class GameClient {
     }
     if (isFull) {
       const fx = r.view.fixtures();
-      r.lights.setFixtures(fx);
+      r.lights.setFixtures(withLayoutRooms(fx, r.layout));
       r.atmosphere.setFixtures(fx);
     }
     switch (ev.e) {
@@ -709,11 +739,19 @@ export class GameClient {
         this.noiseHook?.(ev.pos, ev.radius, ev.kind);
         if (r.hunter?.rings && ev.radius > 0) { r.hunter.rings.add(ev.pos, ev.radius, ev.kind); r.stats.noiseRings++; }
         break;
-      case 'ability':
+      case 'ability': {
+        // the world sound of an ability everyone is told about (hunt.json announce 'all'), at the event's position;
+        // it replaces the plainer sound its own world change queued this frame (the bell scare, the door's slam)
+        const snd = (CLIENT.abilitySounds as Record<string, string>)[ev.id];
+        if (snd && ev.pos) {
+          const rep = (CLIENT.abilityReplacedSounds as Record<string, string>)[ev.id];
+          if (rep) r.scheduled = r.scheduled.filter((b) => !(b.kind === 'sound' && b.id === rep && b.t <= 0));
+          r.scheduled.push({ t: 0, kind: 'sound', id: snd, pos: { ...ev.pos } });
+        }
         if (r.hunter && this.isMine(r, ev.by)) {
           r.hunter.clock.used(ev.id, ev.cooldown, performance.now() / 1000);
           if (ev.id === 'lunge') { const l = lungeOf(r.hunter.kind); r.controller.lunge(l.speed, l.seconds); }
-          this.sfx(SFX.ability, undefined, 0.5);
+          if (!snd) this.sfx(SFX.ability, undefined, 0.5);
         } else if (!r.hunter) {
           // survivors: a short line for the abilities that announce themselves, when they reached this view
           // (the body, or the followed player while spectating: the camera is there either way)
@@ -721,6 +759,7 @@ export class GameClient {
           this.ui.abilityHit(ev.id, { pos: ev.pos ?? null, listener: { x: cam.x, z: cam.z } });
         }
         break;
+      }
       case 'roundEnd':
         r.ended = true;
         this.input.exitLock();
@@ -826,14 +865,15 @@ export class GameClient {
 
     // ── discrete inputs
     if (live && !catching) {
-      if (hunter) this.handleHunterButtons(r, hunter);
+      if (hunter) this.handleHunterButtons(r, hunter, phase === 'arrival');
       else this.handleButtons(r, life, hidden, watching);
     } else if (this.wheel.open) { this.wheel.cancel(); this.ui.pingWheel(null); }
     r.hitCooldown = Math.max(0, r.hitCooldown - dt);
 
-    // ── movement prediction (the hunter: the monster body; a watched body cannot move, the host would refuse it)
+    // ── movement prediction (the hunter: the monster body; a watched body cannot move, the host would refuse it;
+    //    nor can it move while the survivors arrive: the Sim holds it for the whole arrival phase)
     const frozen = !live || life !== 'alive' || hidden || catching || !PLAY_PHASES.includes(phase) || r.ended
-      || (!!hunter && (hunter.observed || !hunter.controlled));
+      || (!!hunter && (hunter.observed || !hunter.controlled || phase === 'arrival'));
     const move: MoveInput = live && !this.wheel.open ? {
       forward: (inp.down('forward') ? 1 : 0) - (inp.down('back') ? 1 : 0),
       strafe: (inp.down('right') ? 1 : 0) - (inp.down('left') ? 1 : 0),
@@ -907,6 +947,7 @@ export class GameClient {
     r.lights.setIR(hunter ? true : r.camUp);
     const camPos = this.camera.getWorldPosition(new THREE.Vector3());
     const simTime = r.latest ? this.session.serverTime() : 0;
+    updateMaterials(simTime); // scrolling maps (materials.json 'scroll'): the same phase on every client
     r.lights.update(dt, camPos, simTime);
     r.atmosphere.update(dt, this.camera, lit, simTime);
 
@@ -1016,19 +1057,32 @@ export class GameClient {
     if (sb !== r.scoreboardOpen) { r.scoreboardOpen = sb; if (!sb) this.ui.scoreboard(null); }
   }
 
-  /** Hunt mode: LMB grabs, 1..4 fire the monster's abilities at the aim point. The host decides everything. */
-  private handleHunterButtons(r: Round, h: HunterState): void {
+  /**
+   * Hunt mode: LMB grabs, 1..4 fire the monster's abilities at the aim point, E uses the aimed door or hide spot (a
+   * hide spot is opened: whoever is inside is caught; it costs the grab's cooldown, simcore hunterUse). The host
+   * decides everything. While the survivors arrive (`held`) the host refuses all of it: the denied click, nothing sent.
+   */
+  private handleHunterButtons(r: Round, h: HunterState, held: boolean): void {
     const inp = this.input.state;
     const now = performance.now() / 1000;
-    if (inp.pressed('hit') && h.clock.ready('grab', now)) {
-      this.action({ a: 'ability', id: 'grab', aim: this.aimPoint(r) });
-      r.stats.abilitiesSent++;
+    const denied = () => { this.sfx(SFX.abilityDenied, undefined, 0.4); if (held) r.stats.heldDenied++; };
+    if (inp.pressed('hit')) {
+      if (held || !h.clock.ready('grab', now)) denied();
+      else {
+        this.action({ a: 'ability', id: 'grab', aim: this.aimPoint(r) });
+        r.stats.abilitiesSent++;
+      }
+    }
+    if (inp.pressed('use')) {
+      const aim = this.aim(r, HUNTER_USE);
+      if (held || (aim?.kind === 'hide' && !h.clock.ready('grab', now))) denied();
+      else if (aim) { this.action({ a: 'use', id: aim.id }); r.stats.hunterUses++; }
     }
     const keys = ['ability1', 'ability2', 'ability3', 'ability4'] as const;
     for (let i = 0; i < keys.length; i++) {
       const id = h.abilities[i];
       if (!id || !inp.pressed(keys[i])) continue;
-      if (!h.clock.ready(id, now)) { this.sfx(SFX.abilityDenied, undefined, 0.4); continue; }
+      if (held || !h.clock.ready(id, now)) { denied(); continue; }
       this.action({ a: 'ability', id, aim: this.aimPoint(r) });
       r.stats.abilitiesSent++;
     }
@@ -1082,12 +1136,19 @@ export class GameClient {
     this.action({ a: 'ping', kind, pos: p });
   }
 
-  /** Aimed interactable (excluding items someone holds or that were used). */
-  aim(r: Round): { id: EntityId; kind: InteractTarget['kind']; dist: number } | null {
+  /** Hunt mode: what the monster player's E would use now (a door or a hide spot), null when nothing / not hunting. */
+  hunterUseTarget(): { id: EntityId; kind: InteractTarget['kind']; dist: number } | null {
+    const r = this.round;
+    return r?.hunter ? this.aim(r, HUNTER_USE) : null;
+  }
+
+  /** Aimed interactable (excluding items someone holds or that were used); `only` limits the kinds (the hunter's E). */
+  aim(r: Round, only?: ReadonlySet<InteractKind>): { id: EntityId; kind: InteractTarget['kind']; dist: number } | null {
     const eye = this.camera.getWorldPosition(new THREE.Vector3());
     const dir = this.camera.getWorldDirection(new THREE.Vector3());
     const list: InteractTarget[] = [];
     for (const it of r.view.interactables()) {
+      if (only && !only.has(it.kind)) continue;
       if (it.kind === 'item' || it.kind === 'note') {
         const st = r.model.items.get(it.id);
         if (st && (st.heldBy || st.used)) continue;
@@ -1200,16 +1261,29 @@ export class GameClient {
     view.root.name = `monster:${id}`;
     view.root.position.set(pos.x, pos.y, pos.z);
     scene.add(view.root);
-    return { id, kind, view, clock: new StepClock(), hum: null, los: false, losT: 0, snap: null };
+    return { id, kind, view, clock: new StepClock(), hum: null, los: false, losT: 0, snap: null, moving: false, nearT: 0, flashIdx: -1 };
+  }
+
+  /** Remote light `idx` follows the flashlight of a body drawn as a survivor; false when the body has none. */
+  private attachGuestLight(lights: LightPool, m: RemoteMonster, idx: number): boolean {
+    const mount = guestFlashMount(m.view);
+    if (!mount) return false;
+    m.view.root.updateMatrixWorld(true);
+    lights.remote(idx as 0 | 1 | 2).attachTo(mount.obj, mount.offset, mount.aim);
+    m.flashIdx = idx;
+    return true;
   }
 
   private updateMonsters(r: Round, dt: number, monsters: Map<EntityId, MonsterSnap>): void {
     const viewer = this.camera.position;
+    r.spotT = Math.max(0, r.spotT - dt);
     for (const [id, s] of monsters) {
       let m = r.monsters.get(id);
       if (!m || m.kind !== s.kind) {
+        const light = m?.flashIdx ?? -1;
         if (m) { m.hum?.stop(0.2); m.view.dispose(); r.scene.remove(m.view.root); }
         m = this.makeMonster(r.scene, id, s.kind, s.pos);
+        if (light >= 0 && !this.attachGuestLight(r.lights, m, light)) r.lights.remote(light as 0 | 1 | 2).setOn(false);
         r.monsters.set(id, m);
       }
       const own = s.controlledBy === this.localId; // the hunter's own body: seen from inside, never drawn
@@ -1218,10 +1292,37 @@ export class GameClient {
         const vol = CLIENT.monsterAudio.humVolume * (own ? CLIENT.hunter.ownHumVolume : 1);
         if (def.sounds.breath) m.hum = this.audio.play(def.sounds.breath, { pos: s.pos, loop: true, volume: vol, bus: 'sfx' });
       }
+      // cues by kind (client.json): a body that starts moving after standing still, or turns up elsewhere (the
+      // Mannequins' scrape: one moved while nobody looked), and a presence heard up close (the Lady's whisper)
+      const prev = m.snap;
+      const mc = CLIENT.monsterCues;
+      const movingNow = !!(CLIENT.monsterAudio.stepPoses as Record<string, string>)[s.pose];
+      const jumped = !!prev && Math.hypot(s.pos.x - prev.pos.x, s.pos.z - prev.pos.z) > mc.jumpM;
+      const dView = Math.hypot(s.pos.x - viewer.x, s.pos.z - viewer.z);
+      const mv = (mc.moveSounds as Record<string, string>)[s.kind];
+      if (mv && !own && prev && ((movingNow && !m.moving) || jumped) && dView < CLIENT.monsterAudio.maxDistM) this.audio.play(mv, { pos: s.pos, bus: 'sfx' });
+      m.moving = movingNow;
+      const near = (mc.nearSounds as Record<string, { id: string; distM: number; intervalS: number[] }>)[s.kind];
+      m.nearT -= dt;
+      if (near && !own && m.nearT <= 0 && dView <= near.distM) {
+        this.audio.play(near.id, { pos: s.pos, bus: 'sfx' });
+        m.nearT = near.intervalS[0] + Math.random() * (near.intervalS[1] - near.intervalS[0]);
+      }
+      // the sting when it starts chasing YOU (monsters.json sounds.spot): survivors, alive, once per cooldown
+      const sp = CLIENT.monsterCues.spot;
+      const spotSnd = monsterDef(s.kind).sounds.spot;
+      const onMe = sp.ais.includes(s.ai) && s.targetId === this.localId;
+      const wasOnMe = !!prev && sp.ais.includes(prev.ai) && prev.targetId === this.localId;
+      if (spotSnd && onMe && !wasOnMe && !r.hunter && (r.me?.life ?? 'alive') === 'alive' && r.spotT <= 0) {
+        this.audio.play(spotSnd, { bus: 'sfx', volume: sp.volume });
+        r.spotT = sp.cooldownS;
+        r.stats.spotStings++;
+      }
       m.snap = s;
       m.view.root.visible = !own;
       m.view.setState(s, dt);
       m.view.update(dt, viewer);
+      if (m.flashIdx >= 0) r.lights.remote(m.flashIdx as 0 | 1 | 2).setOn(!own && s.ai !== 'drag');
       m.hum?.setPos(s.pos);
       // footsteps by pose
       const ma = CLIENT.monsterAudio;
@@ -1241,6 +1342,7 @@ export class GameClient {
       }
     }
     for (const [id, m] of r.monsters) if (!monsters.has(id) && r.latest && !r.latest.monsters.some((x) => x.id === id)) {
+      if (m.flashIdx >= 0) r.lights.remote(m.flashIdx as 0 | 1 | 2).setOn(false);
       m.hum?.stop(0.3); m.view.dispose(); r.scene.remove(m.view.root); r.monsters.delete(id);
     }
   }
@@ -1407,7 +1509,20 @@ export class GameClient {
     // prompt
     let prompt: string | null = null;
     if (h) {
-      prompt = null; // the hunt HUD shows 'observed' and the grab hint itself (HudModel.hunter)
+      // the hunt HUD shows 'observed' and the grab hint itself (HudModel.hunter); the prompt line says why nothing moves
+      // while the survivors arrive, then names what E does with the aimed door or hide spot
+      if ((r.latest?.phase ?? r.model.phase) === 'arrival') {
+        const left = Math.max(0, Math.ceil(TUNING.round.arrivalSeconds - (r.latest?.time ?? 0)));
+        prompt = t('client.hunt.waiting', { time: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` });
+      } else if (!h.observed) {
+        const aim = this.aim(r, HUNTER_USE);
+        const useKey = this.ui.key('use');
+        if (aim?.kind === 'hide') prompt = t('client.prompt.hunt_search', { key: useKey });
+        else if (aim) {
+          const pk = promptKey(aim, { doors: r.model.doors, items: r.model.items, carrying: [], exitItemKind: null, exitOpen: false, hidden: false });
+          if (pk) prompt = t(pk.key, { ...(pk.params ?? {}), key: useKey });
+        }
+      }
     } else if (life === 'alive' && !this.wheel.open) {
       const aim = r.hiddenIn ? null : this.aim(r);
       const o = r.model.objective;

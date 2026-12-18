@@ -72,6 +72,7 @@ export class NoteReader {
     this.el.classList.add('is-on');
     this.openedAt = performance.now();
     this.listen(true);
+    this.onOpenChange(true);
     return true;
   }
 
@@ -83,6 +84,9 @@ export class NoteReader {
   /** the 'use' key label for the hint, from the bindings the UI tracks */
   keyName: () => string = () => 'E';
 
+  /** called with true when a note goes up and false when it goes down (the UI hides the interaction prompt) */
+  onOpenChange: (open: boolean) => void = () => {};
+
   private finish(notify: boolean): void {
     if (!this.id) return;
     const h = this.h;
@@ -91,6 +95,7 @@ export class NoteReader {
     this.el.hidden = true;
     this.el.classList.remove('is-on');
     this.listen(false);
+    this.onOpenChange(false);
     if (notify) h?.closed?.();
   }
 

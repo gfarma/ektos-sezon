@@ -533,10 +533,13 @@ class HostCore {
         this.collect(sim.drainEvents(), batches);
         if (sim.ended) break;
       }
+      // Events raised BETWEEN steps (an action that ends the round: a hunter's grab, opening an occupied hide
+      // spot, the last survivor leaving) must go out too, even on a tick that ran no step.
+      this.collect(sim.drainEvents(), batches);
       if (this.acc >= DT) { const drop = Math.floor(this.acc / DT); this.stats.droppedSteps += drop; this.acc -= drop * DT; }
       if (n > this.stats.maxCatchUp) this.stats.maxCatchUp = n;
       this.flush(batches);
-      if (snapDue || (sim.ended && n > 0)) this.sendSnapshot();
+      if (snapDue || sim.ended) this.sendSnapshot();
     } catch (e) {
       // events of the steps that did complete still go out, in order, before phase:lobby (unless encoding them
       // was what threw: flush() drops each batch before encoding it, so nothing is sent twice)

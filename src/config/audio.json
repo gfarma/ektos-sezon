@@ -6,6 +6,8 @@
     "overrideManifest": "assets/audio/override/manifest.json",
     "maxVoices": 24,
     "loadConcurrency": 8,
+    "_loadSliceMs": "bank processing after decode (trim, filters, procedural renders) gives the main thread back every loadSliceMs (no multi-second freeze at boot)",
+    "loadSliceMs": 25,
     "buses": { "master": 0.9, "sfx": 1, "ui": 0.55, "amb": 0.45, "music": 0.7 },
     "_settingsCurve": "setBus(bus, v01) gain = mix level * v01^settingsCurve",
     "settingsCurve": 2,
@@ -87,7 +89,8 @@
     "pipe_knock",
     "water_plop",
     "piano_note",
-    "music_box"
+    "music_box",
+    "music_box_pass"
   ],
   "sounds": {
     "step_carpet": {
@@ -236,7 +239,7 @@
     },
     "mannequin_creak": {
       "files": ["mannequin_creak_1.ogg", "mannequin_creak_2.ogg", { "file": "mannequin_creak_3.ogg", "offset": 0.8, "duration": 0.7, "fadeOutS": 0.12 }],
-      "volume": 1.65,
+      "volume": 1.85,
       "ref": 1.5,
       "rolloff": 0.6,
       "max": 22,
@@ -300,7 +303,7 @@
     },
     "tick": { "synth": "tick", "synthVariants": 4, "bus": "amb", "volume": 0.4, "ref": 1, "max": 15, "rate": [0.9, 1.1], "priority": 2 },
     "drip": { "synth": "drip", "synthVariants": 3, "loopAs": "drip_loop", "bus": "amb", "volume": 0.5, "ref": 1, "max": 15, "rate": [0.9, 1.1], "priority": 2 },
-    "drip_loop": { "synth": "drip_loop", "synthVariants": 2, "loop": true, "volume": 0.5, "ref": 1, "max": 15, "rate": [0.95, 1.05], "priority": 7 },
+    "drip_loop": { "synth": "drip_loop", "synthVariants": 2, "loop": true, "volume": 1, "ref": 1.5, "rolloff": 0.6, "max": 18, "rate": [0.95, 1.05], "priority": 7 },
     "light_die": { "synth": "light_die", "synthVariants": 2, "volume": 0.7, "ref": 1.5, "max": 25, "priority": 6 },
     "mannequin_scrape": {
       "files": ["mannequin_scrape_1.ogg", "mannequin_scrape_2.ogg", "mannequin_scrape_3.ogg", "mannequin_scrape_4.ogg"],
@@ -381,6 +384,7 @@
     },
     "piano_note": { "synth": "piano", "synthVariants": 4, "bus": "amb", "volume": 0.6, "ref": 2, "max": 30, "rate": [1, 1], "priority": 3 },
     "music_box": { "synth": "music_box", "loop": true, "bus": "music", "volume": 0.7, "ref": 1.5, "max": 20, "rate": [1, 1], "priority": 6 },
+    "music_box_pass": { "synth": "music_box_pass", "synthVariants": 3, "bus": "music", "volume": 0.7, "ref": 3, "max": 30, "rate": [1, 1], "priority": 6 },
     "_beds": "ambience beds: Ambience synthesises them; a file named in the override manifest replaces one (looped, matched to the synth bed's RMS)",
     "amb_rain": { "bed": "rain", "loop": true, "bus": "amb", "priority": 0 },
     "amb_sea": { "bed": "sea", "loop": true, "bus": "amb", "priority": 0 },
@@ -561,15 +565,15 @@
     },
     "drip": { "gen": "drip", "durS": 0.25, "startHz": [600, 1100], "sweep": 2.2, "sweepS": 0.035, "attackS": 0.001, "decayS": 0.06, "fadeOutS": 0.03 },
     "drip_loop": {
-      "_doc": "seamless loop of single drops at random gaps (loop length = sum of the gaps, tails wrap around): the pool lady's presence",
+      "_doc": "seamless loop of single drops at random gaps (loop length = sum of the gaps, tails wrap around): the pool lady's presence. Her drops are heavier and lower than the building's drips (synths.drip, 600-1100 Hz start): water running off her, not a leak.",
       "gen": "drip_loop",
       "durS": 9,
       "gapS": [0.3, 1.25],
-      "gain": [0.4, 1],
+      "gain": [0.55, 1],
       "doubleChance": 0.2,
       "doubleGapS": [0.05, 0.12],
       "doubleGain": 0.55,
-      "drop": { "durS": 0.25, "startHz": [600, 1100], "sweep": 2.2, "sweepS": 0.035, "attackS": 0.001, "decayS": 0.06, "fadeOutS": 0.03 }
+      "drop": { "durS": 0.4, "startHz": [260, 420], "sweep": 1.6, "sweepS": 0.05, "attackS": 0.001, "decayS": 0.1, "fadeOutS": 0.06 }
     },
     "light_die": {
       "gen": "light_die",
@@ -660,7 +664,7 @@
       "fadeOutS": 0.4
     },
     "music_box": {
-      "_doc": "the finale: an original minor waltz on a worn music box. notes = [semitones from baseHz or null for a rest, beats]; beats 0 = sounds with the next note (bass under melody). Every pitch keeps its own mistuning.",
+      "_doc": "the finale: an original minor waltz on a worn music box. notes = [semitones from baseHz or null for a rest, beats]; beats 0 = sounds with the next note (bass under melody). Every pitch keeps its own mistuning. Each partial rings until -100 dB or for at most tailS; over the last tailFadeS of a long ring the level falls an extra 100 dB (a fade, never a cut). wrap true = seamless loop (the ending), false = one pass whose rings die out after the melody (music_box_pass).",
       "gen": "music_box",
       "bpm": 72,
       "baseHz": 440,
@@ -674,7 +678,10 @@
       "wowHz": 0.12,
       "wowCents": 7,
       "velocityJitter": 0.25,
-      "tailS": 2.6,
+      "tailS": 12,
+      "tailFadeS": 3,
+      "clickTailDecays": 6,
+      "wrap": true,
       "notes": [
         [-12, 0],
         [7, 1],
@@ -704,10 +711,11 @@
         [0, 3],
         [null, 3]
       ]
-    }
+    },
+    "music_box_pass": { "_doc": "one pass of the music box (the finale's phrase): same box, rings die out after the melody", "base": "music_box", "wrap": false }
   },
   "ambience": {
-    "_doc": "Per-floor ambience: bed loops (procedural, replaceable through the override seam), random positional events, non-positional loops (finale music box), a tension drone (music bus), camcorder tape hiss, a heartbeat at high tension, fluorescent buzz loops at fixtures and a room reverb per floor. Gains are linear on the amb bus (drone on music). floor x zone x phase multiply bed levels.",
+    "_doc": "Per-floor ambience: bed loops (procedural, replaceable through the override seam), random positional events, non-positional loops, phrases (long positional one-shots with silence between: the finale music box), a tension drone (music bus), camcorder tape hiss, a heartbeat at high tension, fluorescent buzz loops at fixtures and a room reverb per floor; ending = the music box for the true ending's screens (playEndingMusic). Gains are linear on the amb bus (drone on music). floor x zone x phase multiply bed levels.",
     "seed": "ambience",
     "lookaheadS": 0.3,
     "tensionSmoothS": 1.2,
@@ -722,7 +730,7 @@
     "reverbFadeS": 1.5,
     "loopFadeS": 2,
     "floors": {
-      "_doc": "Per floor: beds {bed: level}, events {event: per minute}, loops {bank id: volume} (non-positional loops, e.g. the finale music box), drone (multiplies the tension drone), reverb (a reverbs preset).",
+      "_doc": "Per floor: beds {bed: level}, events {event: per minute}, loops {bank id: volume} (non-positional loops), phrases {phrase: volume} (see ambience.phrases), drone (multiplies the tension drone), reverb (a reverbs preset).",
       "lobby": { "beds": { "rain": 1, "sea": 0.8, "wind": 0.6 }, "events": { "creak": 4, "tick": 6, "thunder": 0.5 }, "loops": {}, "drone": 1, "reverb": "hall" },
       "rooms": {
         "beds": { "rain_far": 1, "wind_far": 1, "tv": 1, "sea": 0.3 },
@@ -740,7 +748,7 @@
       },
       "pool": {
         "beds": { "lapping": 1, "vent": 1, "rain_far": 0.5 },
-        "events": { "drip": 14, "plop": 3, "creak": 1, "thunder": 0.3, "pipe_knock": 0.6 },
+        "events": { "drip": 9, "plop": 3, "creak": 1, "thunder": 0.3, "pipe_knock": 0.6 },
         "loops": {},
         "drone": 1,
         "reverb": "pool"
@@ -752,7 +760,7 @@
         "drone": 1,
         "reverb": "suite"
       },
-      "finale": { "beds": { "rain_far": 0.35, "sea": 0.15 }, "events": { "creak": 0.6, "tick": 1 }, "loops": { "music_box": 0.16 }, "drone": 0.35, "reverb": "night" }
+      "finale": { "beds": { "rain_far": 0.35, "sea": 0.15 }, "events": { "creak": 0.6, "tick": 1 }, "loops": {}, "phrases": { "music_box": 1 }, "drone": 0.35, "reverb": "night" }
     },
     "zones": {
       "_doc": "Zone multipliers per bed (missing = 1). Zone ids come from floors.json.",
@@ -783,7 +791,7 @@
       "pump": { "lapping": 0.5, "vent": 1.4 },
       "link": { "lapping": 0.5 },
       "foyer": { "howl": 0.6, "clock": 0.6 },
-      "living": { "howl": 1.1, "clock": 1.2, "rain": 1.1 },
+      "living": { "howl": 1, "clock": 1.2, "rain": 1 },
       "suite_bedroom": { "howl": 0.9, "clock": 0.8 },
       "suite_bath": { "howl": 0.6, "clock": 0.4, "rain": 0.7 },
       "suite_office": { "clock": 1.3 },
@@ -791,7 +799,7 @@
       "dressing": { "howl": 0.5, "clock": 0.5 },
       "guest_suite": { "howl": 0.8 },
       "pantry": { "howl": 0.5, "clock": 0.5 },
-      "sunroom": { "howl": 1.3, "rain": 1.4 }
+      "sunroom": { "howl": 1.1, "rain": 1.15 }
     },
     "phases": {
       "lobby": { "level": 0, "droneFloor": 0, "tensionScale": 0, "eventMul": 0 },
@@ -946,6 +954,7 @@
         "glug": { "durS": 0.3, "startHz": [220, 480], "sweep": 1.8, "sweepS": 0.05, "attackS": 0.002, "decayS": 0.07, "fadeOutS": 0.04 },
         "bedGain": 0.25,
         "bedLpHz": 350,
+        "tailDecays": 9,
         "filters": [{ "type": "lowpass", "hz": 2400 }],
         "mod": { "kind": "wander", "filter": 0, "hzRange": [1600, 2800], "gainRange": [0.6, 1], "everyS": [4, 10] }
       },
@@ -971,6 +980,8 @@
         "bodyHz": 420,
         "bodyDecayS": 0.018,
         "bodyGain": 0.6,
+        "bodyQ": 4.5,
+        "tailDecays": 8,
         "tockGain": 0.8,
         "jitterS": 0.003,
         "gainJitter": 0.15,
@@ -1005,6 +1016,11 @@
       "plop": { "id": "water_plop", "dist": [3, 12], "height": [0, 0.05], "volume": [0.25, 0.6], "tensionMul": 0 },
       "piano": { "id": "piano_note", "dist": [5, 14], "height": [0.8, 1.2], "volume": [0.2, 0.45], "tensionMul": 0 }
     },
+    "phrases": {
+      "_doc": "Long positional one-shots, one pass at a time: the first firstS s after the floor starts, the next gapS s after the previous pass has ended. Each pass sounds from a random place dist m around the listener, height m above the floor (never below 0), volume x the floor's phrases level. A hush delays a pass; phases without events start none.",
+      "music_box": { "id": "music_box_pass", "firstS": [4, 9], "gapS": [12, 30], "dist": [6, 12], "height": [0.8, 1.2], "volume": [0.6, 0.8] }
+    },
+    "ending": { "_doc": "playEndingMusic(): the true ending's screens. id = a looping bank id (its first variant, from the first beat), volume x the id's volume, delayS before it starts, fade in/out, reverb preset.", "id": "music_box", "volume": 0.5, "delayS": 1, "fadeInS": 4, "fadeOutS": 3, "reverb": "night" },
     "reverbs": {
       "_doc": "Room reverb per floor: procedural stereo IR (decayS = 60 dB decay, darkening lpStartHz -> lpEndHz, a few early reflections), unit energy per channel; sends = linear send per bus after the bus fader (the catch duck cuts the return too).",
       "hall": {
@@ -1076,7 +1092,7 @@
     },
     "hush": { "level": 0.05, "attackS": 1, "releaseS": 3.5 },
     "buzz": { "id": "fluo_buzz", "volume": 0.5 },
-    "_mix": "Mix pass (wave 2, measured offline, see the audio report): own walking steps sit >= 10 dB over the ambience bed (50 ms momentary vs the bed median) on every floor, a chasing monster at 6-9 m >= 6 dB over ambience + drone + heartbeat, the catch sting >= 10 dB over everything else during the duck. Step volumes per surface equalise the recordings (same momentary level at the same client volume). Threats on every floor (calm ambience, heartbeat excluded): each monster's steps walking 9 -> 6 m away >= ambience median + 6 dB and >= ambience P90 + 3 dB; hunt sounds at a typical distance (door_slam_hunt 10 m, bell_hunt 15 m, power_down 8 m, lunge_whoosh 3 m, mannequin_scrape 6 m, lady_whisper 2.5 m) >= ambience P90 + 6 dB. The softer wet / plastic steps get ref 1.5 and rolloff 0.6 (they carry along corridors) instead of more gain, so they stay below the Clerk up close."
+    "_mix": "Mix pass (wave 2, measured offline, see the audio report): own walking steps sit >= 10 dB over the ambience bed (50 ms momentary vs the bed median) on every floor, a chasing monster at 6-9 m >= 6 dB over ambience + drone + heartbeat, the catch sting >= 10 dB over everything else during the duck. Step volumes per surface equalise the recordings (same momentary level at the same client volume). Threats on every floor (calm ambience, heartbeat excluded): each monster's steps walking 9 -> 6 m away >= ambience median + 6 dB and >= ambience P90 + 3 dB; hunt sounds at a typical distance (door_slam_hunt 10 m, bell_hunt 15 m, power_down 8 m, lunge_whoosh 3 m, mannequin_scrape 6 m, lady_whisper 2.5 m) >= ambience P90 + 6 dB. The softer wet / plastic steps get ref 1.5 and rolloff 0.6 (they carry along corridors) instead of more gain, so they stay below the Clerk up close. The step criteria hold in every zone that raises a bed of the floor (zone multipliers > 1), not only the default zone: the penthouse sunroom / living multipliers were lowered for it. The pool lady's drip loop (her breath) at 7 m: P90 >= ambience median + 3 dB on every floor and zone, and below the Clerk's steps up close."
   },
   "sources": {
     "kenney_rpg": {

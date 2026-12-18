@@ -16,6 +16,9 @@ describe('FrameStatsLog', () => {
     expect(s.calls).toBeCloseTo((100 * 150 + 20 * 300) / 120, 9);
     expect(s.cpuMeanMs).toBeCloseTo((100 * 4 + 20 * 9) / 120, 9);
     expect(s.programsMax).toBe(21);
+    // the 20 frames of 40 ms are hitches (> debug.hitchMs), the 16 ms ones are not
+    expect(CLIENT.debug.hitchMs).toBeLessThan(40);
+    expect(s.hitches).toBe(20);
     // a window that only covers the slow tail: 0.8 s = 20 frames < min samples → withheld, not returned
     expect(log.window(0.8)).toBeNull();
     expect(log.window(0.8, undefined, 10)!.meanMs).toBe(40);

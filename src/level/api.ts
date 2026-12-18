@@ -39,7 +39,7 @@ export interface INavGrid {
   pathDistance(from: Vec3, to: Vec3): number;
   nearestWalkable(p: Vec3): Vec3;
   isWalkable(p: Vec3): boolean;
-  randomPoint(rng: Rng, filter?: (p: Vec3, zone: string, room: string) => boolean): Vec3;
+  randomPoint(rng: Rng, filter?: (p: Vec3, zone: string, room: string) => boolean, opts?: { includeLocked?: boolean }): Vec3;
   zoneAt(p: Vec3): { zone: string; room: string } | null;
   setDoorState(id: EntityId, open: boolean, locked: boolean): void;
 }

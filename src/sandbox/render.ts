@@ -424,6 +424,7 @@ if (reelMode === 'canvas') {
   reelPost = new PostChain(reelRc, reelScene, reelCam);
 }
 for (const rp of reelPost ? [reelPost] : []) {
+  if (params.has('ao')) rp.setAOOverride(flag('ao', false)); // same post as the retargeted chain (reel=view vs chain)
   rp.setCamcorder({ on: true, battery: 0.9, nightVision: true });
   rp.setPlayback(true);
   rp.playbackCue(undefined, num('pt', 0));
@@ -552,6 +553,11 @@ window.__RS = {
     }
   },
   cue: () => (reelPost ?? post).playbackCue(),
+  /** which camera the main chain's SSAO reconstructs with ('reel' | 'round' | null = no AO): setView must retarget it */
+  aoCamera: () => {
+    const c = (post as unknown as { ao: { viewCamera: THREE.Camera } | null }).ao?.viewCamera ?? null;
+    return c === reelCam ? 'reel' : c === camera ? 'round' : c ? 'other' : null;
+  },
   rings: () => ({ live: rings.live, visible: rings.mesh.visible, layers: rings.mesh.layers.mask }),
   addNoise: (x: number, z: number, r: number, kind?: string) => rings.add({ x, y: 0, z }, r, kind),
   decals: () => ({ wet: wet.live, hands: hands.live, wetCount: wet.mesh.count }),

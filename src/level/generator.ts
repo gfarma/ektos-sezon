@@ -21,7 +21,7 @@ import type {
 } from './layout';
 import {
   CELL, DOOR_H, ELEVATOR_W, FLOORS, NAV, OPENING_EDGES, Raster, pointBoxDistXZ, SIDE_DIR, SIDES, SOLID_EDGES, WALL_H, WALL_T, WINDOW_H, WINDOW_SILL,
-  WINDOW_W, architectureBoxes, basinBarrierBoxes, boxesOverlapXZ, doorSlab, edgeFrame, edgeKey, edgeMid, floodRaster, hideSpotWorld, interactWorld,
+  WINDOW_W, architectureBoxes, basinBarrierBoxes, boxesOverlapXZ, datan2, dcos, dhypot, dlog, doorSlab, dsin, edgeFrame, edgeKey, edgeMid, floodRaster, hideSpotWorld, interactWorld,
   isBasinZone, lightAnchorWorld, localBoxToWorld, localToWorld, opposite, openingWidth, parseColor, portraitFaceWorld, propBoxes, propLocalBounds,
   resolveFloor, rotXZ, round3, rv, sideFromDir, sideYaw, cameraYaw, stampGates, wrap,
   type BandSpec, type FixtureDef, type FloorParams, type LightRule, type PanelSpec, type PropRule, type ResolvedFloor, type SignRule, type SolidBox,
@@ -135,6 +135,8 @@ class HotelGen {
   private hideExits: Array<{ x: number; z: number }> = [];
   /** eyes of placed hide spots: no later prop body may hold one (the hidden player would look from inside it) */
   private hideEyes: Array<{ x: number; y: number; z: number; propId: string }> = [];
+  /** sight lines of placed hide spots (points at eye height, params.hideView): no later prop body may cover one */
+  private hideViews: Array<{ x: number; z: number; pts: Vec3[] }> = [];
   private items: ItemSpawnDef[] = [];
   private lights: LightDef[] = [];
   private anomalies: AnomalyDef[] = [];
@@ -211,7 +213,7 @@ class HotelGen {
     const SC = P.selfCheck;
     const out: string[] = [];
     const dSpawn = this.distField(this.spawnPts[0]);
-    const inside = { x: L.exit.pos.x + Math.sin(L.exit.yaw) * 0.8, y: 0, z: L.exit.pos.z + Math.cos(L.exit.yaw) * 0.8 };
+    const inside = { x: L.exit.pos.x + dsin(L.exit.yaw) * 0.8, y: 0, z: L.exit.pos.z + dcos(L.exit.yaw) * 0.8 };
     const de = dSpawn[this.raster.at(inside.x, inside.z)];
     if (!(de >= P.minExitDistance * SC.exitFactor + SC.exitSlackM)) out.push(`exit ${de.toFixed(1)}m`);
     const kinds = objectiveKinds(P);
@@ -1163,7 +1165,7 @@ class HotelGen {
         const ci = rng.pick(cells);
         const [cx, cz] = this.cellXZ(ci);
         const x = (cx + 0.5) * CELL + rng.float(-0.6, 0.6), z = (cz + 0.5) * CELL + rng.float(-0.6, 0.6);
-        const yaw = Math.atan2(room.frame.dv[0], room.frame.dv[1]) + (rule.turn ?? 0);
+        const yaw = datan2(room.frame.dv[0], room.frame.dv[1]) + (rule.turn ?? 0);
         const p = this.tryPlace(room, rule, { x, y: 0, z, yaw }, null, null);
         if (p) return p;
       }
@@ -1178,8 +1180,8 @@ class HotelGen {
     const lb = propLocalBounds(rule.kind);
     const turn = rule.turn ?? 0;
     const sx = lb[3] - lb[0], sz = lb[5] - lb[2];
-    const extN = Math.abs(Math.cos(turn)) * sz + Math.abs(Math.sin(turn)) * sx; // footprint depth along the wall normal
-    const extT = Math.abs(Math.cos(turn)) * sx + Math.abs(Math.sin(turn)) * sz; // along the wall
+    const extN = Math.abs(dcos(turn)) * sz + Math.abs(dsin(turn)) * sx; // footprint depth along the wall normal
+    const extT = Math.abs(dcos(turn)) * sx + Math.abs(dsin(turn)) * sz; // along the wall
     const top = cfg.size[1] + (cfg.mount ?? 0);
     const mounted = (cfg.mount ?? 0) > 0;
     for (const run of runs) {
@@ -1210,7 +1212,7 @@ class HotelGen {
         const x = px + f.nx * depth, z = pz + f.nz * depth;
         const y = isWallProp ? (cfg.mount ?? 0) : 0;
         const yaw = sideYaw(run.side) + turn;
-        if (rule.spread && siblings.some((s) => Math.hypot(s.def.pos.x - x, s.def.pos.z - z) < rule.spread!)) continue;
+        if (rule.spread && siblings.some((s) => dhypot(s.def.pos.x - x, s.def.pos.z - z) < rule.spread!)) continue;
         const p = this.tryPlace(room, rule, { x, y, z, yaw }, null, run);
         if (p) return p;
       }
@@ -1361,8 +1363,14 @@ class HotelGen {
         if (boxesOverlapXZ(body, b, 0.004)) return why(`${rule.kind}:prop`);
       }
     }
-    // earlier hide spots keep their eye out of every other body
+    // earlier hide spots keep their eye out of every other body, and their sight lines open
     for (const e of this.hideEyes) if (pointInBox(e, body, HIDE_EYE_PAD)) return why(`${rule.kind}:hideeye-keep`);
+    if (!flat) {
+      for (const v of this.hideViews) {
+        if (Math.abs(v.x - def.pos.x) > 4 || Math.abs(v.z - def.pos.z) > 4) continue;
+        for (const q of v.pts) if (pointInBox(q, body, VIEW_PAD)) return why(`${rule.kind}:hideview-keep`);
+      }
+    }
     // earlier hide spots keep their exit point clear (a player leaving a hide spot must fit)
     if (!flat) {
       const r0 = this.P.hideExitClearM;
@@ -1408,6 +1416,8 @@ class HotelGen {
     const undo = (): null => { boxes.forEach((b) => this.raster.stamp(b, -1)); void stamped; this.propSeq--; return null; };
     const hw = hideSpotWorld(def);
     if (hw && !this.eyeClear(hw.eye)) { why(`${rule.kind}:hideeye`); return undo(); }
+    const viewPts = hw ? this.hideViewPoints(hw.eye, hw.yaw) : [];
+    if (hw && !this.viewClear(viewPts)) { why(`${rule.kind}:hideview`); return undo(); }
     if (hw) {
       const ei = this.cellIndexAt(hw.exit.x, hw.exit.z);
       if (ei < 0 || this.cellRoom[ei] < 0 || !this.pointClear(hw.exit.x, hw.exit.z, this.P.hideExitClearM, boxes)) { why(`${rule.kind}:hideexit`); return undo(); }
@@ -1415,7 +1425,7 @@ class HotelGen {
     const iw = interactWorld(def);
     if (iw && !hw) {
       // something must be able to stand within reach of the interact point
-      const front = this.raster.at(iw.x + Math.sin(def.yaw) * 0.6, iw.z + Math.cos(def.yaw) * 0.6);
+      const front = this.raster.at(iw.x + dsin(def.yaw) * 0.6, iw.z + dcos(def.yaw) * 0.6);
       if (!this.raster.isFree(front)) { why(`${rule.kind}:interact`); return undo(); }
     }
     if (boxes.length && !this.roomConnected(room)) { why(`${rule.kind}:disconnect`); return undo(); }
@@ -1426,6 +1436,7 @@ class HotelGen {
     if (hw) {
       this.hideExits.push({ x: hw.exit.x, z: hw.exit.z });
       this.hideEyes.push({ ...hw.eye, propId: def.id });
+      this.hideViews.push({ x: hw.eye.x, z: hw.eye.z, pts: viewPts });
       const zc = this.cellIndexAt(def.pos.x, def.pos.z);
       this.hide.push({
         id: `hide:${this.hide.length + 1}`, kind: hw.kind as HideSpotDef['kind'], propId: def.id, eye: rv(hw.eye), yaw: round4(hw.yaw),
@@ -1441,6 +1452,42 @@ class HotelGen {
     for (const p of this.placed) {
       if (Math.abs(p.def.pos.x - e.x) > 4 || Math.abs(p.def.pos.z - e.z) > 4) continue;
       for (const b of p.bodies) if (pointInBox(e, b, HIDE_EYE_PAD)) return false;
+    }
+    return true;
+  }
+
+  /** Sample points of a hide spot's sight lines: from the eye along the camera yaw and every degStep within ±halfDeg
+   *  of it (camera convention: yaw 0 looks toward −Z), stepM apart up to clearM, at eye height (params.hideView). */
+  private hideViewPoints(eye: Vec3, camYaw: number): Vec3[] {
+    const V = this.P.hideView;
+    const out: Vec3[] = [];
+    const nA = Math.round(V.halfDeg / V.degStep), nS = Math.ceil(V.clearM / V.stepM);
+    for (let a = -nA; a <= nA; a++) {
+      const yw = camYaw + (a * V.degStep * Math.PI) / 180;
+      const dx = -dsin(yw), dz = -dcos(yw);
+      for (let s = 1; s <= nS; s++) {
+        const t = Math.min(V.clearM, s * V.stepM);
+        out.push({ x: eye.x + dx * t, y: eye.y, z: eye.z + dz * t });
+      }
+    }
+    return out;
+  }
+
+  /** No sight-line point inside a wall, pillar, basin barrier, closed door slab or another prop's body. */
+  private viewClear(pts: Vec3[]): boolean {
+    if (!pts.length) return true;
+    const c = pts[0];
+    const near = this.placed.filter((p) => Math.abs(p.def.pos.x - c.x) <= 4 && Math.abs(p.def.pos.z - c.z) <= 4);
+    const slabs: SolidBox[] = [];
+    for (const d of this.doors) {
+      if (Math.abs(d.pos.x - c.x) > 3 || Math.abs(d.pos.z - c.z) > 3) continue;
+      const s = doorSlab(d, this.cells[this.idx(d.cx, d.cz)].edges[d.side]);
+      if (s) slabs.push(s);
+    }
+    for (const q of pts) {
+      for (const b of this.nearArch(q.x, q.z)) if (pointInBox(q, b, VIEW_PAD)) return false;
+      for (const b of slabs) if (pointInBox(q, b, VIEW_PAD)) return false;
+      for (const p of near) for (const b of p.bodies) if (pointInBox(q, b, VIEW_PAD)) return false;
     }
     return true;
   }
@@ -1685,7 +1732,7 @@ class HotelGen {
   private applyLightRule(room: Room, rule: LightRule, rng: Rng, fd: FixtureDef | undefined): void {
     if (!fd) throw new Error(`floors.json: unknown fixture ${rule.fixture}`);
     if (rule.chance !== undefined && !rng.chance(rule.chance)) return;
-    const frameYaw = Math.atan2(room.frame.du[0], room.frame.du[1]) - Math.PI / 2;
+    const frameYaw = datan2(room.frame.du[0], room.frame.du[1]) - Math.PI / 2;
     if (rule.at === 'center') {
       const cells = this.groupCells(room, rule.tag);
       let sx = 0, sz = 0;
@@ -1899,7 +1946,7 @@ class HotelGen {
   }
 
   private pushSign(rule: SignRule, room: Room, pos: Vec3, yaw: number): void {
-    const key = rule.key === 'number' ? `raw:${room.number ?? ''}` : rule.key;
+    const key = rule.key === 'number' ? `raw:${room.number ?? ''}` : (this.P.signKeys?.[rule.key] ?? rule.key);
     this.signs.push({ id: `sign:${this.signs.length + 1}`, textKey: key, style: rule.style, pos: rv(pos), yaw: round4(wrap(yaw)), width: rule.size[0], height: rule.size[1] });
   }
 
@@ -1998,7 +2045,7 @@ class HotelGen {
     }
     this.spawnPts = pts.map(rv);
     // look into the hall, toward the corridor doors
-    this.spawnYaw = round4(cameraYaw(Math.atan2(f.nx, f.nz)));
+    this.spawnYaw = round4(cameraYaw(datan2(f.nx, f.nz)));
   }
 
   /** Nearest free raster cell centre (optionally inside one room); the point itself if it is free. */
@@ -2016,7 +2063,7 @@ class HotelGen {
       const i = iz * r.nx + ix;
       if (!r.isFree(i) || !inRoom(i)) continue;
       const c = r.centre(i);
-      const dd = (c.x - x) ** 2 + (c.z - z) ** 2;
+      const dd = (c.x - x) * (c.x - x) + (c.z - z) * (c.z - z);
       if (dd < bd) { bd = dd; best = i; }
     }
     if (best < 0) return { x, y: 0, z };
@@ -2110,11 +2157,11 @@ class HotelGen {
       ip = { ...this.spawnPts[0] };
     }
     this.panel = { id: 'panel:main', pos: rv(ip), yaw: pyaw, kind: spec.kind as LevelLayout['panel']['kind'] };
-    const panelStand = this.nearestFree(ip.x + Math.sin(pyaw) * 0.6, ip.z + Math.cos(pyaw) * 0.6);
+    const panelStand = this.nearestFree(ip.x + dsin(pyaw) * 0.6, ip.z + dcos(pyaw) * 0.6);
     const distPanel = this.distField(panelStand, P.fuses.minFromPanelM + 1);
 
     const weightedOrder = <T extends { w: number }>(list: T[]): T[] =>
-      list.map((c) => ({ c, k: -Math.log(1 - rng.next()) / Math.max(1e-9, c.w) })).sort((a, b) => a.k - b.k).map((e) => e.c);
+      list.map((c) => ({ c, k: -dlog(1 - rng.next()) / Math.max(1e-9, c.w) })).sort((a, b) => a.k - b.k).map((e) => e.c);
 
     // objective items (fuses, keycards, the manager's key + fuel, the key of 214): spread apart, one per room
     const kinds = objectiveKinds(P);
@@ -2150,7 +2197,7 @@ class HotelGen {
     let placedB = 0;
     for (const c of bc) {
       if (placedB >= nb) break;
-      if (taken.some((p) => Math.hypot(p.x - c.pos.x, p.z - c.pos.z) < P.batteries.minSpacingM)) continue;
+      if (taken.some((p) => dhypot(p.x - c.pos.x, p.z - c.pos.z) < P.batteries.minSpacingM)) continue;
       this.addItem('battery', c);
       taken.push(c.pos);
       placedB++;
@@ -2164,7 +2211,7 @@ class HotelGen {
     let placedN = 0;
     for (const c of ncands) {
       if (placedN >= nn || placedN >= pool.length) break;
-      if (taken.some((p) => Math.hypot(p.x - c.pos.x, p.z - c.pos.z) < P.notes.minSpacingM)) continue;
+      if (taken.some((p) => dhypot(p.x - c.pos.x, p.z - c.pos.z) < P.notes.minSpacingM)) continue;
       this.addItem('note', c, pool[placedN]);
       taken.push(c.pos);
       placedN++;
@@ -2202,7 +2249,7 @@ class HotelGen {
         const co = this.P.anomalyCornerM;
         const px = (cx + 0.5) * CELL + Math.sign((cx + 0.5) * CELL - sx || 1) * co, pz = (cz + 0.5) * CELL + Math.sign((cz + 0.5) * CELL - sz || 1) * co;
         const p = this.nearestFree(px, pz, 1.2);
-        if (this.raster.isFree(this.raster.at(p.x, p.z))) push('standing_figure', p, Math.atan2(sx - p.x, sz - p.z), room.id);
+        if (this.raster.isFree(this.raster.at(p.x, p.z))) push('standing_figure', p, datan2(sx - p.x, sz - p.z), room.id);
       }
       // windows
       for (const i of room.cells) {
@@ -2222,7 +2269,7 @@ class HotelGen {
       if (open.length !== 1 || i === this.exitInfo.cell) continue;
       const [dx, dz] = [[0, -1], [1, 0], [0, 1], [-1, 0]][open[0]];
       const p = this.nearestFree((c.cx + 0.5) * CELL - dx * 0.6, (c.cz + 0.5) * CELL - dz * 0.6, 1);
-      push('standing_figure', p, Math.atan2(dx, dz), 'corridor');
+      push('standing_figure', p, datan2(dx, dz), 'corridor');
     }
     for (const p of this.placed) {
       if (p.def.kind !== 'portrait' || p.def.id === 'sign') continue;
@@ -2291,7 +2338,7 @@ class HotelGen {
     const addPatrol = (x: number, z: number): void => {
       const p = this.nearestFree(x, z, 1.5);
       if (!this.raster.isFree(this.raster.at(p.x, p.z))) return;
-      if (patrol.some((q) => Math.hypot(q.x - p.x, q.z - p.z) < P.patrolSpacingM)) return;
+      if (patrol.some((q) => dhypot(q.x - p.x, q.z - p.z) < P.patrolSpacingM)) return;
       patrol.push(rv(p));
     };
     for (const i of this.corridor.cells) {
@@ -2352,12 +2399,18 @@ class HotelGen {
           if (Number.isFinite(d) && d >= MS.minFromSpawnM) cands.push({ p, d, room: r.id });
         }
       }
+      // farthest-point sampling: the first is the farthest walk from the players, every next one the candidate
+      // farthest from all picked so far (spread over the floor, not bunched at its far end), at least spacingM apart
       cands.sort((a, b) => b.d - a.d || a.p.x - b.p.x || a.p.z - b.p.z);
       const picked: typeof cands = [];
-      for (const c of cands) {
-        if (picked.length >= MS.count) break;
-        if (picked.some((q) => Math.hypot(q.p.x - c.p.x, q.p.z - c.p.z) < MS.spacingM)) continue;
+      const gap = cands.map(() => Infinity);
+      while (picked.length < MS.count && cands.length) {
+        let best = -1;
+        for (let k = 0; k < cands.length; k++) if (gap[k] >= MS.spacingM && (best < 0 || gap[k] > gap[best])) best = k;
+        if (best < 0) break;
+        const c = cands[best];
         picked.push(c);
+        for (let k = 0; k < cands.length; k++) gap[k] = Math.min(gap[k], dhypot(cands[k].p.x - c.p.x, cands[k].p.z - c.p.z));
       }
       picked.forEach((c, k) => shotTargets.push({ kind: 'monster_spawn', id: `spawn:${k + 1}`, pos: rv(c.p), room: c.room }));
     }
@@ -2393,6 +2446,8 @@ function round4(v: number): number { return Math.round(v * 10000) / 10000; }
 
 /** Clearance of a hide spot's eye from other solids (m): the near plane and the overlay sit in front of it. */
 const HIDE_EYE_PAD = 0.06;
+/** a hide sight-line point counts as covered within this distance of a box (pointInBox needs a positive pad) */
+const VIEW_PAD = 0.01;
 /** Point within pad of an oriented box (rotation about Y), height included. */
 function pointInBox(p: Vec3, b: SolidBox, pad: number): boolean {
   if (p.y < b.cy - b.hy - pad || p.y > b.cy + b.hy + pad) return false;
@@ -2421,7 +2476,7 @@ function pseudoAngle(dx: number, dz: number): number {
 
 function sideFromYaw(yaw: number): Side {
   // the wall a piece with this object yaw has its back against: the piece faces (sin, cos), the wall is behind it
-  const fx = Math.round(Math.sin(yaw)), fz = Math.round(Math.cos(yaw));
+  const fx = Math.round(dsin(yaw)), fz = Math.round(dcos(yaw));
   return sideFromDir(-fx, -fz);
 }
 
@@ -2490,7 +2545,14 @@ function bandSequence(spec: BandSpec, len: number, rng: Rng | null, T: Record<st
     fill.push(w);
     rest -= w;
   }
-  const seq = [...fixed.map((b, i) => ({ tpl: b.tpl, w: ws[i] })), ...fill.map((w) => ({ tpl: rng.pick(spec.fill.tpl), w }))];
+  // filler templates are dealt from a shuffled deck of the list (reshuffled when it runs out): every listed kind
+  // comes up before any repeats, so a band does not fill with one kind by chance
+  let deck: string[] = [];
+  const deal = (): string => {
+    if (!deck.length) deck = rng.shuffle([...spec.fill.tpl]);
+    return deck.pop()!;
+  };
+  const seq = [...fixed.map((b, i) => ({ tpl: b.tpl, w: ws[i] })), ...fill.map((w) => ({ tpl: deal(), w }))];
   return rng.shuffle(seq);
 }
 
@@ -2550,4 +2612,3 @@ class MinHeap {
   }
 }
 export { MinHeap };
-void doorSlab;

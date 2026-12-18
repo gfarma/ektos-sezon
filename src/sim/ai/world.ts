@@ -17,6 +17,8 @@ export interface SurvivorView {
   flashlight: boolean; camcorder: boolean; lit: boolean; graceT: number; draggedBy: EntityId | null;
   /** The flashlight's reach for this player (tuning flashlight.distance x gear). */
   flashRangeM: number;
+  /** How fast the view turns (rad/s, signed like yaw), measured over director.json statue.turnWindowS. */
+  yawRate: number;
 }
 
 export interface HeardNoise { noise: NoiseRec; hear: HearResult }

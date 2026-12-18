@@ -45,5 +45,8 @@
   "client.prompt.panel.generator": "Γεννήτρια: θέλει το κλειδί και βενζίνη",
   "client.item.room_key": "Κλειδί δωματίου",
   "client.notice.broker_lost": "Χάθηκε η σύνδεση με τον διακομιστή. Όσοι είστε μέσα συνεχίζετε· νέοι φίλοι δεν μπορούν να μπουν ακόμα.",
-  "client.notice.broker_back": "Η σύνδεση επανήλθε. Μπορούν να μπουν κι άλλοι."
+  "client.notice.broker_back": "Η σύνδεση επανήλθε. Μπορούν να μπουν κι άλλοι.",
+  "client.toast.host_left": "Ο οικοδεσπότης έφυγε. Τα πλάνα του γύρου μένουν εδώ.",
+  "client.hunt.waiting": "Περίμενε να μπουν. Ξυπνάς σε {time}.",
+  "client.prompt.hunt_search": "[{key}] Ψάξε μέσα"
 }

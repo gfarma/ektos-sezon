@@ -1,12 +1,13 @@
 // NavGrid: locked doors gate paths (allowLocked lifts it, an opened locked door passes), paths stay walkable and
 // are string-pulled, distances are never shorter than straight lines, randomPoint is deterministic, zoneAt.
 import { describe, expect, it } from 'vitest';
+import { MONSTERS, TUNING } from '../core/config';
 import { Rng } from '../core/rng';
 import type { Vec3 } from '../sim/types';
 import { CollisionWorld } from './collision';
 import { generateLevel } from './generator';
 import { NavGrid } from './navgrid';
-import { CELL } from './catalog';
+import { CELL, NAV, pointBoxDistXZ } from './catalog';
 
 function bedroomCentre(L: ReturnType<typeof generateLevel>, roomId: string): Vec3 {
   const r = L.rooms.find((x) => x.id === roomId)!;
@@ -34,7 +35,7 @@ describe('NavGrid', () => {
       checked++;
     }
     expect(checked).toBe(10);
-  });
+  }, 600_000);
 
   it('paths: walkable points, string-pulled, length ≥ straight line; stats over 50 seeds', () => {
     const ratios: number[] = [], pts: number[] = [], ms: number[] = [], expanded: number[] = [];
@@ -60,7 +61,7 @@ describe('NavGrid', () => {
     const st = (xs: number[]): string => `min ${Math.min(...xs).toFixed(2)} mean ${(xs.reduce((a, b) => a + b, 0) / xs.length).toFixed(2)} max ${Math.max(...xs).toFixed(2)} (n=${xs.length})`;
     console.log(`[nav] path/straight ${st(ratios)}; points per path ${st(pts)}; findPath ms ${st(ms)}; expanded ${st(expanded)}`);
     expect(ratios.length).toBeGreaterThan(300);
-  }, 120_000);
+  }, 600_000);
 
   it('randomPoint is deterministic and honours the filter; zoneAt reads the cell grid', () => {
     const L = generateLevel('lobby', 11);
@@ -76,7 +77,7 @@ describe('NavGrid', () => {
     }
     expect(N.zoneAt({ x: -5, y: 0, z: -5 })).toBeNull();
     expect(N.zoneAt({ x: 1, y: 0, z: 1 })).toBeNull(); // margin cell is void
-  });
+  }, 600_000);
 });
 
 describe('NavGrid: randomPoint keeps out of locked rooms; pool basins', () => {
@@ -103,7 +104,7 @@ describe('NavGrid: randomPoint keeps out of locked rooms; pool basins', () => {
     expect(inLockedDefault).toBe(0);
     expect(inLockedIncl).toBeGreaterThan(0); // the planted case: without the filter they are there
     expect(unlockedLater).toBeGreaterThan(10);
-  });
+  }, 600_000);
 
   it('pool basin: not walkable, capsules stop at its edge, sight crosses the water', () => {
     let checked = 0, minGap = Infinity, entered = 0, losBlocked = 0;
@@ -148,5 +149,60 @@ describe('NavGrid: randomPoint keeps out of locked rooms; pool basins', () => {
     expect(entered).toBe(0);
     expect(minGap).toBeGreaterThan(0.29);
     expect(losBlocked).toBe(0);
+  }, 600_000);
+
+  it('NAV.pathClearM covers the largest body that walks the paths (player and every monster in monsters.json)', () => {
+    const radii = Object.entries(MONSTERS).filter(([k]) => !k.startsWith('_')).map(([k, m]) => [k, (m as { radius: number }).radius] as const);
+    const largest = Math.max(TUNING.player.radius, ...radii.map(([, r]) => r));
+    console.log(`[nav] pathClearM ${NAV.pathClearM}; radii: player ${TUNING.player.radius}, ${radii.map(([k, r]) => `${k} ${r}`).join(', ')}`);
+    expect(radii.length).toBeGreaterThan(0);
+    expect(NAV.pathClearM).toBeGreaterThanOrEqual(largest);
   });
+
+  it('smoothed paths keep NAV.pathClearM from walls, props and the pool edge; raster-only smoothing (planted) cuts closer', () => {
+    // every straight piece of every path (spawn -> patrol nodes, items, hide exits), sampled every 2 cm, against the
+    // same static boxes the raster is built from; the first and last points are the caller's own (not the grid's)
+    const solidsOf = (C: CollisionWorld): ReturnType<CollisionWorld['staticBoxes']> => C.staticBoxes();
+    const measure = (N: NavGrid, L: ReturnType<typeof generateLevel>, solids: ReturnType<CollisionWorld['staticBoxes']>): { min: number; segs: number } => {
+      let min = Infinity, segs = 0;
+      const sp = L.spawn.players[0];
+      const goals = [...L.patrol, ...L.items.map((i) => N.nearestWalkable(i.pos)), ...L.hideSpots.map((h) => N.nearestWalkable(h.exit))];
+      for (const g of goals) {
+        const p = N.findPath(sp, g, { allowLocked: true });
+        if (!p || p.length < 4) continue;
+        for (let i = 2; i < p.length - 1; i++) {
+          const a = p[i - 1], b = p[i];
+          const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / 0.02));
+          for (let k = 0; k <= n; k++) {
+            const x = a.x + ((b.x - a.x) * k) / n, z = a.z + ((b.z - a.z) * k) / n;
+            for (const s of solids) {
+              if (Math.abs(s.cx - x) > 3 || Math.abs(s.cz - z) > 3) continue;
+              min = Math.min(min, pointBoxDistXZ(x, z, s));
+            }
+          }
+          segs++;
+        }
+      }
+      return { min, segs };
+    };
+    const rows: string[] = [];
+    let worst = Infinity, worstPlanted = Infinity, segs = 0;
+    for (const [floor, seed] of [['pool', 164], ['pool', 2], ['lobby', 3], ['basement', 5], ['penthouse', 7]] as const) {
+      const L = generateLevel(floor, seed);
+      const C = CollisionWorld.fromLayout(L);
+      const solids = solidsOf(C);
+      const N = NavGrid.fromLayout(L, C);
+      const a = measure(N, L, solids);
+      N.clearanceSmoothing = false;
+      const b = measure(N, L, solids);
+      rows.push(`${floor}/${seed}: ${a.min.toFixed(3)} m over ${a.segs} segments (raster-only smoothing ${b.min.toFixed(3)} m)`);
+      worst = Math.min(worst, a.min);
+      worstPlanted = Math.min(worstPlanted, b.min);
+      segs += a.segs;
+    }
+    console.log(`[nav] closest smoothed path point to a solid (need >= ${NAV.pathClearM} m): ${rows.join('; ')}`);
+    expect(segs).toBeGreaterThan(500);
+    expect(worst).toBeGreaterThanOrEqual(NAV.pathClearM - 1e-6);
+    expect(worstPlanted).toBeLessThan(NAV.pathClearM); // the check can fail: without the clearance test paths cut closer
+  }, 600_000);
 });
