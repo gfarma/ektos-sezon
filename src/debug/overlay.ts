@@ -8,6 +8,10 @@ import type { SimDebug } from '../sim/sim';
 import { TUNING } from '../core/config';
 import type { App } from '../main';
 import { CLIENT, DEG } from '../client/config';
+import RCFG from '../render/render.json';
+
+/** a noise ring's life: the hunter's rings own the number (render.json noiseRings.lifeS); the overlay draws the same */
+const RING_S = RCFG.noiseRings.lifeS;
 
 type DebugMonster = SimDebug['monsters'][number];
 
@@ -68,13 +72,13 @@ export class DebugOverlay {
     for (const m of monsters) this.drawMonster(m);
     for (const n of dbg?.noises ?? []) {
       const age = dbg!.time - n.t;
-      if (age >= 0 && age < CLIENT.debug.noiseRingS) this.ring(n.pos, n.radius, 0x33ccff, 1 - age / CLIENT.debug.noiseRingS);
+      if (age >= 0 && age < RING_S) this.ring(n.pos, n.radius, 0x33ccff, 1 - age / RING_S);
     }
     for (let i = this.noise.length - 1; i >= 0; i--) {
       const n = this.noise[i];
       n.age += dt;
-      if (n.age > CLIENT.debug.noiseRingS) { this.noise.splice(i, 1); continue; }
-      this.ring(n.pos, n.radius, 0x33ccff, 1 - n.age / CLIENT.debug.noiseRingS);
+      if (n.age > RING_S) { this.noise.splice(i, 1); continue; }
+      this.ring(n.pos, n.radius, 0x33ccff, 1 - n.age / RING_S);
     }
     this.counts.noiseRings = this.noise.length;
     const pool = r.lights.assignment();

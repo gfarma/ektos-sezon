@@ -1,6 +1,7 @@
 // The statue rule (BRIEF §10, DECISIONS #9): a Mannequin moves only when nobody is looking at it, so no one ever SEES
 // one move except on the camcorder's screen.
-// A body is OBSERVED when the eye of a survivor who is alive or downed (a hidden one too, from the hide spot's eye)
+// A body is OBSERVED when the eye of a survivor who is alive or downed (a hidden one too, from the hide spot's eye,
+// its own furniture left out: eyeSees)
 // could have it ON SCREEN, or when it stands inside a LIT FLASHLIGHT BEAM, with line of sight to one of its points
 // (top of the head, chest, knee, feet). "On screen" is the frustum of the widest view a client may show (director.json statue:
 // observerVFovDeg >= the largest FOV setting, observerAspect), each edge widened by observerMarginDeg and, sideways, by
@@ -16,6 +17,7 @@ import type { ICollisionWorld } from '../../level/api';
 import type { PlayerId, Vec3 } from '../types';
 import { STATUE, TUNING } from '../params';
 import { DEG, angleBetween, dist, forward, sub, withY } from '../geom';
+import { leaveOwn } from '../camview';
 import type { SurvivorView } from './world';
 
 export interface ObserveRules {
@@ -48,6 +50,15 @@ const BEAM_HALF = TUNING.equipment.flashlight.angleDeg;
 
 /** Survivors whose eyes count: alive (hidden too) and downed (they look around). Spectators and escaped do not. */
 export function watching(s: SurvivorView): boolean { return s.life === 'alive' || s.life === 'downed'; }
+
+/** Line of sight from a survivor's eye. A hidden eye usually sits inside its furniture's collision box (under a bed,
+ *  in a wardrobe or a desk's knee hole); the ray leaves those own boxes out while it is inside them (camview leaveOwn)
+ *  and is blocked by everything after that. No openings and no overlay here (unlike the camcorder): whatever might show,
+ *  even in a sliver between slats, counts as seen, so a body never moves where a hidden player could catch it. */
+export function eyeSees(s: Pick<SurvivorView, 'eye' | 'hide'>, p: Vec3, collision: ICollisionWorld): boolean {
+  const own = s.hide?.own;
+  return collision.lineOfSight(own?.length ? leaveOwn(s.eye, p, own) : s.eye, p);
+}
 
 /**
  * The part of a body's vertical axis that a screen shows: heights u (relative to the eye, u0..u1) of the axis at
@@ -125,7 +136,7 @@ export function observedHow(points: readonly Vec3[], s: SurvivorView, collision:
         // rays: the body's own points on screen, then the middle of each span on screen
         const tries: Vec3[] = points.filter((p) => spans.some(([a, b]) => p.y - s.eye.y >= a - 1e-9 && p.y - s.eye.y <= b + 1e-9));
         for (const [a, b] of spans) tries.push({ x: points[0].x, y: s.eye.y + (a + b) / 2, z: points[0].z });
-        for (const p of tries) if (collision.lineOfSight(s.eye, p)) return 'eye';
+        for (const p of tries) if (eyeSees(s, p, collision)) return 'eye';
       }
     }
   }
@@ -133,7 +144,7 @@ export function observedHow(points: readonly Vec3[], s: SurvivorView, collision:
     const look = forward(s.yaw, s.pitch);
     for (const p of points) {
       if (dist(s.eye, p) > s.flashRangeM || angleBetween(look, sub(p, s.eye)) > (BEAM_HALF + r.beamMarginDeg) * DEG) continue;
-      if (collision.lineOfSight(s.eye, p)) return 'beam';
+      if (eyeSees(s, p, collision)) return 'beam';
     }
   }
   return null;
@@ -156,7 +167,7 @@ export function isObserved(points: readonly Vec3[], survivors: readonly Survivor
 export function inAnySight(points: readonly Vec3[], survivors: readonly SurvivorView[], collision: ICollisionWorld, rangeM: number): boolean {
   for (const s of survivors) {
     if (!watching(s)) continue;
-    for (const p of points) if (dist(s.eye, p) <= rangeM && collision.lineOfSight(s.eye, p)) return true;
+    for (const p of points) if (dist(s.eye, p) <= rangeM && eyeSees(s, p, collision)) return true;
   }
   return false;
 }

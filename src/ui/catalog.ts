@@ -4,6 +4,8 @@ import notesJson from '../config/notes.el.json';
 import { MONSTERS, TUNING } from '../core/config';
 import huntJson from '../config/hunt.json';
 import UI_CFG from './ui.json';
+import { keyLabel } from './format';
+import { loadSettings } from '../persist/store';
 import type { MonsterKind } from '../sim/types';
 import {
   GEAR, TOTAL_NOTES, allNotesFound, findEntry, isAvailable, isOwned, unlockEntries, type OwnershipState, type UnlockEntry,
@@ -87,14 +89,25 @@ function field(obj: unknown, path: string): unknown {
   return path.split('.').reduce<unknown>((o, k) => (o as Record<string, unknown> | undefined)?.[k], obj);
 }
 
+type HintDef = { key: string; field?: string; equals?: unknown; keyAction?: string };
+
+/** Shown label of the first key bound to an action in the saved settings (what UI.key() shows). */
+export function boundKey(action: string): string {
+  return keyLabel(loadSettings().bindings[action]?.[0] ?? '', true);
+}
+
 /**
- * Reminder lines for the monster player, derived from the monster's config (ui.json hunt.hints: a monsters.json
- * field and value -> a strings key). No per-monster code: a new monster with visibleTo 'camcorder' gets the line.
+ * Reminder lines for the monster player, derived from config (ui.json hunt.hints): an entry with a monsters.json
+ * field and value shows only for monsters that have it (a new monster with visibleTo 'camcorder' gets that line, no
+ * per-monster code); an entry without a field shows for every monster. keyAction fills the line's {key} with the
+ * label of the key bound to that controls.json action (keyOf; default: the saved bindings).
  */
-export function hunterHints(kind: MonsterKind | string): string[] {
+export function hunterHints(kind: MonsterKind | string, keyOf: (action: string) => string = boundKey): string[] {
   const def = (MONSTERS as unknown as Record<string, unknown>)[kind];
   if (!def) return [];
-  return UI_CFG.hunt.hints.filter((h) => field(def, h.field) === h.equals).map((h) => t(h.key));
+  return (UI_CFG.hunt.hints as HintDef[])
+    .filter((h) => h.field === undefined || field(def, h.field) === h.equals)
+    .map((h) => (h.keyAction ? t(h.key, { key: keyOf(h.keyAction) }) : t(h.key)));
 }
 
 /**

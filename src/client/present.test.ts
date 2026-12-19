@@ -55,4 +55,10 @@ describe('url params', () => {
     expect(parseParams('?nodirector=1&nocatch=1', '')).toMatchObject({ nodirector: true, nocatch: true });
     expect(parseParams('?nodirector=0', '')).toMatchObject({ nodirector: false, nocatch: false });
   });
+
+  it('parses ?gear= as a list; absent = null (the profile decides), empty = no gear', () => {
+    expect(parseParams('?autostart=solo&gear=strong_flashlight,first_aid', '').gear).toEqual(['strong_flashlight', 'first_aid']);
+    expect(parseParams('?autostart=solo', '').gear).toBeNull();
+    expect(parseParams('?gear=', '').gear).toEqual([]);
+  });
 });

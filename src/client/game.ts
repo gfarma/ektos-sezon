@@ -29,7 +29,8 @@ import { SnapshotInterpolator } from '../net/interp';
 import { HumanoidView } from './avatar/humanoid';
 import { MonsterView } from './avatar/clerk';
 import { loadProgress, saveProgress, type Settings } from '../persist/store';
-import { objectiveText } from '../sim/objective';
+import { EXIT_CFG, objectiveText } from '../sim/objective';
+import DIRECTOR from '../config/director.json';
 import { CLIENT, DEG } from './config';
 import type { UrlParams } from './params';
 import { Input, resolveBindings } from './player/input';
@@ -48,6 +49,7 @@ import { loadHeldModels } from './assets';
 import { AbilityClock, DriftCheck, abilityKeys, hunterTuning, lungeOf, monsterDef } from './hunt';
 import { ReplayRecorder } from '../replay/log';
 import { createNoiseRings, createWetPrints, guestFlashMount, type DecalsLike, type NoiseRingsLike } from './fx';
+import { flashGear } from './gear';
 
 // The real level view (level workstream) when it is in the build, else the client graybox (src/client/grayview.ts).
 const VIEW_MODULE = import.meta.glob<{ buildLevelView: BuildLevelView }>('../level/view.ts');
@@ -207,6 +209,11 @@ interface Round {
   programsAtStart: number;
   /** seconds until a monster's 'spot' sting may play again (client.json monsterCues.spot) */
   spotT: number;
+  /** the beam's bounce on the hands now (eased; client.json viewmodel.bounce) */
+  vmBounce: number;
+  /** how far ahead the lit spot it comes from is (eased, metres), and the latest ray hit (rayM when nothing) */
+  vmBounceAt: number;
+  vmBounceHit: number;
   stats: { framesIn: number; intentsSent: number; actionsSent: number; eventsIn: number; snapsIn: number; corrections: number; reconciles: number; abilitiesSent: number; noiseEvents: number; noiseRings: number; wetPrints: number; hunterUses: number; heldDenied: number; spotStings: number };
 }
 
@@ -237,6 +244,8 @@ export class GameClient {
   viewIsReal = false;
   /** tests (ES.proximity): hold the monster-proximity distortion at this value (null = the game's own) */
   proximityOverride: number | null = null;
+  /** tests (ES.holdLights): the level's lights flicker as at this time, frozen (null = the shared sim clock) */
+  lightClockOverride: number | null = null;
 
   constructor(readonly session: Session, readonly ui: UI, readonly audio: AudioEngine, public settings: Settings, readonly deps: GameDeps) {
     const c = CLIENT.camera;
@@ -287,7 +296,9 @@ export class GameClient {
     const ui = this.ui;
     try {
       ui.loading(0, 'ui.loading.step.level');
-      const layout = generateLevel(start.floor, start.seed);
+      // the round's monster takes part: dressing that would double it (boutique mannequins in a Mannequins round) is
+      // left out, on the host's Sim (sim.ts buildLevel) and on every client alike; the reel replays in this same layout
+      const layout = generateLevel(start.floor, start.seed, { monster: start.monster });
       const collision = CollisionWorld.fromLayout(layout);
       const scene = new THREE.Scene();
       scene.name = 'round';
@@ -321,6 +332,8 @@ export class GameClient {
       const amb = view.ambient?.(); // the level's fixed fill (the graybox has none)
       if (amb) lights.setAmbient(amb.color, amb.intensity);
       lights.attachToCamera(this.camera);
+      // strong_flashlight (unlocks.json gear): this player's own beam, from the roster's gear like the Sim reads it
+      lights.local.setGear(flashGear(me?.gear, false));
       const atmosphere = new Atmosphere(scene, quality);
       atmosphere.setSpotlights(lights.local.light, lights.ir);
       atmosphere.setFixtures(view.fixtures());
@@ -360,6 +373,7 @@ export class GameClient {
           v.root.updateMatrixWorld(true);
           const mount = v.flashlightMount(); // the lens of the held flashlight, in the right-hand anchor space
           lights.remote(idx as 0 | 1 | 2).attachTo(mount.obj, mount.offset, mount.aim);
+          lights.remote(idx as 0 | 1 | 2).setGear(flashGear(r.gear, true));
         }
         remotes.set(r.id, { id: r.id, view: v, clock: new StepClock(), last: null, speed: 0, flashIdx: idx < 3 ? idx : -1, snap: null });
       }
@@ -393,7 +407,7 @@ export class GameClient {
         flashOn: !hunting, camUp: false, holdBreath: false, hiddenIn: null, hideLook: { yaw: 0, pitch: 0 }, hideTween: new HideTween(),
         catchT: -1, catchStart: null, catchBy: null, scareFlickerT: 0, slapT: 0, hitCooldown: 0, reviving: null,
         proximity: 0, intentAcc: 0, seq: 0, recSeconds: 0, ended: false, buzz: new Map(), buzzT: 0, scheduled: [], hushT: 0,
-        lastPrompt: null, scoreboardOpen: false, camMode: hunting ? 'hunter' : 'eye', bodyTarget: null, catchLight: false, programsAtStart: 0, spotT: 0,
+        lastPrompt: null, scoreboardOpen: false, camMode: hunting ? 'hunter' : 'eye', bodyTarget: null, catchLight: false, programsAtStart: 0, spotT: 0, vmBounce: 0, vmBounceAt: CLIENT.viewmodel.bounce.rayM, vmBounceHit: CLIENT.viewmodel.bounce.rayM,
         stats: { framesIn: 0, intentsSent: 0, actionsSent: 0, eventsIn: 0, snapsIn: 0, corrections: 0, reconciles: 0, abilitiesSent: 0, noiseEvents: 0, noiseRings: 0, wetPrints: 0, hunterUses: 0, heldDenied: 0, spotStings: 0 },
       };
       ui.loading(0.97, 'ui.loading.step.start');
@@ -932,10 +946,15 @@ export class GameClient {
 
     // ── viewmodel (survivors only: the monster's view is its own eyes)
     const bob = r.controller.bob();
+    const vmVisible = !hunter && life === 'alive' && !hidden && !catching;
+    const bounceK = Math.min(1, CLIENT.viewmodel.bounce.lerpPerS * dt);
+    r.vmBounce += (this.beamBounce(r, vmVisible) - r.vmBounce) * bounceK;
+    r.vmBounceAt += (r.vmBounceHit - r.vmBounceAt) * bounceK;
     r.viewmodel.update(dt, {
-      visible: !hunter && life === 'alive' && !hidden && !catching,
+      visible: vmVisible,
       raised: r.camUp, flashOn: this.flashlightLit(r), recording: r.camUp,
       lookDYaw: this.lastLookDelta.dYaw, lookDPitch: this.lastLookDelta.dPitch, bobX: bob.x, bobY: bob.y,
+      bounce: r.vmBounce, bounceAt: r.vmBounceAt,
     });
 
     // ── lights
@@ -947,12 +966,14 @@ export class GameClient {
     r.lights.setIR(hunter ? true : r.camUp);
     const camPos = this.camera.getWorldPosition(new THREE.Vector3());
     const simTime = r.latest ? this.session.serverTime() : 0;
+    // the fixtures' flicker clock (tests may hold it: lightClockOverride)
+    const lightTime = this.lightClockOverride ?? simTime;
     updateMaterials(simTime); // scrolling maps (materials.json 'scroll'): the same phase on every client
-    r.lights.update(dt, camPos, simTime);
-    r.atmosphere.update(dt, this.camera, lit, simTime);
+    r.lights.update(dt, camPos, lightTime);
+    r.atmosphere.update(dt, this.camera, lit, lightTime);
 
     // ── post (PostChain owns the camera layers: eye / camcorder / hunter can never disagree with the image)
-    const camcorderView = !hunter && ((r.camUp && r.viewmodel.raisedFraction > 0.5) || watching);
+    const camcorderView = !hunter && ((r.camUp && r.viewmodel.raisedPose >= CLIENT.viewmodel.camcorderViewAt) || watching);
     const camBattery = me?.camBattery ?? 1;
     r.post.setCamcorder({ on: camcorderView, battery: camBattery, nightVision: true });
     const newMode = r.post.cameraMode;
@@ -972,7 +993,7 @@ export class GameClient {
     r.overlay.fit(this.camera);
 
     // ── level + world overlays
-    r.view.update(dt, simTime, this.camera);
+    r.view.update(dt, lightTime, this.camera);
     const downedList: Array<{ id: PlayerId; pos: Vec3; progress: number; needed: number; bleedout: number }> = [];
     if (!hunter) {
       for (const [id, p] of sample.players) {
@@ -996,6 +1017,20 @@ export class GameClient {
     // ── render
     r.post.render(dt);
     inp.endFrame();
+  }
+
+  /** The beam's bounce onto the hands (client.json viewmodel.bounce): what the view ray hits first, how near, how lit.
+   *  Also leaves the hit distance in r.vmBounceHit (where the bounce shines from). */
+  private beamBounce(r: Round, visible: boolean): number {
+    const B = CLIENT.viewmodel.bounce;
+    if (!visible || !this.flashlightLit(r)) return 0;
+    const eye = this.camera.position;
+    const d = viewDir(r.controller.yaw, r.controller.pitch);
+    const hit = r.collision.raycast({ x: eye.x, y: eye.y, z: eye.z }, d, B.rayM);
+    r.vmBounceHit = hit ? hit.dist : B.rayM;
+    if (!hit) return 0;
+    const level = r.lights.local.light.intensity / Math.max(1e-6, TUNING.equipment.flashlight.intensity);
+    return B.max * Math.min(1, (B.refM / Math.max(1e-3, hit.dist)) ** 2) * level;
   }
 
   private flashlightLit(r: Round): boolean {
@@ -1270,6 +1305,7 @@ export class GameClient {
     if (!mount) return false;
     m.view.root.updateMatrixWorld(true);
     lights.remote(idx as 0 | 1 | 2).attachTo(mount.obj, mount.offset, mount.aim);
+    lights.remote(idx as 0 | 1 | 2).setGear(flashGear([], true)); // a plain lamp (it carries no one's gear)
     m.flashIdx = idx;
     return true;
   }
@@ -1448,10 +1484,15 @@ export class GameClient {
       return [{ text: t(o.exit.open ? 'client.hunt.exit_open' : 'client.hunt.exit_closed', { inserted: o.exit.inserted, required: o.exit.required }), done: false }];
     }
     const txt = objectiveText(o, r.start.monster);
-    return [
-      { text: t(txt.exit.key, txt.exit.params), done: o.exit.open },
-      { text: t(txt.shot.key, txt.shot.params), done: o.shot.done, progress: o.shot.done ? undefined : o.shot.progress > 0 ? o.shot.progress : undefined },
-    ];
+    // the exit line is ticked when its text says it is done: an open exit, or the finale's checkout once the key is in
+    // (that exit never opens: the round ends there; objectives.json openTextKey)
+    const exitDone = o.exit.open || txt.exit.key === (EXIT_CFG[o.exit.kind]?.openTextKey ?? 'obj.exit.open');
+    const lines: ObjectiveLine[] = [{ text: t(txt.exit.key, txt.exit.params), done: exitDone }];
+    // a round without a shot (the finale: DECISIONS 16) shows only the exit line
+    if (!(txt.shot as { none?: boolean }).none) {
+      lines.push({ text: t(txt.shot.key, txt.shot.params), done: o.shot.done, progress: o.shot.done ? undefined : o.shot.progress > 0 ? o.shot.progress : undefined });
+    }
+    return lines;
   }
 
   /** Hunt HUD: abilities 1..4 with the host's cooldowns. */
@@ -1519,7 +1560,9 @@ export class GameClient {
         const useKey = this.ui.key('use');
         if (aim?.kind === 'hide') prompt = t('client.prompt.hunt_search', { key: useKey });
         else if (aim) {
-          const pk = promptKey(aim, { doors: r.model.doors, items: r.model.items, carrying: [], exitItemKind: null, exitOpen: false, hidden: false });
+          // while the hotel closes the monster breaks locked doors open (the same rule the host applies)
+          const forceLocked = (r.latest?.phase ?? r.model.phase) === 'closing' && DIRECTOR.ai.monsterOpensLockedInClosing;
+          const pk = promptKey(aim, { doors: r.model.doors, items: r.model.items, carrying: [], exitItemKind: null, exitOpen: false, hidden: false, forceLocked });
           if (pk) prompt = t(pk.key, { ...(pk.params ?? {}), key: useKey });
         }
       }
@@ -1612,15 +1655,29 @@ export class GameClient {
 
   /** View direction helper for tests. */
   lookDir(): Vec3 {
-    const r = this.round;
-    return r ? viewDir(r.controller.yaw, r.controller.pitch) : { x: 0, y: 0, z: -1 };
+    const l = this.viewLook();
+    return viewDir(l.yaw, l.pitch);
   }
 
+  /** Look somewhere (tests): from a hide spot only within the spot's own view limits, like the mouse. */
   setLook(yaw: number, pitch: number): void {
     const r = this.round;
     if (!r) return;
+    if (r.hiddenIn) {
+      const def = r.hideDefs.get(r.hiddenIn);
+      r.hideLook = clampHideLook(yaw, pitch, def ? hideViewYaw(def) : r.hideLook.yaw, def?.kind ?? 'default');
+      return;
+    }
     r.controller.yaw = wrapAngle(yaw);
     r.controller.pitch = pitch;
+  }
+
+  /** The look the player has now (the camera's, before catch cam / spectating): from a hide spot the spot's view, not
+   *  the body's (the body keeps the yaw it had when it climbed in). */
+  viewLook(): { yaw: number; pitch: number } {
+    const r = this.round;
+    if (!r) return { yaw: 0, pitch: 0 };
+    return r.hiddenIn ? { yaw: r.hideLook.yaw, pitch: r.hideLook.pitch } : { yaw: r.controller.yaw, pitch: r.controller.pitch };
   }
 
   qualityId(): string {

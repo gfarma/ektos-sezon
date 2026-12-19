@@ -6,6 +6,7 @@ import { outfitFigure } from '../figure';
 import { points } from '../format';
 import { catalog, findDesc, hunterHints, monsterAbilities, unlockName, type CatalogItem } from '../catalog';
 import NET from '../../net/net.json';
+import HUNT from '../../config/hunt.json';
 import type { GameMode, LobbyState } from '../../sim/types';
 import type { LobbyHandlers, LobbyModel } from '../models';
 import { button, page, screen, seg, type Screen } from './common';
@@ -15,17 +16,16 @@ type Setup = Partial<Pick<LobbyState, 'mode' | 'floor' | 'monster' | 'monsterPla
 type LobbyPlayer = LobbyState['players'][number];
 
 /**
- * While a round runs (LobbyState.inRound), is this player in it? An explicit per-player inRound flag wins when the
- * lobby carries one. Otherwise: whoever is looking at this lobby (localId) is not (the ones in the round see the
- * round); the host always is; the others in it are the ready ones (the host can only start when everyone is ready,
- * ready stays set until the round ends, and the lobby offers a late joiner no ready toggle meanwhile).
+ * While a round runs (LobbyState.inRound), is this player in it? The host says so per slot
+ * (LobbyState.players[i].inRound: false for whoever joined after the round started). A slot without the flag is
+ * not counted as playing (no guessing from ready).
  */
-export function playingNow(lobby: Pick<LobbyState, 'inRound' | 'hostId'>, p: Pick<LobbyPlayer, 'id' | 'ready'> & { inRound?: unknown }, localId?: string): boolean {
-  if (!lobby.inRound) return false;
-  if (typeof p.inRound === 'boolean') return p.inRound;
-  if (localId !== undefined && p.id === localId) return false;
-  return p.id === lobby.hostId || p.ready;
+export function playingNow(lobby: Pick<LobbyState, 'inRound'>, p: Pick<LobbyPlayer, 'inRound'>): boolean {
+  return !!lobby.inRound && p.inRound === true;
 }
+
+/** Players a Hunt round needs (hunt.json minPlayers, the number net's hostStart enforces; DECISIONS 14). */
+export const HUNT_MIN_PLAYERS: number = (HUNT as { minPlayers: number }).minPlayers;
 
 export class LobbyScreen implements Screen {
   readonly el: HTMLElement;
@@ -151,7 +151,7 @@ export class LobbyScreen implements Screen {
       if (role !== 'solo') {
         // a round is running: who is in it right now and who waits for the next one, not who is ready
         const inRound = !!lobby.inRound;
-        const playing = playingNow(lobby, p, localId);
+        const playing = playingNow(lobby, p);
         const state = !p.connected ? t('lobby.disconnected') : inRound ? t(playing ? 'ui.lobby.playing' : 'ui.lobby.waiting')
           : ready ? t('lobby.ready') : t('lobby.not_ready');
         const cls = !p.connected ? '' : inRound ? (playing ? ' is-playing' : '') : ready ? ' is-ready' : '';
@@ -273,7 +273,7 @@ export class LobbyScreen implements Screen {
     if (lobby.inRound) return { ok: false, why: t('ui.lobby.in_round') };
     const live = lobby.players.filter((p) => p.connected);
     const readyN = live.filter((p) => p.ready || p.id === lobby.hostId).length;
-    if (lobby.mode === 'hunt' && live.length < UI_CFG.lobby.huntMinPlayers) return { ok: false, why: t('lobby.hunt_min', { n: UI_CFG.lobby.huntMinPlayers }) };
+    if (lobby.mode === 'hunt' && live.length < HUNT_MIN_PLAYERS) return { ok: false, why: t('lobby.hunt_min', { n: HUNT_MIN_PLAYERS }) };
     if (readyN < live.length) return { ok: false, why: t('lobby.wait_ready', { n: readyN, total: live.length }) };
     return { ok: true, why: '' };
   }

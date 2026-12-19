@@ -374,7 +374,7 @@ describe('(e) objective, escape, points', () => {
       }
     }
     expect([...missing]).toEqual([]);
-  });
+  }, 120_000); // 200 scenarios: about 15 s alone, over 30 s on a loaded machine
 });
 
 describe('(f) closing', () => {

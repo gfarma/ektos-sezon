@@ -133,6 +133,11 @@ export interface BandPlan {
   };
   /** porch template outside the exit door */
   exitPorch: string;
+  /** templates of the two service rooms where a wing meets the ring (default core.fill) */
+  junction?: string[];
+  /** filler of the wing's own bands (its far band and the arms' outer bands; default north.fill): a wing reads as
+   *  more of the same kind of rooms (guest suites, treatment rooms) instead of repeating the north band's extras */
+  wingFill?: BandSpec['fill'];
 }
 /** Where the exit's 'panel' is: a named prop of a template (fuse panel, generator, the reception bell) or a prop put
  *  on the corridor wall beside the exit door (card reader). interact = local point when props.json has none. */
@@ -142,6 +147,8 @@ export interface PanelSpec {
   prop: string;
   at?: 'exit';
   interact?: number[];
+  /** the target is the prop itself (the finale's bell): layout.panel.id is the prop's id, so there is one thing to use */
+  useProp?: boolean;
 }
 export interface ObjectiveItemsSpec {
   /** item kinds and how many of each (default: params.fuses.count fuses) */
@@ -183,7 +190,9 @@ export interface FloorParams {
   exitSignHang: { offsetsM: number[]; ceilingGapM: number };
   patrolSpacingM: number;
   anomalyCornerM: number;
-  selfCheck: { exitFactor: number; exitSlackM: number; hideSlackM: number; coverSlackM: number };
+  /** coverIters = hide props the coverage repair may add; coverCells / coverRadiusM = cells it may try for each, the
+   *  worst cell's own first, then the nearest by walking within the radius */
+  selfCheck: { exitFactor: number; exitSlackM: number; hideSlackM: number; coverSlackM: number; coverIters?: number; coverCells?: number; coverRadiusM?: number; planTries?: number; planExitMarginM?: number; itemReachM?: number };
   fuses: SpawnRule & ObjectiveItemsSpec & { count: number; minFromSpawnM: number; minFromPanelM: number; surfaceChance: number; openRoom: boolean; spacingSlackM: number; spacingTries: number; spacingRelax: number };
   batteries: SpawnRule & { count: [number, number]; minSpacingM: number; surfaceChance: number };
   notes: SpawnRule & { count: [number, number]; minSpacingM: number; pool?: string[] };
@@ -207,6 +216,31 @@ export interface FloorParams {
   monsterSpawns?: { count: number; minFromSpawnM: number; spacingM: number };
   /** sign key remap of a floor that reuses another floor's templates (the finale's directory lists its 2xx rooms) */
   signKeys?: Record<string, string>;
+  /** corridor skeletons chosen by seed (both generators) */
+  skeletons?: SkeletonSpec;
+  /** variety check (generator test): at most this many rooms of one non-guest template on a floor */
+  maxSameRoom?: number;
+  /** hotel_ring: template of the core room farthest from the reception (default 'electrical'; null = a filler room) */
+  ringFar?: string | null;
+  /** layout used when every generator attempt misses its self-check: this seed's first attempt with this skeleton */
+  fallback?: { seed: number; skeleton: SkeletonKind };
+}
+/** Corridor skeletons: 'ring' = two parallel corridors joined at both ends (the plain plan); 'L' = the ring with a
+ *  courtyard wing at one end of the north side (the wing's outer arm continues the ring's arm); 'T' = the same wing
+ *  near the middle of the north side. */
+export type SkeletonKind = 'ring' | 'L' | 'T';
+export interface SkeletonSpec {
+  /** relative weights per kind (a kind that no plan of the floor fits falls back to the ring) */
+  weights: Record<string, number>;
+  /** the wing: court = courtyard columns between its two arms; len = rows of the arms (far corridor to the ring's
+   *  north corridor, exclusive); minSide = shortest north band segment beside a T's wing; tShift = cells a T's wing
+   *  may sit off the centre */
+  wing: { court: [number, number]; len: [number, number]; minSide: number; tShift: number };
+  /** templates of the two service rooms where the wing meets the ring (hotel_ring; 'bands' use plan.junction) */
+  junction: string[];
+  /** template of ONE of the two junction rooms (side by seed): the wing's own stairwell, as where a real hotel's
+   *  wing meets the main block; absent = both from junction */
+  stair?: string;
 }
 export interface FloorDef {
   nameKey: string;
@@ -242,7 +276,7 @@ export interface FloorsFile {
   floorSteps: Record<string, string>;
   fixtures: Record<string, FixtureDef>;
   lightStates: { default: LightStateRule; emergency: { chance: number; working: number; flicker: number; liftM: number; sideGapM: number } };
-  signDefaults: { y: number; reserveHalfDepth: number };
+  signDefaults: { y: number; reserveHalfDepth: number; proudM: number; clearM: number; trims: Array<{ y: [number, number]; proudM: number }>; overOpeningProudM: number; casingHeadM: number };
   view: { eyes: { heightFrac: number; faceOffsetM: number } } & Record<string, unknown>;
   flicker: FlickerDef;
   surfaces: Record<string, SurfaceDef>;

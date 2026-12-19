@@ -45,7 +45,16 @@ test('hunt: hunter eye, rings on the hunter only, abilities cool down, the grab'
   expect(sv0.camMode).toBe('eye');
   await hunter.screenshot({ path: info.outputPath('hunter-view.png') });
 
-  // ── noise: the survivor runs; rings on the hunter, nothing on the survivor
+  // ── noise: the survivor runs a few metres from the monster's body, in its sight (DECISIONS 13: the monster player
+  //    is shown only what its body would hear, hunt.json noiseToHunter); rings on the hunter, nothing on the survivor
+  const near = await es(hunter, `(() => { const sim = ES.sim(); const m = sim.monsters.find((b) => b.controlledBy === 'p1') ?? sim.monsters[0];
+    for (const d of [4, 5, 3, 6]) for (let k = 0; k < 16; k++) { const a = k * Math.PI / 8; const p = { x: m.pos.x + Math.cos(a) * d, y: 0, z: m.pos.z + Math.sin(a) * d };
+      if (sim.nav.isWalkable(p) && !sim.collision.overlapsCapsule(p, 0.3, 1.75) && sim.collision.lineOfSight({ ...p, y: 1.2 }, { x: m.pos.x, y: 1.2, z: m.pos.z })) return p; }
+    return null; })()`);
+  note('survivor moved near the monster', JSON.stringify(near));
+  expect(near, 'no open spot a few metres from the monster').not.toBeNull();
+  await es(hunter, `ES.sim().test.move('p2', ${JSON.stringify(near)})`);
+  await sleep(800);
   await surv.bringToFront();
   for (const key of ['KeyW', 'KeyS', 'KeyA', 'KeyD']) {
     await surv.keyboard.down('ShiftLeft');
@@ -294,40 +303,50 @@ test('hunt: held during arrival; E opens a door and a hide spot', async ({ conte
   const surv = await context.newPage();
   logs.push(collect(surv, 'survivor '));
   await surv.goto(`/?${Q}&autostart=join&code=${code}&name=Maria`);
+  // ── arrival, measured from the moment the hunter's page is in the round (the survivor's page may still be loading:
+  //    the arrival runs from the round start, and on a loaded machine the pages are ready 11-14 s into its 20 s, each
+  //    page round trip then taking up to a second). The page samples itself every 100 ms (body, host body, phase,
+  //    prompt, counters) while keys 1-2 are pressed and W is held; only samples still in 'arrival' count.
   await waitReady(hunter);
-  await waitReady(surv);
   await hunter.bringToFront();
   await hunter.waitForFunction(() => !!(window as unknown as { __ES: { hunter(): { controlled: string | null } | null } }).__ES.hunter()?.controlled, null, { timeout: 20_000 });
-
-  // ── arrival: W held, the predicted body vs the host's body, sampled
-  const a0 = await es(hunter, 'ES.hunter()');
-  note('arrival start', `phase ${a0.phase} at sim ${a0.simTime?.toFixed(2)} s, body ${JSON.stringify(a0.pos)} host ${JSON.stringify(a0.hostPos)}, reconciles ${a0.reconciles}`);
-  expect(a0.phase, 'the round left arrival before the test could look at it').toBe('arrival');
-  const prompt = hunter.locator('.es-prompt');
-  const waitText = await prompt.innerText().catch(() => '');
-  note('arrival prompt', JSON.stringify(waitText));
-  expect(await prompt.isVisible()).toBe(true);
-  expect(waitText).toMatch(/\d:\d\d/);
-  await hunter.screenshot({ path: info.outputPath('hunter-arrival.png') });
-  let gapMax = 0, moved = 0;
+  await hunter.evaluate(() => {
+    const w = window as unknown as { __arr: unknown[]; __ES: { hunter(): Record<string, unknown> | null } };
+    w.__arr = [];
+    const t0 = performance.now();
+    const f = () => {
+      const h = w.__ES.hunter();
+      const el = document.querySelector('.es-prompt') as HTMLElement | null;
+      if (h) w.__arr.push({ t: Math.round(performance.now() - t0), phase: h.phase, simTime: h.simTime, pos: h.pos, hostPos: h.hostPos, reconciles: h.reconciles, sent: h.abilitiesSent, denied: h.heldDenied, prompt: el && el.offsetParent !== null ? el.textContent : null });
+      if (performance.now() - t0 < 4000) setTimeout(f, 100);
+    };
+    f();
+  });
+  for (const k of ['Digit1', 'Digit2']) { await hunter.keyboard.down(k); await sleep(60); await hunter.keyboard.up(k); }
   await hunter.keyboard.down('KeyW');
-  for (let i = 0; i < 10; i++) {
-    await sleep(250);
-    const h = await es(hunter, 'ES.hunter()');
-    gapMax = Math.max(gapMax, Math.hypot(h.pos.x - h.hostPos.x, h.pos.z - h.hostPos.z));
-    moved = Math.max(moved, Math.hypot(h.pos.x - a0.pos.x, h.pos.z - a0.pos.z));
-  }
+  await sleep(2500);
   await hunter.keyboard.up('KeyW');
-  for (const k of ['Digit1', 'Digit2']) { await hunter.keyboard.down(k); await sleep(80); await hunter.keyboard.up(k); }
-  await sleep(300);
-  const a1 = await es(hunter, 'ES.hunter()');
-  note('arrival, W held 2.5 s', `phase ${a1.phase}; predicted body moved ${moved.toFixed(3)} m, gap to the host body max ${gapMax.toFixed(3)} m, reconciles ${a0.reconciles} -> ${a1.reconciles}; keys 1-2: abilities sent ${a0.abilitiesSent} -> ${a1.abilitiesSent}, refused locally ${a1.heldDenied}`);
-  expect(a1.phase).toBe('arrival');
+  await hunter.screenshot({ path: info.outputPath('hunter-arrival.png') });
+  type ArrSample = { t: number; phase: string; simTime: number; pos: { x: number; z: number }; hostPos: { x: number; z: number }; reconciles: number; sent: number; denied: number; prompt: string | null };
+  const arr = (await hunter.evaluate(() => (window as unknown as { __arr: unknown[] }).__arr)) as ArrSample[];
+  const inArrival = arr.filter((h) => h.phase === 'arrival');
+  const a0 = arr[0];
+  note('arrival start', `phase ${a0?.phase} at sim ${a0?.simTime?.toFixed(2)} s, body ${JSON.stringify(a0?.pos)} host ${JSON.stringify(a0?.hostPos)}, reconciles ${a0?.reconciles}`);
+  expect(a0?.phase, 'the round left arrival before the test could look at it').toBe('arrival');
+  const lastA = inArrival[inArrival.length - 1];
+  const gapMax = Math.max(...inArrival.map((h) => Math.hypot(h.pos.x - h.hostPos.x, h.pos.z - h.hostPos.z)));
+  const moved = Math.max(...inArrival.map((h) => Math.hypot(h.pos.x - a0.pos.x, h.pos.z - a0.pos.z)));
+  const waitText = inArrival.find((h) => h.prompt)?.prompt ?? '';
+  note('arrival prompt', JSON.stringify(waitText));
+  note('arrival, W held', `${inArrival.length} samples (${((lastA.t - a0.t) / 1000).toFixed(2)} s) in arrival of ${arr.length}; predicted body moved ${moved.toFixed(3)} m, gap to the host body max ${gapMax.toFixed(3)} m, reconciles ${a0.reconciles} -> ${lastA.reconciles}; keys 1-2: abilities sent ${a0.sent} -> ${lastA.sent}, refused locally ${lastA.denied}`);
+  expect(inArrival.length, 'too little of the arrival left to watch W being held (NOT EXERCISED)').toBeGreaterThanOrEqual(8);
+  expect(waitText).toMatch(/\d:\d\d/);
   expect(moved).toBeLessThan(0.05);
   expect(gapMax).toBeLessThan(0.05);
-  expect(a1.reconciles).toBe(a0.reconciles);
-  expect(a1.abilitiesSent).toBe(a0.abilitiesSent);
-  expect(a1.heldDenied).toBeGreaterThanOrEqual(2);
+  expect(lastA.reconciles).toBe(a0.reconciles);
+  expect(lastA.sent).toBe(a0.sent);
+  expect(lastA.denied).toBeGreaterThanOrEqual(2);
+  await waitReady(surv);
 
   // ── the opposite: in play, the same W moves the body (and the prompt no longer says "wait")
   await hunter.waitForFunction(() => (window as unknown as { __ES: { state(): { phase: string } } }).__ES.state().phase === 'play', null, { timeout: 40_000, polling: 250 });

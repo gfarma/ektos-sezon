@@ -3,7 +3,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import { WebGLAttributes } from 'three/src/renderers/webgl/WebGLAttributes.js';
-import { NoiseRings } from './noiseRings';
+import { NOISE_RING_LIFE_S, NoiseRings } from './noiseRings';
 import { DecalPool } from './decals';
 import { createWaterMaterial, createWaterNormalMap, WaterSurface } from './water';
 import { LAYER } from './layers';
@@ -22,7 +22,7 @@ afterEach(() => vi.restoreAllMocks());
 
 describe('NoiseRings', () => {
   it('fixed pool on HUNTER_ONLY, seen through walls; adding never allocates; the oldest is overwritten', () => {
-    const r = new NoiseRings({ capacity: 4, lifeS: 2 });
+    const r = new NoiseRings({ capacity: 4 });
     const geo = r.mesh.geometry;
     const arrays = ['aCenter', 'aParams', 'aColor'].map((k) => (geo.getAttribute(k) as THREE.InstancedBufferAttribute).array);
     expect(geo.instanceCount).toBe(8); // ring + marker per noise
@@ -41,7 +41,7 @@ describe('NoiseRings', () => {
     // 10 writes with no render in between: more than the 4 slots, so the queue collapsed into one whole upload
     const p = geo.getAttribute('aParams') as THREE.InstancedBufferAttribute;
     expect(p.updateRanges).toEqual([{ start: 0, count: 8 * 4 }]);
-    r.update(2.5);
+    r.update(NOISE_RING_LIFE_S + 0.1);
     expect(r.live).toBe(0);
     expect(r.mesh.visible).toBe(false);
     r.dispose();
@@ -59,6 +59,28 @@ describe('NoiseRings', () => {
     expect(loud.radius).toBeLessThanOrEqual(RCFG.noiseRings.maxRadiusM);
     expect(RCFG.noiseRings.liftM).toBeGreaterThan(0);
     r.dispose();
+  });
+
+  it('the ring lifetime has one owner, render.json noiseRings.lifeS: no override, no copy in another config', () => {
+    const r = new NoiseRings({ capacity: 2, lifeS: 9 } as unknown as ConstructorParameters<typeof NoiseRings>[0]);
+    expect(r.lifeS).toBe(RCFG.noiseRings.lifeS);
+    expect(NOISE_RING_LIFE_S).toBe(RCFG.noiseRings.lifeS);
+    expect(r.mesh.material.uniforms.uLife.value).toBe(RCFG.noiseRings.lifeS);
+    r.dispose();
+    // every other JSON under src/ (client.json used to carry debug.noiseRingS): no key naming a noise-ring lifetime
+    const ringKeys = (o: unknown, path = ''): string[] => {
+      if (!o || typeof o !== 'object') return [];
+      return Object.entries(o as Record<string, unknown>).flatMap(([k, v]) => [
+        ...(/noise.?ring|ring.?life/i.test(k) ? [`${path}${k}`] : []), ...ringKeys(v, `${path}${k}.`),
+      ]);
+    };
+    expect(ringKeys({ debug: { noiseRingS: 2.5 } })).toEqual(['debug.noiseRingS']); // the check finds a planted copy
+    const configs = import.meta.glob(['../**/*.json', '!./render.json'], { eager: true, import: 'default' }) as Record<string, unknown>;
+    const files = Object.keys(configs);
+    expect(files.length).toBeGreaterThan(5);
+    expect(files.some((f) => f.endsWith('config/client.json'))).toBe(true);
+    const found = files.flatMap((f) => ringKeys(configs[f]).map((k) => `${f}: ${k}`));
+    expect(found).toEqual([]);
   });
 });
 
@@ -92,7 +114,7 @@ const slotElems = (a: THREE.BufferAttribute, slot: number, itemsPerSlot: number)
 
 describe('slot uploads (three upload path, GPU writes recorded)', () => {
   it('every noise added in one frame reaches the GPU (several noises of one host tick), and only those slots', () => {
-    const r = new NoiseRings({ capacity: 8, lifeS: 2 });
+    const r = new NoiseRings({ capacity: 8 });
     const geo = r.mesh.geometry;
     const attrs = ['aCenter', 'aParams', 'aColor'].map((k) => geo.getAttribute(k) as THREE.InstancedBufferAttribute);
     const gpu = recorder();

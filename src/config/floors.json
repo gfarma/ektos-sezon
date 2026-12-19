@@ -208,9 +208,18 @@
     }
   },
   "signDefaults": {
-    "_doc": "y = default centre height of a wall sign; reserveHalfDepth = depth of the wall area a placed sign / light box reserves from the wall face (furniture and other signs keep off it).",
+    "_doc": "y = default centre height of a wall sign; reserveHalfDepth = depth of the wall area a placed sign / light box reserves from the wall face (furniture and other signs keep off it). How far a sign stands in front of the wall face: proudM, or clearM in front of every kit trim band its height crosses (trims: y range and how proud the trim is, from blender/kit.py: baseboard, chair rail, picture rail), or clearM in front of the door casing head / elevator surround for a sign over an opening (door_above_out, elevator_above: overOpeningProudM) whose bottom is below the casing head's top (kit doorH + casingHeadM, the widest casing in blender/kit.py; tools/rules/level-signs.mjs keeps these equal to kit.py). Attached signs (the hotel name over the desk) are pushed off the wall behind them the same way.",
     "y": 1.5,
-    "reserveHalfDepth": 0.04
+    "reserveHalfDepth": 0.04,
+    "proudM": 0.006,
+    "clearM": 0.001,
+    "trims": [
+      { "y": [0, 0.1], "proudM": 0.014 },
+      { "y": [0.875, 0.925], "proudM": 0.016 },
+      { "y": [2.3875, 2.4125], "proudM": 0.012 }
+    ],
+    "overOpeningProudM": 0.018,
+    "casingHeadM": 0.09
   },
   "signStyles": {
     "_doc": "View-side look of each SignDef.style (canvas texture). Colours '#rrggbb', font = 'serif' | 'sans' | 'mono', glow = emissive (unlit). Optional lettering: borderFrac = border / shorter panel side (default 0.06), padFrac = text inset in border widths (2.2), lineGap = line pitch / font size (1.18), arrowFrac = arrow square / panel height (1), tracking = letter spacing / font size (0). exit: thin border, tight lines, so the two lines of white capitals fill the green panel (cap height about 0.09 m: readable at 4 m).",
@@ -285,7 +294,7 @@
     }
   },
   "view": {
-    "_doc": "Level view feel numbers (render side only; eyes.heightFrac/faceOffsetM are also read by the generator for the portrait_eyes anomaly). Times s, angles rad, colours '#rrggbb'. doubleDoorAngle = fraction of 90 deg a double-door leaf opens. cull: batched instances deeper than the distance where the scene fog leaves fogTransmittance of them (+ marginM) are not drawn. figure: limbs [r0, r1, h, x, y, z, rotZ] in a figure 'unit' m tall, scaled to height. madeBed: sheet over the bed's mattress collision box, pillow [w, h, d]. chain: dressing across the inside of the chained main entrance (materials.json ids).",
+    "_doc": "Level view feel numbers (render side only; eyes.heightFrac/faceOffsetM are also read by the generator for the portrait_eyes anomaly). Times s, angles rad, colours '#rrggbb'. doubleDoorAngle = fraction of 90 deg a double-door leaf opens. cull: batched instances deeper than the distance where the scene fog leaves fogTransmittance of them (+ marginM), or outside the camera frustum grown by frustumMarginM, are not drawn; tested once per frame against the main camera, an instance hidden this way comes back inside those limits and goes only past them + hysteresisM (the draw list is re-sent to the GPU only when it changes). portals: also hidden when none of the grid cells the instance overlaps (at most maxCellsPerInstance of them, else no cell test) is seen: the cells a flood from the camera's cell reaches through open edges, arches, windows and doorways whose door is not shut, with the opening inside the grown frustum and the fog distance. figure: limbs [r0, r1, h, x, y, z, rotZ] in a figure 'unit' m tall, scaled to height. madeBed: sheet over the bed's mattress collision box, pillow [w, h, d]. chain: dressing across the inside of the chained main entrance (materials.json ids).",
     "doorSwingS": 0.55,
     "ajarRad": 0.35,
     "hideAjarRad": 0.22,
@@ -305,8 +314,13 @@
       "tiltRatio": 0.6
     },
     "ambient": {
+      "_doc": "The level's constant fill (LightPool hemisphere light). Set so an unlit room (every fixture off, flashlight off, default brightness) shows only the faintest silhouettes: mean luma of the screen centre 3..8 of 255 on every floor (measured in the real game, 4 view directions in the largest guest room / hall: 0.05 gave 1 of 255, i.e. nothing; 0.7 gives 4.7..7.8 on the lobby, rooms, finale and basement). A floor may override it (floors.<id>.ambient: the pool hall and the penthouse living room are darker rooms at the same light).",
       "color": "#404f66",
-      "intensity": 0.05
+      "intensity": 0.7,
+      "adaptUpS": 1.5,
+      "adaptDownS": 0.35,
+      "factorRange": [0.25, 8],
+      "_adapt": "Eye adaptation: floors.<id>.ambient.rooms scales the fill by the kind of room the camera is in (a dark-panelled office needs more, a white-tiled corridor less, for the same faint silhouettes); the factor eases toward the room's (time constants, s: adaptUpS when it rises, like eyes getting used to the dark; adaptDownS when it falls, so leaving a dark room does not flash the corridor), clamped to factorRange. LevelView.ambient() is the value now: the client hands it to LightPool.setAmbient every frame."
     },
     "moonGlass": {
       "color": "#7d98c8",
@@ -331,7 +345,14 @@
     },
     "cull": {
       "fogTransmittance": 0.002,
-      "marginM": 1.0
+      "marginM": 1.0,
+      "frustumMarginM": 0.5,
+      "hysteresisM": 0.5,
+      "portals": true,
+      "maxCellsPerInstance": 9,
+      "shadowLights": true,
+      "lightScanUpdates": 120,
+      "_shadowLights": "every pass of a frame draws ONE culled set, so each shadow-casting light that is on (the local flashlight, teammates' flashlights on High) is a viewer of the cull too: its shadow map keeps the walls between it and what the camera sees (false = the camera alone: a teammate's beam on High shines through walls). The scene's lights are found by a scan every lightScanUpdates updates (and when the scene changes)."
     },
     "figure": {
       "height": 2.12,
@@ -484,13 +505,14 @@
   },
   "floors": {
     "lobby": {
+      "ambient": { "color": "#404f66", "intensity": 0.7, "rooms": { "boutique": 0.78, "corridor": 0.64, "electrical": 1.85, "elevator_lobby": 1.72, "guest_room": 0.93, "linen": 1.66, "lounge": 3.54, "office": 4.91, "reception": 1.53, "staff": 1.84, "stair": 1.38, "storage": 1.52, "tv_room": 1.04, "wing_stair": 1.5 } },
       "nameKey": "lobby.floor.lobby",
       "unlockCost": null,
       "available": true,
       "generator": "hotel_ring",
       "roomNumberBase": 101,
       "params": {
-        "_doc": "hotel_ring: guest-room bands (bandDepth deep) around a corridor ring; a service core in the middle (coreDepth deep: split rooms, an optional through-room and an optional cross corridor); the south band holds office + reception hall (protruding, chained main entrance) + lounge/bar; corridors end at windows, one end is the emergency exit. Widths in cells. guestRooms = allowed guest-room count: the plan picks (width, southBlocks) among the combinations that give a count in range. minLoopCells = the corridor loop through the start area must be at least this long (the ring guarantees one loop; tv_room and cross corridor add more). minHideSpotsPerZone = hide spots per zone AND per room of every zone without hideExempt, and the 2nd-nearest hide spot within maxHideDistanceM walking of every walkable cell reachable without keys. hideExitClearM = no solid within this radius of a hide spot's exit point (player radius + margin). exitSignEvery = at most this many corridor cells between exit signs along the reception->exit and panel->exit corridor paths. selfCheck = margins of the generator's own raster measurements (8-connected raster paths run a little longer than smoothed nav paths).",
+        "_doc": "hotel_ring: guest-room bands (bandDepth deep) around a corridor ring; a service core in the middle (coreDepth deep: split rooms, an optional through-room and an optional cross corridor); the south band holds office + reception hall (protruding, chained main entrance) + lounge/bar; corridors end at windows, one end is the emergency exit. Widths in cells. guestRooms = allowed guest-room count: the plan picks (width, southBlocks) among the combinations that give a count in range. minLoopCells = the corridor loop through the start area must be at least this long (the ring guarantees one loop; tv_room and cross corridor add more). minHideSpotsPerZone = hide spots per zone AND per room of every zone without hideExempt, and the 2nd-nearest hide spot within maxHideDistanceM walking of every walkable cell reachable without keys. hideExitClearM = no solid within this radius of a hide spot's exit point (player radius + margin). exitSignEvery = at most this many corridor cells between exit signs along the reception->exit and panel->exit corridor paths. selfCheck = margins of the generator's own raster measurements (8-connected raster paths run a little longer than smoothed nav paths). The hide coverage repair (before the self-check) adds up to selfCheck.coverIters hide props (coverKinds) where the 2nd-nearest hide spot is farther than maxHideDistanceM - coverSlackM: in the worst cell, else in the coverCells cells nearest to it by walking within coverRadiusM. generatorAttempts = deterministic re-rolls when the self-check misses; then the fallback plan (fallback.seed, fallback.skeleton; its first attempt passes, kept so by the generator test) under the requested seed. planTries / planExitMarginM: the plan is re-drawn (up to planTries plans) while its corridor walk from the start hall to the exit (a cell-level 8-connected estimate through the corridors, the start hall and the rooms one can walk through: measured 1.5..11.3 m SHORTER than the raster walk on lobby and penthouse rings, so a kept plan passes) is short of the exit check by more than the margin. itemReachM: every objective item needs a free raster cell reachable from the spawn without keys within this distance (the fairness test's pick-up rule).",
         "buildingWidth": [
           16,
           18
@@ -574,7 +596,13 @@
           "exitFactor": 1.06,
           "exitSlackM": 1,
           "hideSlackM": 1,
-          "coverSlackM": 2
+          "coverSlackM": 2,
+          "coverIters": 12,
+          "coverCells": 8,
+          "coverRadiusM": 8,
+          "planTries": 6,
+          "planExitMarginM": 0,
+          "itemReachM": 1.6
         },
         "fuses": {
           "count": 4,
@@ -666,7 +694,18 @@
           "spacing": 1.1,
           "fromEntranceM": 2.2
         },
-        "generatorAttempts": 8,
+        "generatorAttempts": 2,
+        "fallback": { "seed": 1, "skeleton": "ring" },
+        "skeletons": {
+          "_doc": "Corridor skeleton per seed (weights): ring = two parallel corridors joined at both ends; L = the ring plus a wing on the north side at one end (its outer arm continues the ring's arm); T = the same wing near the middle. The wing: a far corridor with a band of rooms beyond it and two arms down to the ring's north corridor, rooms outside the arms, a courtyard (open to the sky, court columns wide) between them; where the arms cross the ring's north band, one service room on each side (junction templates; bands floors use plan.junction, else core.fill). len = arm rows from the far corridor to the ring's north corridor (exclusive). minSide = shortest north band segment beside a T's wing; tShift = how many cells a T's wing may sit off the centre. The exit is at the far end of the wing's corridor (away from the start).",
+          "weights": { "ring": 1, "L": 1, "T": 1 },
+          "wing": { "court": [2, 2], "len": [5, 7], "minSide": 2, "tShift": 1 },
+          "junction": ["linen", "storage", "staff"],
+          "stair": "wing_stair",
+          "_stair": "one of the two junction rooms (side by seed) is the wing's own stairwell (locked, like the ring's stair): where a real hotel's wing meets the main block"
+        },
+        "maxSameRoom": 6,
+        "_maxSameRoom": "variety (generator test over seeds 1..40): at most this many rooms of one template other than guest rooms and the corridor on a floor; filler lists deal the kind the floor has fewest of so far (with the north band's list a wing repeated storerooms up to 11 times)",
         "monsterSpawns": {
           "_doc": "shotTargets kind monster_spawn: points for several bodies (Mannequins), at least minFromSpawnM walk from the players: the farthest first, then each the candidate farthest from those already picked (spread over the floor), at least spacingM apart",
           "count": 6,
@@ -954,7 +993,8 @@
                 0.4
               ],
               "clear": 0.45
-            }
+            },
+            { "kind": "minibar", "at": "wall", "tag": ["entry", "bed"], "side": "any", "along": [0.08, 0.92], "clear": 0.6, "chance": 0.85 }
           ],
           "lights": [
             {
@@ -2128,6 +2168,45 @@
             }
           ]
         },
+        "wing_stair": {
+          "_doc": "The wing's stairwell where it meets the main block (skeletons.stair): a locked fire stair like the ring's, signed as stairs only.",
+          "shape": "box",
+          "zone": "stair",
+          "door": {
+            "kind": "service",
+            "locked": 1
+          },
+          "props": [],
+          "lights": [
+            {
+              "fixture": "bulb",
+              "at": "center"
+            }
+          ],
+          "signs": [
+            {
+              "key": "sign.stairs_short",
+              "style": "plaque",
+              "at": "door_above_out",
+              "y": 2.42,
+              "size": [
+                0.7,
+                0.22
+              ]
+            },
+            {
+              "key": "sign.no_entry",
+              "style": "warning",
+              "at": "door_out",
+              "y": 1.35,
+              "size": [
+                0.5,
+                0.2
+              ],
+              "flip": true
+            }
+          ]
+        },
         "tv_room": {
           "_doc": "Through-room spanning the core, doors on both corridors (an extra loop).",
           "shape": "through",
@@ -2556,6 +2635,7 @@
       }
     },
     "rooms": {
+      "ambient": { "color": "#404f66", "intensity": 0.7, "rooms": { "corridor": 0.82, "elevator_hall": 2.23, "guest_room": 0.88, "housekeeping": 1.74, "ice_nook": 1.31, "linen": 1.59, "staff": 1.8, "stair": 1.39, "stair_landing": 1.37, "storage": 1.66, "wing_stair": 1.49 } },
       "nameKey": "lobby.floor.rooms",
       "unlockCost": null,
       "available": true,
@@ -2647,7 +2727,8 @@
             ],
             "fill": [
               "linen",
-              "storage"
+              "storage",
+              "staff"
             ],
             "minSplitWidth": 4
           },
@@ -3260,6 +3341,7 @@
       }
     },
     "basement": {
+      "ambient": { "color": "#404f66", "intensity": 0.7, "rooms": { "boiler": 2.27, "corridor": 1.64, "generator_room": 1.76, "kitchen": 0.93, "laundry": 1.63, "linen": 1.65, "loading_dock": 1.45, "lockers": 0.92, "service_landing": 1.67, "staff": 1.7, "stair_landing": 1.5, "storage": 1.35, "storeroom": 1.52, "wing_stair": 1.5 } },
       "nameKey": "lobby.floor.basement",
       "unlockCost": null,
       "available": true,
@@ -3391,7 +3473,9 @@
             ],
             "minSplitWidth": 4
           },
-          "exitPorch": "loading_dock"
+          "exitPorch": "loading_dock",
+          "wingFill": { "tpl": ["lockers", "linen", "staff", "storage", "storeroom"], "w": [2, 3] },
+          "_wingFill": "the wing's own bands (default north.fill). Every filler list deals the kind the floor has fewest of so far: with the north band's list a wing repeated storerooms 8..11 times"
         },
         "panel": {
           "kind": "generator",
@@ -4442,6 +4526,7 @@
       }
     },
     "pool": {
+      "ambient": { "color": "#404f66", "intensity": 1.1, "rooms": { "changing_men": 0.64, "changing_women": 0.63, "corridor": 0.48, "first_aid": 1.18, "hotel_link": 0.55, "linen": 1.04, "pool_hall": 0.95, "pump_room": 1.25, "relax_room": 1.09, "sauna": 0.66, "showers": 0.59, "spa_reception": 1.09, "staff": 1.09, "storage": 0.96, "terrace": 0.9, "treatment": 1.13, "wing_stair": 0.93 } },
       "nameKey": "lobby.floor.pool",
       "unlockCost": null,
       "available": true,
@@ -4449,6 +4534,7 @@
       "extends": "lobby",
       "notes": "M5: the indoor pool and spa. Through the chained doors from the hotel into the spa reception; the pool hall in the middle (its basin is NOT walkable: raster void + barrier collider, the water below y = 0); changing rooms, showers, the sauna, massage rooms, the pump room (fuse panel); the exit is the terrace door.",
       "params": {
+        "coverKinds": { "corridor": ["locker", "linen_cart"], "room": ["locker", "wardrobe"] },
         "plan": {
           "width": [
             18,
@@ -4581,7 +4667,9 @@
             ],
             "minSplitWidth": 2
           },
-          "exitPorch": "terrace"
+          "exitPorch": "terrace",
+          "wingFill": { "tpl": ["treatment", "relax_room", "showers", "staff", "linen"], "w": [2, 3] },
+          "_wingFill": "the wing's own bands (default north.fill): treatment and relax rooms of a spa, with service rooms. Every filler list deals the kind the floor has fewest of so far: with the north band's list a wing repeated relax rooms up to 7 times"
         },
         "panel": {
           "kind": "fuse_panel",
@@ -5914,6 +6002,7 @@
       }
     },
     "penthouse": {
+      "ambient": { "color": "#404f66", "intensity": 1.2, "rooms": { "card_room": 1.23, "corridor": 0.94, "dressing": 1.37, "guest_bath": 0.53, "guest_bedroom": 0.51, "library": 3.15, "linen": 0.96, "living_room": 1.04, "master_bath": 0.51, "master_bedroom": 1.23, "office_suite": 2.26, "pantry": 0.49, "stair_landing": 0.81, "storage": 0.89, "suite_foyer": 0.88, "sunroom": 0.79, "wing_stair": 0.87 } },
       "nameKey": "lobby.floor.penthouse",
       "unlockCost": null,
       "available": true,
@@ -6057,7 +6146,9 @@
             ],
             "minSplitWidth": 2
           },
-          "exitPorch": "stair_landing"
+          "exitPorch": "stair_landing",
+          "wingFill": { "tpl": ["guest_bedroom", "guest_bath", "card_room", "library", "dressing"], "w": [2, 3] },
+          "_wingFill": "the wing's own bands (default north.fill): a guest wing of the penthouse. Every filler list deals the kind the floor has fewest of so far: with the north band's list a wing repeated libraries / dressing rooms up to 5 times"
         },
         "panel": {
           "kind": "card_reader",
@@ -6508,7 +6599,8 @@
                 1,
                 2
               ]
-            }
+            },
+            { "kind": "minibar", "at": "wall", "side": "any", "along": [0.05, 0.95], "clear": 0.6, "chance": 0.9 }
           ],
           "lights": [
             {
@@ -6676,7 +6768,8 @@
                 0.8
               ],
               "chance": 0.5
-            }
+            },
+            { "kind": "minibar", "at": "wall", "side": "any", "along": [0.05, 0.95], "clear": 0.6, "chance": 0.75 }
           ],
           "lights": [
             {
@@ -7696,6 +7789,7 @@
       }
     },
     "finale": {
+      "ambient": { "color": "#404f66", "intensity": 0.7, "rooms": { "boutique": 0.81, "corridor": 0.75, "elevator_lobby": 1.89, "guest_room": 0.93, "linen": 1.66, "lounge": 3.32, "office": 4.7, "reception": 1.53, "staff": 1.84, "stair": 1.34, "storage": 1.56, "tv_room": 1.03, "wing_stair": 1.5 } },
       "nameKey": "notes:finale.title",
       "unlockCost": null,
       "available": true,
@@ -7704,6 +7798,8 @@
       "roomNumberBase": 201,
       "notes": "M6: the last shift. The hotel at night: the reception with the bell (the checkout target), the corridor of room 214, which is open, made up and tidy, with its key inside. No notes.",
       "params": {
+        "panel": { "kind": "bell", "template": "reception", "prop": "bell", "useProp": true },
+        "ringFar": null,
         "_doc": "Lobby plan with guest rooms numbered 201..: room 214 never locked, made up (view), its key (room_key) the only objective item, inside it. The sim's checkout exit targets the reception bell (objectives.json targetProp).",
         "neverLocked": [
           "214"

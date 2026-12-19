@@ -17,13 +17,15 @@ export interface Profile { name: string; outfit: string; gear: string[] }
 /** Error codes returned to the UI (the Greek text for each is the ui workstream's).
  *  'sim_failed' (beyond docs/API.md): the host's Sim threw; the round was aborted to the lobby (host session only).
  *  'reel_lost' (beyond docs/API.md): the host went away after this client saw the round end but before the round's
- *  result (RoundResult, with the reel and the points) arrived; only in closed.code. */
+ *  result (RoundResult, with the reel and the points) arrived; only in closed.code.
+ *  'hunt_needs_players' (DECISIONS 14): hostStart refused a hunt round with fewer connected players than hunt.json
+ *  minPlayers; nothing started, the lobby stays as it was (host session only, an 'error' event, not fatal). */
 export type NetErrorCode =
   | 'broker_unreachable' | 'room_not_found' | 'room_full' | 'ice_failed' | 'timeout' | 'host_left' | 'version_mismatch'
-  | 'sim_failed' | 'reel_lost';
+  | 'sim_failed' | 'reel_lost' | 'hunt_needs_players';
 
 export const NET_ERROR_CODES: readonly NetErrorCode[] = [
-  'broker_unreachable', 'room_not_found', 'room_full', 'ice_failed', 'timeout', 'host_left', 'version_mismatch', 'sim_failed', 'reel_lost',
+  'broker_unreachable', 'room_not_found', 'room_full', 'ice_failed', 'timeout', 'host_left', 'version_mismatch', 'sim_failed', 'reel_lost', 'hunt_needs_players',
 ];
 
 /** Non-fatal notices (session event 'notice'); nothing closes. Host only: the PeerJS broker connection dropped
@@ -66,7 +68,9 @@ export type HostMsg =
   // the last 'ev' received, so a new round's first snapshot ('unrel') can never overtake its roundStart ('rel').
   | { t: 'ev'; k: number; events: GameEvent[] } // every event of one host tick for this recipient, in Sim order
   | { t: 'snap'; n: number; k: number; snap: Snapshot } // n = host snapshot serial (loss statistics)
-  | { t: 'pong'; c: number; s: number; k: number } // pongT: echoed client clock, host clock (s), clock epoch
+  // pongT: echoed client clock, host clock (s), clock epoch; l = the host's own game is still loading this round (its
+  // main thread may stall for seconds: a client tolerates host silence up to net.json loadSilenceS meanwhile)
+  | { t: 'pong'; c: number; s: number; k: number; l: boolean }
   | { t: 'reject'; code: NetErrorCode }
   | { t: 'bye' };
 

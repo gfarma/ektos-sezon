@@ -1,5 +1,5 @@
 // Network end-to-end test for sandbox/net.html (headless Chromium, Playwright). Run from the repo root:
-//   node src/net/tools/e2e.mjs [probe|order|notfound|roomcode|local|peer|hang|reel|reellost|farewell|all]
+//   node src/net/tools/e2e.mjs [probe|order|notfound|roomcode|local|peer|hang|reel|reellost|farewell|stall|reelsync|all]
 // Needs a dev server on 5197 with HMR off (a reload pushed by any file edit destroys a run):
 //   npx vite --config src/net/tools/vite.config.mjs --bypass-lock
 // Scenarios:
@@ -18,6 +18,12 @@
 //            every player must close{host_left} through that path alone, well before the heartbeat (peer only)
 //   roomcode createHostSession({ roomCode }) (local and peer): the host gets exactly that code from any spelling, a
 //            player joins with the Greek display form, a second host on it gets RoomTakenError, a non-code RangeError
+//   stall    one page's main thread is busy N ms in one piece the moment its roundStart arrives (a level build on a slow
+//            laptop): a player (6 s, 12 s), the host (6 s, 12 s), every page (12 s). Nobody may be dropped or told
+//            'host_left' (the heartbeat timeout is 7.75 s), and every client must get snapshots again afterwards
+//   reelsync RoundResult.reelStartAt: the moment each of 4 pages' session clock reaches it (page clock; one machine, so
+//            the pages share it). Spread across the 4 pages < REELSYNC_MAX_MS, local, local with 60 ms latency + 30 ms
+//            jitter, local with a player stalled 3 s at round start, and peer
 // Every scenario has its own time budget: one that hangs is reported as FAIL and the run goes on with the next.
 // Prints one JSON result per scenario and ends with NET_E2E=OK or NET_E2E=FAIL (missing token = failure).
 /* global process, console, setTimeout, clearTimeout, window, URL, localStorage */
@@ -45,6 +51,8 @@ const FAREWELL_MAX_MS = Number(process.env.NET_FAREWELL_MAX_MS ?? 2000);
 const STALL_RECOVER_MS = 1000;
 const STALL_EXCLUDE_MAX = 0.25;
 const VIEWER_CATCHUP_MS = Number(process.env.NET_VIEWER_CATCHUP_MS ?? 100);
+// Everyone watches the highlight reel together (DECISIONS 15): the 4 pages' reel starts must lie within this window.
+const REELSYNC_MAX_MS = Number(process.env.NET_REELSYNC_MAX_MS ?? 100);
 const results = {};
 const failures = [];
 const check = (scenario, name, ok, value) => {
@@ -77,14 +85,14 @@ async function pagehideMarks(page, t0, id = 'p1') {
   return { startMs: m.start === null ? null : Number(m.start) - t0, doneMs: m.done === null ? null : Number(m.done) - t0 };
 }
 
-async function room(context, net, n, hostExtra = '') {
-  const host = await open(context, `net=${net}&name=Host&fullLights=${FULL_LIGHTS}${hostExtra}`);
+async function room(context, net, n, hostExtra = '', allExtra = '') {
+  const host = await open(context, `net=${net}&name=Host&fullLights=${FULL_LIGHTS}${hostExtra}${allExtra}`);
   const t0 = Date.now();
   const id = await host.evaluate(() => window.__netbox.host());
   const hostMs = Date.now() - t0;
   const clients = [];
   for (let i = 0; i < n - 1; i++) {
-    const page = await open(context, `net=${net}&name=C${i + 2}`);
+    const page = await open(context, `net=${net}&name=C${i + 2}${allExtra}`);
     const join = await page.evaluate((code) => window.__netbox.join(code), id);
     clients.push({ page, join });
   }
@@ -247,9 +255,9 @@ async function hang(browser, net) {
 }
 
 /** One round that ends after endAfterS with a reel of kb KB plain JSON; per client: transfer ms and hash match. */
-async function reelRound(browser, net, kb, extra = '') {
+async function reelRound(browser, net, kb, extra = '', allExtra = '', endAfterS = 3) {
   const context = await newContext(browser);
-  const r = await room(context, net, 4, `&reelKB=${kb}&endAfterS=3${extra}`);
+  const r = await room(context, net, 4, `&reelKB=${kb}&endAfterS=${endAfterS}${extra}`, allExtra);
   for (const c of r.clients) await c.page.evaluate(() => window.__netbox.ready(true));
   await r.host.evaluate(() => window.__netbox.ready(true));
   await sleep(300);
@@ -399,6 +407,76 @@ async function notfound(browser) {
   await context.close();
 }
 
+/** A page busy for ms in one piece when its roundStart arrives (who: p1 = the host, p3 = a player, all). */
+async function stallCase(browser, key, who, ms) {
+  const context = await newContext(browser);
+  const r = await room(context, 'local', 4, '', `&blockOnStartMs=${ms}&blockId=${who}`);
+  const pages = [r.host, ...r.clients.map((c) => c.page)];
+  for (const c of r.clients) await c.page.evaluate(() => window.__netbox.ready(true));
+  await r.host.evaluate(() => window.__netbox.ready(true));
+  await sleep(300);
+  const t0 = Date.now();
+  await r.host.evaluate(() => window.__netbox.start());
+  // the blocked pages answer evaluate() only after their block: wait it out, then 4 s of normal play
+  await sleep(ms + 500);
+  const before = await Promise.all(r.clients.map((c) => c.page.evaluate(() => window.__netbox.snaps)));
+  await sleep(4000);
+  const all = await Promise.all(pages.map((p) => stats(p)));
+  const after = all.slice(1).map((x) => x.snaps);
+  const hs = all[0];
+  const per = all.map((x, i) => ({ id: x.localId, closed: x.closed ? { reason: x.closed.reason, code: x.closedCode, afterStartMs: x.closed.wall - t0 } : null, blocks: x.blocks.map(([, b]) => b), stallMaxMs: x.stalls.reduce((m, y) => Math.max(m, y[1]), 0), snapsGained: i === 0 ? null : after[i - 1] - before[i - 1], clockSamples: x.net?.clockSamples ?? null }));
+  const players = hs.lobby ? hs.lobby.players.map((p) => `${p.id}:${p.connected ? 'on' : 'GONE'}`) : null;
+  results[key][`${who}_${ms}ms`] = { pages: per, hostPlayers: players, hostDroppedSteps: hs.net?.host?.droppedSteps ?? null, hostStats: hs.net?.host ?? null };
+  check(key, `${who} busy ${ms} ms at round start: the planted block ran`, per.some((x) => x.blocks.includes(ms) && x.stallMaxMs >= ms - 50), per.map((x) => `${x.id}:${x.blocks.join('+') || '-'}/${x.stallMaxMs}`));
+  check(key, `${who} busy ${ms} ms at round start: nobody closed (no host_left, nobody dropped)`, per.every((x) => !x.closed), per.map((x) => `${x.id}:${x.closed ? x.closed.reason + '/' + x.closed.code + '@' + x.closed.afterStartMs : 'open'}`));
+  check(key, `${who} busy ${ms} ms at round start: the host still has 4 connected players`, !!players && players.length === 4 && players.every((p) => p.endsWith(':on')), players);
+  check(key, `${who} busy ${ms} ms at round start: every client got >= 40 snapshots in the 4 s after`, per.slice(1).every((x) => x.snapsGained >= 40), per.slice(1).map((x) => `${x.id}:${x.snapsGained}`));
+  await context.close();
+}
+
+async function stall(browser) {
+  const key = 'stall_local';
+  results[key] = {};
+  const only = process.env.NET_STALL_ONLY ?? ''; // e.g. 'p3_6000'
+  for (const [who, ms] of [['p3', 6000], ['p3', 12000], ['p1', 6000], ['p1', 12000], ['all', 12000]]) {
+    if (only && !`${who}_${ms}`.includes(only)) continue;
+    await stallCase(browser, key, who, ms);
+  }
+}
+
+/** Reel start sync: 4 pages, the round ends after endAfterS with a 400 KB reel; the 4 pages' fired reel starts. */
+async function reelsyncCase(browser, key, name, net, allExtra = '', endAfterS = 3) {
+  const { context, r, hs, cs } = await reelRound(browser, net, 400, '', allExtra, endAfterS);
+  const pages = [r.host, ...r.clients.map((c) => c.page)];
+  // wait for every page's reel start (lead ~4.5 s after the round's end)
+  const deadline = Date.now() + 15000;
+  let all = [hs, ...cs];
+  while (Date.now() < deadline) {
+    all = await Promise.all(pages.map((p) => stats(p)));
+    if (all.every((x) => x.reelStart && x.reelStart.fired !== null)) break;
+    await sleep(200);
+  }
+  const rs = all.map((x) => ({ id: x.localId, startAt: x.reelStart?.startAt ?? null, leadMs: x.reelStart ? Math.round(x.reelStart.leadMs) : null, predicted: x.reelStart?.predicted ?? null, fired: x.reelStart?.fired ?? null, rttMs: x.net?.rttMs ?? null, samples: x.net?.clockSamples ?? null, closed: x.closed?.reason ?? null }));
+  const fired = rs.map((x) => x.fired).filter((v) => v !== null);
+  const pred = rs.map((x) => x.predicted).filter((v) => v !== null);
+  const spread = (a) => (a.length ? Math.round((Math.max(...a) - Math.min(...a)) * 10) / 10 : null);
+  const t0 = fired.length ? Math.min(...fired) : 0;
+  results[key][name] = { spreadFiredMs: spread(fired), spreadPredictedMs: spread(pred), pages: rs.map((x) => ({ ...x, fired: x.fired === null ? null : Math.round((x.fired - t0) * 10) / 10, predicted: x.predicted === null ? null : Math.round((x.predicted - t0) * 10) / 10 })) };
+  check(key, `${name}: every page has RoundResult.reelStartAt (one value) and reached it`, fired.length === 4 && new Set(rs.map((x) => x.startAt)).size === 1, rs.map((x) => `${x.id}:${x.startAt}/${x.fired !== null}`));
+  check(key, `${name}: the start was still ahead when the roundEnd came (lead > 0 on every page)`, rs.every((x) => x.leadMs !== null && x.leadMs > 0), rs.map((x) => x.leadMs));
+  check(key, `${name}: the 4 reel starts lie within ${REELSYNC_MAX_MS} ms`, fired.length === 4 && spread(fired) < REELSYNC_MAX_MS, results[key][name]);
+  await context.close();
+}
+
+async function reelsync(browser) {
+  const key = 'reelsync';
+  results[key] = {};
+  await reelsyncCase(browser, key, 'local', 'local');
+  await reelsyncCase(browser, key, 'local_60ms_30jitter', 'local', '&netLatency=60&netJitter=30');
+  await reelsyncCase(browser, key, 'local_p3_stalled_3s_at_start', 'local', '&blockOnStartMs=3000&blockId=p3', 6);
+  if (!process.env.NET_NO_PEER) await reelsyncCase(browser, key, 'peer', 'peer');
+}
+
 async function probe(browser) {
   results.probe = {};
   const context = await newContext(browser);
@@ -427,7 +505,7 @@ async function order(browser) {
 // The global watchdog is only a last resort (e.g. the browser itself stops answering).
 // NET_BUDGET_SCALE shrinks or stretches every budget (e.g. 0.01 to see an overrun reported and the run go on).
 const BUDGET_SCALE = Number(process.env.NET_BUDGET_SCALE ?? 1);
-const BUDGET_S = Object.fromEntries(Object.entries({ probe: 60, order: 60, notfound: 60, roomcode: 90, local: 150, peer: 180, hang: 120, reel: 240, reellost: 240, farewell: 90 }).map(([k, v]) => [k, v * BUDGET_SCALE]));
+const BUDGET_S = Object.fromEntries(Object.entries({ probe: 60, order: 60, notfound: 60, roomcode: 90, local: 150, peer: 180, hang: 120, reel: 240, reellost: 240, farewell: 90, stall: 240, reelsync: 240 }).map(([k, v]) => [k, v * BUDGET_SCALE]));
 const WATCHDOG_S = Number(process.env.NET_WATCHDOG_S ?? 900);
 let current = 'start';
 setTimeout(() => {
@@ -444,6 +522,8 @@ const steps = [
   ['reel', async () => { await reel(browser, 'local'); await reel(browser, 'peer'); }],
   ['reellost', async () => { await reellost(browser, 'local'); await reellost(browser, 'peer'); }],
   ['farewell', () => farewell(browser)],
+  ['stall', () => stall(browser)],
+  ['reelsync', () => reelsync(browser)],
 ];
 results.scenarioSeconds = {};
 for (const [name, run] of steps) {

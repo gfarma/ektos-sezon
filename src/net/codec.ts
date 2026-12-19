@@ -137,7 +137,8 @@ function decPlayer(v: unknown): PlayerSnap {
 }
 
 /** 13 fixed fields, then the optional ones only when present: [13] variant (null = absent), [14] disguise
- *  (0 = null, [outfit, name]). A Clerk snapshot is byte-identical to wireRev 1. */
+ *  (0 = null, [outfit, name] or [outfit, name, of] with of = whose look it wears, a player id as in encId).
+ *  A Clerk snapshot is byte-identical to wireRev 1. */
 function encMonster(m: MonsterSnap): unknown[] {
   const a: unknown[] = [
     m.id, idx(MONSTER_KINDS, m.kind), qp(m.pos.x), qp(m.pos.y), qp(m.pos.z), qa(m.yaw), qa(m.headYaw), qa(m.headPitch),
@@ -146,13 +147,21 @@ function encMonster(m: MonsterSnap): unknown[] {
   const hasV = m.variant !== undefined && Number.isFinite(m.variant);
   const d = m.disguise;
   if (hasV || d !== undefined) a.push(hasV ? m.variant : null);
-  if (d !== undefined) a.push(d === null ? 0 : [d.outfit, d.name]);
+  if (d !== undefined) a.push(d === null ? 0 : d.of === undefined ? [d.outfit, d.name] : [d.outfit, d.name, encId(d.of)]);
   return a;
 }
 function decDisguise(v: unknown): { outfit: string; name: string } | null {
   if (v === 0) return null;
   const d = arr(v, 2);
   return { outfit: str(d[0]), name: str(d[1]) };
+}
+/** MonsterSnap.disguise: [outfit, name] or [outfit, name, of] (of = the player whose look it wears). */
+function decSnapDisguise(v: unknown): MonsterSnap['disguise'] {
+  if (v === 0) return null;
+  const d = arr(v);
+  if (d.length === 2) return { outfit: str(d[0]), name: str(d[1]) };
+  if (d.length !== 3) fail();
+  return { outfit: str(d[0]), name: str(d[1]), of: decIdReq(d[2]) };
 }
 function decMonster(v: unknown): MonsterSnap {
   const a = arr(v);
@@ -163,7 +172,7 @@ function decMonster(v: unknown): MonsterSnap {
     targetId: decId(a[10]), controlledBy: decId(a[11]), dragging: decId(a[12]),
   };
   if (a.length >= 14 && a[13] !== null) m.variant = num(a[13]);
-  if (a.length === 15) m.disguise = decDisguise(a[14]);
+  if (a.length === 15) m.disguise = decSnapDisguise(a[14]);
   return m;
 }
 
@@ -385,7 +394,7 @@ export function encodeHost(m: HostMsg): string {
     case 'lobby': return JSON.stringify({ t: 'l', l: m.lobby, ir: m.inRound ? 1 : 0 });
     case 'ev': return JSON.stringify({ t: 'e', k: m.k, e: m.events.map(encEvent) });
     case 'snap': return JSON.stringify(encSnapshot(m.n, m.k, m.snap));
-    case 'pong': return JSON.stringify(['po', m.c, Math.round(m.s * 1e4) / 1e4, m.k]);
+    case 'pong': return JSON.stringify(['po', m.c, Math.round(m.s * 1e4) / 1e4, m.k, m.l ? 1 : 0]);
     case 'reject': return JSON.stringify({ t: 'x', c: m.code });
     case 'bye': return '{"t":"b"}';
   }
@@ -393,7 +402,7 @@ export function encodeHost(m: HostMsg): string {
 
 function decLobby(v: unknown): LobbyState {
   const o = obj(v);
-  arr(o.players);
+  for (const p of arr(o.players)) { const q = obj(p); str(q.id); if (q.inRound !== undefined && typeof q.inRound !== 'boolean') fail(); }
   str(o.code); str(o.hostId);
   if (o.inRound !== undefined && typeof o.inRound !== 'boolean') fail();
   return o as unknown as LobbyState; // the host is trusted for lobby content; shape checked above
@@ -404,7 +413,7 @@ export function decodeHost(s: string): HostMsg | null {
     const v: unknown = JSON.parse(s);
     if (Array.isArray(v)) {
       if (v[0] === 's') { const d = decSnapshot(v); return { t: 'snap', n: d.n, k: d.k, snap: d.snap }; }
-      if (v[0] === 'po') { arr(v, 4); return { t: 'pong', c: num(v[1]), s: num(v[2]), k: int(v[3]) }; }
+      if (v[0] === 'po') { arr(v, 5); return { t: 'pong', c: num(v[1]), s: num(v[2]), k: int(v[3]), l: v[4] === 1 }; }
       return null;
     }
     const o = obj(v);

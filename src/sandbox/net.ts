@@ -9,6 +9,10 @@
 // the roundEnd went out, in &busyChunkMs=C chunks (default 250) with a free moment between (what a tab closed then meets).
 // Every page records its own main-thread stalls (box.stalls, ?stallMs=150); ?stallEveryMs/&stallLenMs/&stallId make one
 // player's page freeze periodically during a round (to check how the e2e test tells a starved tab from a network fault).
+// ?blockOnStartMs=N&blockId=pK|all: that page's main thread is busy N ms in one piece the moment its roundStart arrives
+// (what a level build does on a slow laptop: 0.5-8 s measured), box.blocks. Reel start (RoundResult.reelStartAt): every
+// page records when its session clock reaches it (box.reelStart: predicted from serverTime() when the roundEnd came,
+// and fired = a timer + poll until serverTime() >= reelStartAt), in page-clock ms (performance.timeOrigin + now).
 
 import { TUNING } from '../core/config';
 import { SnapshotInterpolator, type InterpMode } from '../net/interp';
@@ -33,6 +37,8 @@ const END_AFTER_S = q.get('endAfterS') === null ? undefined : Number(q.get('endA
 const DIE_ON_END = q.get('dieOnEnd') === '1';
 const BUSY_AFTER_END_MS = Number(q.get('busyAfterEndMs') ?? 0); // host: main thread busy this long right after the roundEnd went out,
 const BUSY_CHUNK_MS = Number(q.get('busyChunkMs') ?? 250); // in chunks of this length with a free moment between (other tasks get in)
+const BLOCK_ON_START_MS = Number(q.get('blockOnStartMs') ?? 0); // this page's main thread busy this long when its roundStart arrives
+const BLOCK_ID = q.get('blockId') ?? 'p2'; // whose page ('all' = every page)
 const reelHash = (r: ReelData) => protocolFingerprint(r);
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const abs = () => performance.timeOrigin + performance.now();
@@ -91,6 +97,12 @@ const box = {
   stalls: [] as Array<[number, number]>,
   /** host: windows in which its Sim made no step (STALL_MS or more, round running): [start, ms, droppedSteps after] */
   simStalls: [] as Array<[number, number, number]>,
+  /** planted round-load blocks of this page (?blockOnStartMs): [start (page clock), ms] */
+  blocks: [] as Array<[number, number]>,
+  /** RoundResult.reelStartAt of the last roundEnd, as this page's session clock reaches it (page clock ms):
+   *  predicted = when the roundEnd came, now + (reelStartAt - serverTime()); fired = when a timer + poll saw
+   *  serverTime() >= reelStartAt; leadMs = how far ahead the start was when the roundEnd came */
+  reelStart: null as { startAt: number; predicted: number; fired: number | null; leadMs: number; role: string } | null,
 
   opts(): SessionOptions {
     const broker = BROKER ? { host: BROKER.split(':')[0], port: Number(BROKER.split(':')[1] ?? 9000), secure: false } : undefined;
@@ -177,7 +189,7 @@ const box = {
   hang(ms: number) { const end = performance.now() + ms; while (performance.now() < end) { /* busy */ } },
   stats() {
     const s = box.session;
-    return { localId: s?.localId ?? null, role: s?.role ?? null, lobby: s?.lobby() ?? null, net: s?.netStats() ?? null, snaps: box.snaps, frames: box.frames, intents: box.intents, modes: { ...box.modes }, modesPing: { ...box.modesPing }, full: box.full, closed: box.closed, closedCode: box.closedCode, errors: box.errors, notices: box.notices, events: box.events.length, ticker: s?.netStats().host?.ticker ?? null, visibility: document.visibilityState, reel: box.reel, reelSent: box.reelSent, endedAt: box.endedAt, roundEndAt: box.roundEndAt, died: box.died, diedAt: box.diedAt, stalls: [...box.stalls], simStalls: [...box.simStalls] };
+    return { localId: s?.localId ?? null, role: s?.role ?? null, lobby: s?.lobby() ?? null, net: s?.netStats() ?? null, snaps: box.snaps, frames: box.frames, intents: box.intents, modes: { ...box.modes }, modesPing: { ...box.modesPing }, full: box.full, closed: box.closed, closedCode: box.closedCode, errors: box.errors, notices: box.notices, events: box.events.length, ticker: s?.netStats().host?.ticker ?? null, visibility: document.visibilityState, reel: box.reel, reelSent: box.reelSent, endedAt: box.endedAt, roundEndAt: box.roundEndAt, died: box.died, diedAt: box.diedAt, stalls: [...box.stalls], simStalls: [...box.simStalls], blocks: [...box.blocks], reelStart: box.reelStart };
   },
   async iceRtt(): Promise<number | null> {
     const s = box.session as (Session & { iceRtt?: () => Promise<number | null> }) | null;
@@ -343,6 +355,20 @@ function attach(s: Session) {
       box.roundEndAt = at;
       const r = ev.result.reel;
       box.reel = { at, hash: r ? reelHash(r) : null, frames: r?.frames.length ?? 0, plainChars: r ? JSON.stringify(r).length : 0 };
+      const startAt = ev.result.reelStartAt;
+      if (typeof startAt === 'number') {
+        const leadMs = (startAt - s.serverTime()) * 1000;
+        const rs = { startAt, predicted: abs() + leadMs, fired: null as number | null, leadMs, role: s.role };
+        box.reelStart = rs;
+        // a timer to just before, then poll each ms: the moment this page's clock says the reel starts
+        const poll = () => { if (s.serverTime() >= startAt) rs.fired = abs(); else setTimeout(poll, 1); };
+        setTimeout(poll, Math.max(0, leadMs - 30));
+      }
+    }
+    if (ev.e === 'roundStart' && BLOCK_ON_START_MS > 0 && (BLOCK_ID === 'all' || s.localId === BLOCK_ID)) {
+      box.blocks.push([abs(), BLOCK_ON_START_MS]);
+      say(`planted: main thread busy ${BLOCK_ON_START_MS} ms (round load)`);
+      box.hang(BLOCK_ON_START_MS);
     }
     if (ev.e !== 'noise') say(`event ${ev.e}`);
   });

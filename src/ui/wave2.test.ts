@@ -2,7 +2,7 @@
 // helpers, finale visibility. (The DOM parts are checked in the browser: see the ui report.)
 import { describe, expect, it } from 'vitest';
 import { clockMS } from './format';
-import { clipPoints, reelCaption, segmentFractions, tapeOrder } from './screens/debrief';
+import { reelCaption, segmentFractions, tapeOrder } from './screens/debrief';
 import { endingSchedule, holdSeconds, skipFadeSeconds } from './screens/ending';
 import { playingNow } from './screens/lobby';
 import { readerState } from './reader';
@@ -16,19 +16,24 @@ import UI_CFG from './ui.json';
 import MONSTERS from '../config/monsters.json';
 
 describe('debrief reel', () => {
-  const clip = { player: 'p2', t0: 134.6, t1: 141, score: 380, tags: ['monster_close'] };
+  // points on purpose unlike score x tuning.scoring.clip: the caption must show the Sim's number, not a recomputation
+  const clip = { player: 'p2', t0: 134.6, t1: 141, score: 380, points: 123.6, tags: ['monster_close'] };
 
-  it('caption: shot i/n, name, padded tape time, the points the Sim gives the clip', () => {
+  it('caption: shot i/n, name, padded tape time, the points the Sim gave the clip (ClipRef.points)', () => {
     expect(clockMS(134.6)).toBe('02:14');
     expect(clockMS(5)).toBe('00:05');
-    expect(clipPoints(clip)).toBe(Math.round(380 * TUNING.scoring.clip));
+    expect(Math.round(clip.score * TUNING.scoring.clip)).not.toBe(124);
     const s = reelCaption(clip, 1, 5, 'Maria');
-    expect(s).toBe(t('ui.reel.caption', { n: 2, total: 5, name: 'Maria', time: '02:14', points: String(clipPoints(clip)) }));
+    expect(s).toBe(t('ui.reel.caption', { n: 2, total: 5, name: 'Maria', time: '02:14', points: '124' }));
     expect(s).toContain('2/5');
     expect(s).toContain('02:14');
     // singular: a 1-point clip uses the _one string
-    const one = reelCaption({ ...clip, score: 1 / TUNING.scoring.clip }, 0, 1, 'X');
+    const one = reelCaption({ ...clip, points: 1 }, 0, 1, 'X');
     expect(one).toBe(t('ui.reel.caption_one', { n: 1, total: 1, name: 'X', time: '02:14', points: '1' }));
+    // a clip without points (a host that does not send them): no number at all, never a guess
+    const none = reelCaption({ player: 'p2', t0: 134.6, t1: 141, score: 380, tags: [] }, 0, 2, 'X');
+    expect(none).toBe(t('ui.reel.caption_nopoints', { n: 1, total: 2, name: 'X', time: '02:14' }));
+    expect(reelCaption({ ...clip, points: NaN }, 0, 2, 'X')).toBe(none);
   });
 
   it('strip: each clip its share of the running time, short clips lifted to the floor, sums to 1', () => {
@@ -79,17 +84,15 @@ describe('debrief tape and lobby during a round', () => {
     expect(tapeOrder([], 4)).toEqual([]);
   });
 
-  it('cards while a round runs: the host and the ready players are in it, a late joiner waits', () => {
-    const lobby = { inRound: true, hostId: 'p1' };
-    expect(playingNow(lobby, { id: 'p1', ready: false })).toBe(true);
-    expect(playingNow(lobby, { id: 'p3', ready: true })).toBe(true);
-    expect(playingNow(lobby, { id: 'p2', ready: false })).toBe(false);
-    // an explicit per-player flag (if the lobby ever carries one) wins
-    expect(playingNow(lobby, { id: 'p3', ready: true, inRound: false })).toBe(false);
-    expect(playingNow({ inRound: false, hostId: 'p1' }, { id: 'p1', ready: true })).toBe(false);
-    // whoever sees this lobby during a round is not in it, even if a ready flag came along (test autostart join)
-    expect(playingNow(lobby, { id: 'p3', ready: true }, 'p3')).toBe(false);
-    expect(playingNow(lobby, { id: 'p2', ready: true }, 'p3')).toBe(true);
+  it('cards while a round runs: the per-slot flag LobbyState.players[i].inRound says who plays (wave 3)', () => {
+    const lobby = { inRound: true };
+    expect(playingNow(lobby, { inRound: true })).toBe(true);
+    expect(playingNow(lobby, { inRound: false })).toBe(false);
+    // no flag: not counted as playing (nothing is guessed from ready any more)
+    expect(playingNow(lobby, {})).toBe(false);
+    // no round running: nobody is "playing now", whatever a slot says
+    expect(playingNow({ inRound: false }, { inRound: true })).toBe(false);
+    expect(playingNow({}, { inRound: true })).toBe(false);
   });
 });
 
@@ -158,9 +161,15 @@ describe('hunt HUD helpers', () => {
   it('reminders derive from monster fields (no per-monster code)', () => {
     const cam = Object.entries(MONSTERS).filter(([k, m]) => !k.startsWith('_') && (m as { visibleTo?: string }).visibleTo === 'camcorder').map(([k]) => k);
     expect(cam.length).toBeGreaterThan(0);
-    for (const k of cam) expect(hunterHints(k)).toContain(t('ui.hunt.hint.camcorder'));
-    expect(hunterHints('clerk')).toEqual([]);
-    expect(hunterHints('mannequins')).toContain(t('ui.hunt.hint.observed_freeze'));
+    const keyOf = (a: string) => `<${a}>`;
+    for (const k of cam) expect(hunterHints(k, keyOf)).toContain(t('ui.hunt.hint.camcorder'));
+    // every monster: the E line (doors, hide spots, the grab), with the key bound to 'use'
+    const use = t('ui.hunt.hint.use', { key: '<use>' });
+    expect(use).toContain('<use>');
+    expect(hunterHints('clerk', keyOf)).toEqual([use]);
+    for (const k of Object.keys(MONSTERS).filter((x) => !x.startsWith('_'))) expect(hunterHints(k, keyOf)).toContain(use);
+    expect(hunterHints('mannequins', keyOf)).toContain(t('ui.hunt.hint.observed_freeze'));
+    expect(hunterHints('no_such_monster', keyOf)).toEqual([]);
   });
 
   it('abilities on keys 1..4: monsters.json list + hunt.json extras, without the always-allowed grab', () => {

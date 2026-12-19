@@ -7,7 +7,7 @@ import { groupCarried, splitPrompt, tapeCounter, tn } from './format';
 import type { AbilityModel, HudModel, HunterHudModel, ObjectiveLine } from './models';
 import UI_CFG from './ui.json';
 import { TUNING } from '../core/config';
-import { hunterHints, unlockName } from './catalog';
+import { boundKey, hunterHints, unlockName } from './catalog';
 
 const H = UI_CFG.hud;
 const RING_R = H.downedRingRadius;
@@ -95,7 +95,8 @@ export class HunterView {
   private obs: boolean | null = null;
   private inRange: boolean | null = null;
 
-  constructor() {
+  /** keyOf: label of the key bound to an action (fills a hint's {key}); asked only when the lines are rebuilt */
+  constructor(private keyOf: (action: string) => string = boundKey) {
     this.pips = el('div.es-hunt-pips', { 'aria-hidden': 'true' });
     this.observed = el('div.es-hunt-observed', { hidden: true, role: 'status' }, eyeIcon(), el('span', { text: t('ui.hunt.observed') }));
     this.grab.el.append(this.reach);
@@ -107,7 +108,7 @@ export class HunterView {
       this.monster = m.monster;
       this.hints.textContent = '';
       this.hints.append(el('div.es-hunt-name', { text: unlockName('monsters', m.monster) }));
-      for (const line of hunterHints(m.monster)) this.hints.append(el('div', { text: line }));
+      for (const line of hunterHints(m.monster, this.keyOf)) this.hints.append(el('div', { text: line }));
     }
     const total = Math.max(0, Math.min(H_PIPS, m.survivors.total | 0));
     const left = Math.max(0, Math.min(total, m.survivors.left | 0));
@@ -131,6 +132,9 @@ export class HunterView {
       setClass(this.grab.el, 'is-reach', m.grab.inRange);
     }
   }
+
+  /** rebuild the reminder lines on the next update (a line may name a key that was rebound) */
+  keysChanged(): void { this.monster = ''; }
 }
 const H_PIPS = UI_CFG.hunt.maxPips;
 
@@ -147,11 +151,39 @@ export class Bar {
   private last = -1;
   private readonly steps: number;
   constructor(readonly node: HTMLElement, q: number, private readonly axis: 'X' | 'Y' = 'X') { this.steps = Math.round(1 / q); }
-  set(v01: number): void {
+  /** returns whether the drawn step changed */
+  set(v01: number): boolean {
     const step = v01 > 0 ? (v01 < 1 ? Math.round(v01 * this.steps) : this.steps) : 0;
-    if (step === this.last) return;
+    if (step === this.last) return false;
     this.last = step;
     this.node.style.transform = `scale${this.axis}(${(step / this.steps).toFixed(4)})`;
+    return true;
+  }
+}
+
+/**
+ * Is a HUD line faded out now? It stays up holdS seconds after its last change (lastChangeS = -Infinity: it never
+ * changed, so it is faded), and never fades while pinned (it carries something critical: the last minute, a dying
+ * battery). Seconds on any one clock.
+ */
+export function fadedAt(nowS: number, lastChangeS: number, holdS: number, pinned: boolean): boolean {
+  return !pinned && !(nowS - lastChangeS <= holdS);
+}
+
+/**
+ * A non-critical HUD line (objective, timer, flashlight cells, carried items): it fades out ui.json hud.fade.holdS
+ * after its last change and comes back on the next one (or on reveal: the scoreboard is open). touch() and tick()
+ * are numbers only; the class flips only when the state does.
+ */
+export class Fader {
+  private last = -Infinity;
+  private faded = false;
+  pinned = false;
+  constructor(readonly node: HTMLElement) { node.classList.add('is-fadeable'); }
+  touch(nowS: number): void { this.last = nowS; }
+  tick(nowS: number, holdS: number): void {
+    const f = fadedAt(nowS, this.last, holdS, this.pinned);
+    if (f !== this.faded) { this.faded = f; setClass(this.node, 'is-faded', f); }
   }
 }
 
@@ -167,13 +199,16 @@ export class ObjectiveList {
     this.el.className = cls.root;
   }
 
-  update(lines: readonly ObjectiveLine[]): void {
-    if (this.changed(lines)) this.rebuild(lines);
+  /** returns whether anything visible changed (a line, or a progress bar step) */
+  update(lines: readonly ObjectiveLine[]): boolean {
+    let changed = false;
+    if (this.changed(lines)) { this.rebuild(lines); changed = true; }
     for (let i = 0; i < lines.length; i++) {
       const b = this.bars[i];
       const p = lines[i].progress;
-      if (b && p !== undefined) b.set(p);
+      if (b && p !== undefined && b.set(p)) changed = true;
     }
+    return changed;
   }
 
   private changed(lines: readonly ObjectiveLine[]): boolean {
@@ -226,7 +261,7 @@ export function lightCells(cells: readonly HTMLElement[], lit: number): number {
 export class Hud {
   readonly el: HTMLElement;
   private obj = new ObjectiveList({ root: 'es-hud-obj', line: 'es-obj-line', prog: 'es-obj-prog' });
-  private timer: HTMLElement; private timerLabel: HTMLElement; private timerValue: HTMLElement; private fps: HTMLElement;
+  private timer: HTMLElement; private timerFace: HTMLElement; private timerLabel: HTMLElement; private timerValue: HTMLElement; private fps: HTMLElement;
   private flash: HTMLElement; private cells: HTMLElement[] = []; private flashOff: HTMLElement;
   private stamina: HTMLElement; private staminaBar: Bar;
   private carry: HTMLElement; private carryLabels: readonly string[] = [];
@@ -256,17 +291,24 @@ export class Hud {
   private revivingName: string | null = null;
   private spectating: string | null = null;
   private fpsShown = -1;
+  private tMin = -1;
+  /** non-critical lines that fade out after ui.json hud.fade.holdS without a change */
+  private fObj: Fader; private fTimer: Fader; private fFlash: Fader; private fCarry: Fader;
   /** last objective lines (the camcorder OSD repeats them) */
   lastObjective: readonly ObjectiveLine[] = [];
   /** resolves the ping key label for the downed text (asked when the overlay appears, not every frame) */
   pingKey: () => string = () => 'Q';
+  /** label of the key bound to an action, for hunter hints that name a key (asked only when they are rebuilt) */
+  keyOf: (action: string) => string = boundKey;
 
   constructor() {
     this.el = el('div.es-hud');
     this.timerLabel = el('div.es-timer-label');
     this.timerValue = el('div.es-timer-value');
     this.fps = el('div.es-hud-fps', { hidden: true });
-    this.timer = el('div.es-hud-timer', null, this.timerLabel, this.timerValue, this.fps);
+    // the face (label + time) fades; the debug fps line under it stays
+    this.timerFace = el('div.es-timer-face', null, this.timerLabel, this.timerValue);
+    this.timer = el('div.es-hud-timer', null, this.timerFace, this.fps);
     this.cells = Array.from({ length: H.flashCells }, () => el('i'));
     this.flashOff = el('span.es-flash-off');
     this.flash = el('div.es-flash', { title: t('ui.hud.flash') }, torchIcon(), el('div.es-cells', null, ...this.cells), this.flashOff);
@@ -301,14 +343,49 @@ export class Hud {
     this.strikeEl.style.setProperty('--strike-in', `${H.strikeInS}s`);
     this.strikeEl.style.setProperty('--strike-out', `${H.strikeFadeS}s`);
     this.el.append(this.downed, this.obj.el, this.timer, vitals, this.carry, this.reticle, this.promptEl, this.reviving, this.spectator, this.escaped, this.abilities, this.strikeEl);
+    this.fObj = new Fader(this.obj.el);
+    this.fTimer = new Fader(this.timerFace);
+    this.fFlash = new Fader(this.flash);
+    this.fCarry = new Fader(this.carry);
+    // the CSS fades run on the same ui.json numbers as the hold
+    this.el.style.setProperty('--fade-in', `${H.fade.inS}s`);
+    this.el.style.setProperty('--fade-out', `${H.fade.outS}s`);
   }
 
-  update(m: HudModel): void {
+  /**
+   * The scoreboard is open (Tab): the faded lines it does not repeat (flashlight cells, carried items) come back and
+   * fade again holdS after it closes. The objective and the time are on the scoreboard itself (no second copy).
+   */
+  reveal(nowS: number = performance.now() / 1000): void {
+    this.fFlash.touch(nowS); this.fCarry.touch(nowS);
+    this.tickFades(nowS);
+  }
+
+  /**
+   * Something covered the round (pause, settings, the note reader): every faded line comes back and fades again
+   * after its hold, counted from when the view is clear. A player who reads the pause menu at the start of a round
+   * for longer than the hold must not come back to an empty HUD. UI calls it every frame while a screen is open and
+   * once when the cover goes.
+   */
+  wake(nowS: number = performance.now() / 1000): void {
+    this.fObj.touch(nowS); this.fTimer.touch(nowS); this.fFlash.touch(nowS); this.fCarry.touch(nowS);
+    this.tickFades(nowS);
+  }
+
+  private tickFades(nowS: number): void {
+    const hold = H.fade.holdS;
+    // the objective is the most to read (two sentences): it stays up longer
+    this.fObj.tick(nowS, H.fade.objectiveHoldS); this.fTimer.tick(nowS, hold); this.fFlash.tick(nowS, hold); this.fCarry.tick(nowS, hold);
+  }
+
+  /** nowS: seconds on any clock (the fades of non-critical lines run on it); default performance.now() */
+  update(m: HudModel, nowS: number = performance.now() / 1000): void {
     this.lastObjective = m.objective;
-    this.obj.update(m.objective);
-    this.updateTimer(m);
-    this.updateVitals(m);
-    this.updateCarry(m.life === 'alive' ? m.carrying : NONE);
+    if (this.obj.update(m.objective)) this.fObj.touch(nowS);
+    this.updateTimer(m, nowS);
+    this.updateVitals(m, nowS);
+    if (this.updateCarry(m.life === 'alive' ? m.carrying : NONE)) this.fCarry.touch(nowS);
+    this.tickFades(nowS);
     this.updateDowned(m);
     this.updateReviving(m.reviving ?? null);
     const spect = m.life === 'spectator' && !!m.spectating;
@@ -347,43 +424,55 @@ export class Hud {
     return true;
   }
 
-  private updateTimer(m: HudModel): void {
+  private updateTimer(m: HudModel, nowS: number): void {
     const closing = m.phase === 'closing' || m.phase === 'ended';
     if (closing !== this.tClosing) {
       this.tClosing = closing;
       setClass(this.timer, 'is-closing', closing);
       setText(this.timerLabel, closing ? t('ui.hud.closing') : t('ui.hud.closes_in'));
     }
-    setClass(this.timer, 'is-warn', !closing && m.timeLeft < H.timerWarnBelowS);
+    const warn = !closing && m.timeLeft < H.timerWarnBelowS;
+    setClass(this.timer, 'is-warn', warn);
     const sec = closing ? 0 : wholeSeconds(m.timeLeft);
     if (sec !== this.tSec) { this.tSec = sec; setText(this.timerValue, tapeCounter(sec)); }
+    // the time counts every second, so its "change" is the minute: up for holdS at each new minute, always up in
+    // the last ui.json timerWarnBelowS seconds and while the hotel closes
+    const min = Math.floor(sec / 60);
+    if (min !== this.tMin) { this.tMin = min; this.fTimer.touch(nowS); }
+    this.fTimer.pinned = closing || warn;
   }
 
-  private updateVitals(m: HudModel): void {
+  private updateVitals(m: HudModel, nowS: number): void {
     const survivor = m.role === 'survivor' && m.life === 'alive';
     this.show(this.flash.parentElement as HTMLElement, survivor);
     if (!survivor) return;
     const lit = litCells(m.flashBattery, this.cells.length);
-    if (lit !== this.flashLit) this.flashLit = lightCells(this.cells, lit);
-    setClass(this.flash, 'is-low', m.flashBattery < TUNING.equipment.flashFlickerBelow);
+    if (lit !== this.flashLit) { this.flashLit = lightCells(this.cells, lit); this.fFlash.touch(nowS); }
+    const low = m.flashBattery < TUNING.equipment.flashFlickerBelow;
+    setClass(this.flash, 'is-low', low);
+    // a dying battery is not a detail: the cells stay up while it flickers
+    this.fFlash.pinned = low;
     setClass(this.flash, 'is-off', !m.flashlightOn);
     if (m.flashlightOn !== this.flashOn) {
       this.flashOn = m.flashlightOn;
       setText(this.flashOff, m.flashlightOn ? '' : t('ui.hud.flash_off'));
+      this.fFlash.touch(nowS);
     }
     setClass(this.stamina, 'is-full', m.stamina >= H.staminaHideAboveFull);
     setClass(this.stamina, 'is-low', m.stamina < TUNING.player.staminaMinToRun);
     this.staminaBar.set(m.stamina);
   }
 
-  private updateCarry(labels: readonly string[]): void {
+  /** returns whether the carried items changed */
+  private updateCarry(labels: readonly string[]): boolean {
     const prev = this.carryLabels;
     let same = labels.length === prev.length;
     for (let i = 0; same && i < labels.length; i++) same = labels[i] === prev[i];
-    if (same) return;
+    if (same) return false;
     this.carryLabels = labels.slice();
     this.carry.textContent = '';
     for (const text of groupCarried(labels)) this.carry.append(el('div.es-chip', { text }));
+    return true;
   }
 
   private updateDowned(m: HudModel): void {
@@ -437,13 +526,16 @@ export class Hud {
       return;
     }
     if (!this.hunter) {
-      this.hunter = new HunterView();
+      this.hunter = new HunterView(this.keyOf);
       this.el.append(this.hunter.el);
       this.abilities.prepend(this.hunter.grab.el);
       this.el.classList.add('is-hunter');
     }
     this.hunter.update(m);
   }
+
+  /** The key bindings changed (settings saved mid-round): lines that name a key are rebuilt on the next update. */
+  keysChanged(): void { this.hunter?.keysChanged(); }
 
   private updateAbilities(list: readonly AbilityModel[] | null): void {
     this.show(this.abilities, (!!list && list.length > 0) || !!this.hunter);

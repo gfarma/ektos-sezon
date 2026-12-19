@@ -5,10 +5,11 @@ import { describe, expect, it } from 'vitest';
 import { MONSTERS, TUNING } from '../core/config';
 import type { FloorId, ItemKind, Vec3 } from '../sim/types';
 import { CollisionWorld } from './collision';
-import { generateLevel, lastGenStats } from './generator';
+import { fallbackLevel, generateLevel, lastGenStats } from './generator';
+import type { SkeletonKind } from './catalog';
 import type { LevelLayout, Side } from './layout';
 import { NavGrid } from './navgrid';
-import { CELL, FLOORS, SIDES, SOLID_EDGES, architectureBoxes, cameraYaw, doorSlab, edgeKey, hideSpotWorld, isBasinZone, localBoxToWorld, localToWorld, propBoxes, propLocalBounds, resolveFloor, type SolidBox } from './catalog';
+import { CELL, DOOR_H, FLOORS, SIDES, SOLID_EDGES, WALL_T, architectureBoxes, cameraYaw, doorSlab, edgeKey, hideSpotWorld, isBasinZone, localBoxToWorld, localToWorld, propBoxes, propLocalBounds, resolveFloor, type SolidBox } from './catalog';
 
 const ENV = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
 const SEEDS = Number(ENV.LEVEL_SEEDS ?? 500);
@@ -527,6 +528,93 @@ export function measureFairness(L: LevelLayout): Fairness {
   };
 }
 
+describe('level generator: skeletons and fallback', () => {
+  it('the skeleton follows the seed; GenOptions.skeleton forces one; every floor builds ring, L and T', () => {
+    for (const floor of ALL_FLOORS) {
+      const seen = new Set<string>();
+      for (let s = 1; s <= 12; s++) {
+        generateLevel(floor, s);
+        const k = lastGenStats.skeleton;
+        generateLevel(floor, s);
+        expect(lastGenStats.skeleton).toBe(k);
+        seen.add(k);
+      }
+      for (const k of ['ring', 'L', 'T'] as SkeletonKind[]) {
+        const L = generateLevel(floor, 5, { skeleton: k });
+        expect(lastGenStats.skeleton, `${floor} forced ${k}`).toBe(k);
+        // the wing's courtyard: void cells enclosed by the building (L and T only)
+        const voidInside = L.cells.filter((c) => c.zone === 'void' && c.cx > 0 && c.cz > 0 && c.cx < L.w - 1 && c.cz < L.h - 1
+          && [[0, -1], [1, 0], [0, 1], [-1, 0]].every(([dx, dz]) => { for (let x = c.cx + dx, z = c.cz + dz; x >= 0 && z >= 0 && x < L.w && z < L.h; x += dx, z += dz) if (L.cells[z * L.w + x].zone !== 'void') return true; return false; })).length;
+        if (k === 'ring') expect(voidInside, `${floor} ring courtyard`).toBe(0);
+        else expect(voidInside, `${floor} ${k} courtyard`).toBeGreaterThan(0);
+      }
+      console.log(`[skeletons] ${floor}: seeds 1..12 built ${[...seen].sort().join(', ')}`);
+    }
+  }, 600_000);
+
+  it('wings read like a hotel: one stairwell at a wing junction (L / T), no service room repeated past params.maxSameRoom', () => {
+    const N = 40;
+    /** the most-repeated template on the floor other than guest rooms, the corridor and porches */
+    const worst = (L: ReturnType<typeof generateLevel>): [string, number] => {
+      const c = new Map<string, number>();
+      for (const r of L.rooms) if (r.kind !== 'guest_room' && r.kind !== 'corridor' && r.kind !== 'porch') c.set(r.kind, (c.get(r.kind) ?? 0) + 1);
+      return [...c.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))[0] ?? ['', 0];
+    };
+    let plantedCaught = 0;
+    for (const floor of ALL_FLOORS) {
+      const P = resolveFloor(floor).def.params;
+      const stair = P.skeletons?.stair;
+      const max = P.maxSameRoom ?? Infinity;
+      const per: Record<string, { n: number; worst: number; tpl: string; stairs: number[] }> = {};
+      for (let s = 1; s <= N; s++) {
+        const L = generateLevel(floor, s);
+        const k = lastGenStats.skeleton;
+        const st = (per[k] ??= { n: 0, worst: 0, tpl: '', stairs: [] });
+        st.n++;
+        const [tpl, n] = worst(L);
+        if (n > st.worst) { st.worst = n; st.tpl = tpl; }
+        st.stairs.push(L.rooms.filter((r) => r.kind === stair).length);
+        expect(n, `${floor} seed ${s} (${k}): ${tpl} x${n}`).toBeLessThanOrEqual(max);
+        if (n > 4) plantedCaught++;
+      }
+      for (const [k, st] of Object.entries(per)) {
+        // the wing's stairwell: exactly one on a winged plan, none on the ring
+        for (const c of st.stairs) expect(c, `${floor} ${k} ${stair} rooms`).toBe(k === 'ring' ? 0 : 1);
+      }
+      console.log(`[variety] ${floor}: ${Object.entries(per).map(([k, st]) => `${k} ${st.n} seeds, most repeated ${st.tpl} x${st.worst}, ${stair} ${Math.min(...st.stairs)}..${Math.max(...st.stairs)}`).join('; ')} (max ${max})`);
+    }
+    // planted: the same check at maxSameRoom 4 must catch floors with up to 6 of a kind (it can fail)
+    console.log(`[planted] maxSameRoom 4: ${plantedCaught} seeds over it`);
+    expect(plantedCaught).toBeGreaterThan(0);
+  }, 900_000);
+
+  it('every floor\'s fallback plan passes its own self-check and the fairness measurements', () => {
+    for (const floor of ALL_FLOORS) {
+      const fb = fallbackLevel(floor);
+      const f = measureFairness(fb.layout);
+      const FP = resolveFloor(floor).def.params;
+      console.log(`[fallback] ${floor}: seed ${FP.fallback?.seed} ${fb.skeleton}: self-check misses ${fb.selfCheck.length}, exit ${f.exitDistM.toFixed(1)} m, loop ${f.loopCells}, dead end ${f.maxDeadEnd}, 2nd hide ${f.maxHide2DistM.toFixed(1)} m`);
+      expect(fb.selfCheck).toEqual([]);
+      expect(f.unreachableCells).toBe(0);
+      expect(f.exitDistM).toBeGreaterThanOrEqual(FP.minExitDistance);
+      expect(f.loopCells).toBeGreaterThanOrEqual(FP.minLoopCells);
+      expect(f.maxDeadEnd).toBeLessThanOrEqual(FP.maxDeadEnd);
+      expect(f.maxHide2DistM).toBeLessThanOrEqual(FP.maxHideDistanceM);
+    }
+  }, 600_000);
+
+  it('no attempt left (planted: maxAttempts 0) → the fallback plan under the requested seed, never a failing layout', () => {
+    const L = generateLevel('lobby', 777, { maxAttempts: 0 });
+    expect(lastGenStats.fallback).toBe(true);
+    expect(L.seed).toBe(777);
+    const fb = fallbackLevel('lobby').layout;
+    expect(JSON.stringify({ ...L, seed: 0 })).toBe(JSON.stringify({ ...fb, seed: 0 }));
+    // and a normal build of the same seed is not the fallback
+    generateLevel('lobby', 777);
+    expect(lastGenStats.fallback).toBe(false);
+  }, 120_000);
+});
+
 describe('level generator: determinism', () => {
   it('same seed → byte-identical layout JSON on every floor; different seeds differ; the floor id is kept', () => {
     const seeds = [1, 2, 7, 42, 1234, 99991, 0xdeadbeef, 2 ** 31 + 5];
@@ -574,10 +662,14 @@ for (const floor of FLOOR_LIST) {
     it('SPEC acceptance: reachability, loop through start, dead ends, hide spots, item spacing, exit distance, paths', () => {
       const rows: Fairness[] = [];
       const genMs: number[] = [];
+      const skel: SkeletonKind[] = [];
+      let fallbacks = 0;
       for (let seed = 1; seed <= SEEDS; seed++) {
         const t0 = performance.now();
         const L = generateLevel(floor, seed);
         genMs.push(performance.now() - t0);
+        skel.push(lastGenStats.skeleton);
+        if (lastGenStats.fallback) fallbacks++;
         rows.push(measureFairness(L));
       }
       const col = <K extends keyof Fairness>(k: K): number[] => rows.map((r) => r[k] as unknown as number);
@@ -605,9 +697,16 @@ for (const floor of FLOOR_LIST) {
         if (r.basinClearM < AGENT_RADIUS_M) bad.push(`nav path ${r.basinClearM.toFixed(2)} m from the basin edge`);
         if (r.basinEndClearM < TUNING.player.radius) bad.push(`nav path end ${r.basinEndClearM.toFixed(2)} m from the basin edge`);
         if (r.requiredSkipped.length) bad.push(`required skipped ${r.requiredSkipped.join(',')}`);
-        if (bad.length) fails.push(`seed ${r.seed}: ${bad.join('; ')}`);
+        if (bad.length) fails.push(`seed ${r.seed} (${skel[r.seed - 1]}): ${bad.join('; ')}`);
       }
       const n214 = rows.filter((r) => r.room214 !== null);
+      // corridor skeletons: every kind with a weight comes up, and each passes on its own seeds
+      const kinds = Object.keys(FP.skeletons?.weights ?? { ring: 1 }).filter((k) => !k.startsWith('_') && (FP.skeletons?.weights[k] ?? 1) > 0).sort();
+      const perKind = kinds.map((k) => {
+        const idx = skel.map((x, i) => (x === k ? i : -1)).filter((i) => i >= 0);
+        const failing = idx.filter((i) => fails.some((x) => x.startsWith(`seed ${i + 1} `))).length;
+        return { k, n: idx.length, failing, exit: idx.map((i) => rows[i].exitDistM), loop: idx.map((i) => rows[i].loopCells), dead: idx.map((i) => rows[i].maxDeadEnd), hide2: idx.map((i) => rows[i].maxHide2DistM) };
+      });
       const lines = [
         `[fairness:${floor}] seeds 1..${SEEDS}`,
         summary('generate ms', genMs),
@@ -633,13 +732,19 @@ for (const floor of FLOOR_LIST) {
         rows.some((r) => r.bellReachable !== null) ? `reception bell within reach from the spawn: ${rows.filter((r) => r.bellReachable).length}/${rows.filter((r) => r.bellReachable !== null).length}` : 'reception bell: NOT EXERCISED (no bell on this floor)',
         `seeds with item spacing relaxed by the generator: ${rows.filter((r) => r.fuseRelaxed > 0).length}`,
         summary('generator attempts per seed', col('attempts')),
+        `seeds built from the fallback plan (every attempt missed its self-check): ${fallbacks}`,
+        ...perKind.map((p) => `skeleton ${p.k}: ${p.n} seeds, failing ${p.failing}; ${summary('exit walk m', p.exit)}; ${summary('loop cells', p.loop)}; ${summary('dead end', p.dead)}; ${summary('2nd hide m', p.hide2)}`),
         `FAILING SEEDS: ${fails.length}${fails.length ? '\n  ' + fails.slice(0, 30).join('\n  ') : ''}`,
       ];
       console.log(lines.join('\n'));
       // zero seeds measured is NOT EXERCISED, never a pass
       expect(rows.length).toBeGreaterThan(0);
+      // every weighted skeleton is built (at least a tenth of its fair share of the seeds) on this floor
+      const wsum = kinds.reduce((a, k) => a + (FP.skeletons?.weights[k] ?? 1), 0);
+      for (const p of perKind) expect(p.n, `skeleton ${p.k} on ${floor}`).toBeGreaterThanOrEqual(Math.max(1, Math.floor(SEEDS * (FP.skeletons?.weights[p.k] ?? 1) / wsum / 10)));
+      expect(kinds.length, `skeleton kinds on ${floor}`).toBeGreaterThanOrEqual(3);
       expect(fails).toEqual([]);
-    }, 1_800_000);
+    }, 3_600_000);
   });
 
   describe(`level generator: ${floor}: dressing over ${SEEDS} seeds (signs, light boxes, hide exits, exit wayfinding)`, () => {
@@ -698,9 +803,70 @@ for (const floor of FLOOR_LIST) {
       expect(escChecked).toBeGreaterThan(0);
       expect(stuck).toBe(0);
       expect(fails).toEqual([]);
-    }, 1_800_000);
+    }, 3_600_000);
   });
 }
+
+/** How far each sign stands in front of the wall face behind it (m), and how far it must: in front of every kit trim
+ *  band its height crosses (floors.json signDefaults.trims, + clearM) and, over an opening, of the casing head
+ *  (overOpeningProudM + clearM). Computed here from the layout and the config, not from the generator's signProud. */
+export function signStandoff(L: LevelLayout): Array<{ id: string; key: string; at: number; need: number }> {
+  const D = FLOORS.signDefaults;
+  const out: Array<{ id: string; key: string; at: number; need: number }> = [];
+  for (const sg of L.signs) {
+    const nx = Math.round(Math.sin(sg.yaw)), nz = Math.round(Math.cos(sg.yaw));
+    const cx = Math.floor(sg.pos.x / CELL), cz = Math.floor(sg.pos.z / CELL);
+    const back = (nz === 1 ? 0 : nx === -1 ? 1 : nz === -1 ? 2 : 3) as Side;
+    const c = L.cells[cz * L.w + cx];
+    // the wall behind may hold an opening (a sign over a door): only an open edge has no wall
+    if (!c || c.edges[back] === 'open') continue;
+    // wall face behind: the cell edge on the back side, WALL_T into the cell
+    const edge = back === 0 ? cz * CELL : back === 2 ? (cz + 1) * CELL : back === 3 ? cx * CELL : (cx + 1) * CELL;
+    const at = (back === 0 || back === 2 ? (sg.pos.z - edge) * nz : (sg.pos.x - edge) * nx) - WALL_T;
+    let need = D.proudM;
+    for (const t of D.trims) if (sg.pos.y - sg.height / 2 < t.y[1] && sg.pos.y + sg.height / 2 > t.y[0]) need = Math.max(need, t.proudM + D.clearM);
+    if (overOpening(L, sg)) need = Math.max(need, D.overOpeningProudM + D.clearM);
+    out.push({ id: sg.id, key: sg.textKey, at, need });
+  }
+  return out;
+}
+/** a sign centred over a door / elevator opening of the wall it hangs on (its door within 0.3 m) with its bottom below
+ *  the top of the door casing's head (kit doorH + signDefaults.casingHeadM) */
+function overOpening(L: LevelLayout, sg: LevelLayout['signs'][number]): boolean {
+  return sg.pos.y - sg.height / 2 < DOOR_H + FLOORS.signDefaults.casingHeadM && L.doors.some((d) => Math.hypot(d.pos.x - sg.pos.x, d.pos.z - sg.pos.z) < 0.3);
+}
+
+describe('signs stand clear of the wall trims (the hotel name and the signs over doors hung behind the picture rail)', () => {
+  it('every sign over 30 seeds per floor stands at least its required distance in front of the wall; a sign put back to 6 mm is caught', () => {
+    let checked = 0, rail = 0, over = 0;
+    const short: string[] = [];
+    for (const floor of ALL_FLOORS) for (let seed = 1; seed <= 30; seed++) {
+      for (const r of signStandoff(generateLevel(floor, seed))) {
+        checked++;
+        if (r.need > FLOORS.signDefaults.proudM) rail++;
+        if (r.need >= FLOORS.signDefaults.overOpeningProudM) over++;
+        if (r.at < r.need - 1e-4) short.push(`${floor}#${seed} ${r.id} ${r.key} ${(r.at * 1000).toFixed(1)} mm < ${(r.need * 1000).toFixed(1)} mm`);
+      }
+    }
+    console.log(`[signs] ${checked} wall signs on 6 floors x 30 seeds: ${rail} cross a trim band or hang over an opening (${over} over an opening); too close: ${short.length}${short.length ? ' ' + short.slice(0, 5).join(', ') : ''}`);
+    expect(checked).toBeGreaterThan(0);
+    expect(rail).toBeGreaterThan(0);
+    expect(short).toEqual([]);
+    // planted: the hotel name and every sign over a door back at the old 6 mm
+    const L = JSON.parse(JSON.stringify(generateLevel('lobby', 1))) as LevelLayout;
+    for (const r of signStandoff(L)) {
+      if (r.need <= FLOORS.signDefaults.proudM) continue;
+      const sg = L.signs.find((x) => x.id === r.id)!;
+      const back = r.at - FLOORS.signDefaults.proudM;
+      sg.pos.x -= Math.round(Math.sin(sg.yaw)) * back;
+      sg.pos.z -= Math.round(Math.cos(sg.yaw)) * back;
+    }
+    const planted = signStandoff(L).filter((r) => r.at < r.need - 1e-4);
+    console.log(`[planted] signs put back to 6 mm: ${planted.length} reported (${planted.map((r) => r.key).slice(0, 4).join(', ')})`);
+    expect(planted.length).toBeGreaterThan(0);
+    expect(planted.some((r) => r.key === 'sign.hotel_name')).toBe(true);
+  }, 600_000);
+});
 
 describe('fairness measurements catch planted violations', () => {
   it('a hide spot that stares at a wall (the bar counter\'s old hide block: eye behind the bar, yaw pi) is reported', () => {

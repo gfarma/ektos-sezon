@@ -6,21 +6,31 @@ import { el, setText } from '../dom';
 import { clipTitle, clockMS, points } from '../format';
 import { newlyAffordable, noteById } from '../catalog';
 import { allNotesFound, isAvailable } from '../../persist/unlocks';
-import { TUNING } from '../../core/config';
 import type { ClipRef } from '../../sim/types';
 import type { DebriefHandlers, DebriefModel } from '../models';
 import { button, screen, type Screen } from './common';
 import UI_CFG from '../ui.json';
 
-/** Points a clip earned its owner: score x tuning scoring.clip (the Sim's formula in simcore endRound). */
-export function clipPoints(c: Pick<ClipRef, 'score'>): number {
-  return Math.round(c.score * TUNING.scoring.clip);
+/**
+ * Caption of clip i of n: "Shot 2/5 · Maria · 02:14 · 380 points" (in Greek). The points are the Sim's own
+ * ClipRef.points (rounded to a whole number for display, never recomputed here); a clip without them (a host
+ * that does not send them) shows no number rather than a guess.
+ */
+export function reelCaption(c: ClipRef, i: number, n: number, name: string): string {
+  const base = { n: i + 1, total: n, name, time: clockMS(c.t0) };
+  if (typeof c.points !== 'number' || !Number.isFinite(c.points)) return t('ui.reel.caption_nopoints', base);
+  const pts = Math.round(c.points);
+  return t(pts === 1 ? 'ui.reel.caption_one' : 'ui.reel.caption', { ...base, points: points(pts) });
 }
 
-/** Caption of clip i of n: "Shot 2/5 · Maria · 02:14 · 380 points" (in Greek). */
-export function reelCaption(c: ClipRef, i: number, n: number, name: string): string {
-  const pts = clipPoints(c);
-  return t(pts === 1 ? 'ui.reel.caption_one' : 'ui.reel.caption', { n: i + 1, total: n, name, time: clockMS(c.t0), points: points(pts) });
+/**
+ * The line under the outcome about the round's shot (strings key), or null for none. A round that asked for no
+ * shot (DebriefModel.shotAsked === false: the finale, DECISIONS 16) and the true ending say nothing about it;
+ * absent shotAsked means the round asked for one.
+ */
+export function shotLineKey(m: Pick<DebriefModel, 'shotAsked' | 'shotDone' | 'outcome'>): string | null {
+  if (m.shotAsked === false || m.outcome === 'finale_complete') return null;
+  return m.shotDone ? 'debrief.shot.done' : 'debrief.shot.missed';
 }
 
 /**
@@ -133,7 +143,8 @@ export class DebriefScreen implements Screen {
     const title = el('h1.es-outcome', { text: hasString(outcomeKey) ? t(outcomeKey) : t('debrief.title') });
     const subs: string[] = [];
     if (m.mode === 'hunt') subs.push(t(m.monsterWon ? 'debrief.hunt.monster_won' : 'debrief.hunt.survivors_won'));
-    subs.push(t(m.shotDone ? 'debrief.shot.done' : 'debrief.shot.missed'));
+    const shot = shotLineKey(m);
+    if (shot) subs.push(t(shot));
     const outcome = el('div', null, title, el('p.es-outcome-sub', { text: subs.join(' ') }));
     const pts = el('div.es-points', null,
       el('div.es-faded', { text: t('debrief.points.label') }),

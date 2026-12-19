@@ -18,10 +18,17 @@
   --serif: "Palatino Linotype", "Book Antiqua", Palatino, "URW Palladio L", Georgia, serif;
   --mono: Consolas, "Lucida Console", "Courier New", monospace;
   --shadow: 0 0 calc(var(--u) * 0.35) rgba(0, 0, 0, 0.9), 0 1px 1px rgba(0, 0, 0, 0.9);
+  /* in-round text over the real scene (a lit ceiling, a chandelier): a tight dark halo plus a wide soft one */
+  --shadow-hud: 0 0 calc(var(--u) * 0.2) #000, 0 0 calc(var(--u) * 0.5) rgba(0, 0, 0, 0.85), 0 0 calc(var(--u) * 1.1) rgba(0, 0, 0, 0.55), 0 1px 1px #000;
+  /* camcorder OSD: white characters with a black outline (--ol thick, grows with the window), like a real viewfinder over a bright night-vision frame */
+  --ol: max(1px, calc(var(--u) * 0.075));
+  --shadow-osd: calc(var(--ol) * -1) 0 0 #000, var(--ol) 0 0 #000, 0 calc(var(--ol) * -1) 0 #000, 0 var(--ol) 0 #000, calc(var(--ol) * -1) calc(var(--ol) * -1) 0 #000, var(--ol) calc(var(--ol) * -1) 0 #000, calc(var(--ol) * -1) var(--ol) 0 #000, var(--ol) var(--ol) 0 #000, 0 0 calc(var(--u) * 0.35) rgba(0, 0, 0, 0.85), 0 0 calc(var(--u) * 0.8) rgba(0, 0, 0, 0.55);
   /* behind small HUD text that can sit over a lit wall (hunter vision is bright): keeps it >= 4.5:1 over white */
   --plate: rgba(8, 7, 6, 0.74);
   /* the same for the dimmer brass/italic lines under a note: brass stays >= 4.5:1 even over white */
   --plate-strong: rgba(8, 7, 6, 0.86);
+  /* behind the in-round objective and time: soft, feathered by a box-shadow of the same colour */
+  --plate-soft: rgba(6, 5, 4, 0.64);
 
   position: fixed;
   inset: 0;
@@ -412,7 +419,11 @@
 
 /* ───────────── HUD ───────────── */
 
-.es-hud { position: absolute; inset: 0; text-shadow: var(--shadow); }
+.es-hud { position: absolute; inset: 0; text-shadow: var(--shadow-hud); }
+/* non-critical lines (objective, timer, flashlight cells, carried items) fade out ui.json hud.fade.holdS after their
+   last change and come back on the next one or on Tab (hud.ts Fader); the durations are set on .es-hud from ui.json */
+.es-hud .is-fadeable { transition: opacity var(--fade-in, 0.3s) ease-out; }
+.es-hud .is-fadeable.is-faded { opacity: 0; transition-duration: var(--fade-out, 1.6s); transition-timing-function: ease-in; }
 .es-hud-obj { position: absolute; left: 2.6vw; top: 3.4vh; display: grid; gap: calc(var(--u) * 0.15); max-width: 36vw; }
 .es-obj-line { font-size: calc(var(--u) * 1.125); line-height: 1.3; }
 .es-obj-line.is-done { color: var(--faded); text-decoration: line-through; text-decoration-color: rgba(139, 131, 116, 0.7); }
@@ -421,15 +432,24 @@
 .es-obj-prog > i { display: block; height: 100%; background: var(--paper); transform-origin: left; transform: scaleX(0); }
 
 .es-hud-timer { position: absolute; right: 2.6vw; top: 3vh; text-align: right; }
-.es-timer-label { font-size: calc(var(--u) * 0.8); color: var(--paper-2); font-style: italic; }
+/* the objective and the time sit high, where the ceiling lights are: a feathered dark cloud behind them (no hard box) */
+.es-hud-obj, .es-timer-face {
+  background: var(--plate-soft);
+  box-shadow: 0 0 calc(var(--u) * 0.9) calc(var(--u) * 0.45) var(--plate-soft);
+  border-radius: calc(var(--u) * 0.6);
+}
+.es-hud-obj:empty { background: none; box-shadow: none; }
+.es-timer-label { font-size: calc(var(--u) * 0.85); color: var(--paper); font-style: italic; }
 .es-timer-value { font-family: var(--mono); font-size: calc(var(--u) * 1.6); letter-spacing: 0.04em; line-height: 1.1; font-variant-numeric: tabular-nums; }
 .es-hud-timer.is-warn .es-timer-value { color: var(--warn); }
 .es-hud-timer.is-closing .es-timer-label { color: var(--rec); font-style: normal; font-size: calc(var(--u) * 1); animation: es-blink 1.4s steps(2, start) infinite; }
 .es-hud-timer.is-closing .es-timer-value { color: var(--rec); }
 /* the monster player sees a lit hotel (hunter vision): the timer and the objective lines get the same plate as the hunt HUD */
-.es-hud.is-hunter .es-hud-timer { background: var(--plate); padding: calc(var(--u) * 0.3) calc(var(--u) * 0.6); border-radius: 2px; }
-.es-hud.is-hunter .es-hud-obj { justify-items: start; }
+.es-hud.is-hunter .es-timer-face { background: var(--plate); padding: calc(var(--u) * 0.3) calc(var(--u) * 0.6); border-radius: 2px; }
+.es-hud.is-hunter .es-hud-obj { justify-items: start; background: none; box-shadow: none; }
 .es-hud.is-hunter .es-obj-line { background: var(--plate); padding: 0.05em 0.5em; border-radius: 2px; }
+/* the hunter's prompt (wake countdown, what E does) sits over the same lit view */
+.es-hud.is-hunter .es-prompt { background: var(--plate); padding: 0.1em 0.6em; border-radius: 2px; }
 .es-hud-fps { font-family: var(--mono); font-size: calc(var(--u) * 0.75); color: var(--paper-2); margin-top: calc(var(--u) * 0.3); }
 
 .es-hud-vitals { position: absolute; left: 2.6vw; bottom: 3.6vh; display: grid; gap: calc(var(--u) * 0.45); }
@@ -553,7 +573,7 @@
   text-transform: uppercase;
   color: #f4f2ea;
   letter-spacing: 0.06em;
-  text-shadow: 0 0 3px rgba(255, 255, 255, 0.35), 1px 1px 0 rgba(0, 0, 0, 0.75);
+  text-shadow: var(--shadow-osd);
 }
 .es-cam-frame { position: absolute; inset: 11vh 8vw; }
 .es-cam-corner { position: absolute; width: calc(var(--u) * 2.6); height: calc(var(--u) * 2.6); border: 2px solid rgba(244, 242, 234, 0.85); filter: drop-shadow(1px 1px 0 rgba(0, 0, 0, 0.6)); }
@@ -580,9 +600,12 @@
 .es-cam-low { color: var(--rec); animation: es-blink 0.8s steps(2, start) infinite; }
 .es-cam-bl { position: absolute; left: calc(var(--u) * 1.4); bottom: calc(var(--u) * 1.1); font-size: calc(var(--u) * 1); }
 .es-cam-br { position: absolute; right: calc(var(--u) * 1.4); bottom: calc(var(--u) * 1.1); text-align: right; font-size: calc(var(--u) * 1.125); line-height: 1.25; font-variant-numeric: tabular-nums; }
-.es-root.is-cam .es-hud-obj, .es-root.is-cam .es-hud-carry { visibility: hidden; }
-.es-root.is-cam .es-hud-timer { right: 50%; transform: translateX(50%); text-align: center; }
-.es-root.is-cam .es-timer-label { font-family: var(--mono); font-style: normal; text-transform: uppercase; letter-spacing: 0.06em; }
+/* the camcorder is up: its OSD carries the objective; the survivor's own lines (and the torch cells) step aside.
+   A dying torch is the exception: its blinking cells stay (the OSD shows only the camcorder's own battery) */
+.es-root.is-cam .es-hud-obj, .es-root.is-cam .es-hud-carry, .es-root.is-cam .es-flash:not(.is-low) { visibility: hidden; }
+.es-root.is-cam .es-hud-timer { right: 50%; transform: translateX(50%); text-align: center; text-shadow: var(--shadow-osd); }
+.es-root.is-cam .es-timer-face { background: none; box-shadow: none; }
+.es-root.is-cam .es-timer-label { font-family: var(--mono); font-style: normal; text-transform: uppercase; letter-spacing: 0.06em; color: #f4f2ea; }
 
 /* ───────────── ping wheel ───────────── */
 

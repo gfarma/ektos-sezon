@@ -23,7 +23,7 @@ export interface EsHooks {
   sim(): unknown;
   debugDown(pid: string, at?: Vec3): unknown;
   debugEnd(): boolean | Promise<boolean>;
-  debugMove(x: number, z: number): boolean;
+  debugMove(x: number, z: number): boolean | Promise<boolean>;
   debugCatch(pid: string): unknown;
   debugSpectate(pid: string): boolean | Promise<boolean>;
   overlay(on?: boolean): unknown;
@@ -38,23 +38,39 @@ export interface EsHooks {
   fx(): unknown;
   /** hold the monster-proximity distortion at v (0..1), null = the game's own; returns the value in force */
   proximity(v?: number | null): number | null;
+  /** hold the level's light flicker still (true: as it is now; false: the shared clock again); returns the held time */
+  holdLights(on: boolean): number | null;
   /** open (true) / leave (false) the pause menu as a player would; then: menu up, local flag, Sim stopped, sim time */
   pause(on?: boolean): { menu: boolean; paused: boolean; simPaused: boolean; simTime: number } | null;
 }
 
-/**
- * Run a sim mutation INSIDE the next Sim.step(), the way every real change happens. The host session drains events
- * right after each step and stops stepping once the Sim has ended: an end caused outside step() (e.g. a solo catch)
- * would leave roundEnd undelivered whenever the session's next tick happens to run no step.
- */
-function inNextStep<T>(sim: { step(dt: number): void }, fn: () => T): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const orig = sim.step;
-    sim.step = function (this: unknown, dt: number) {
-      sim.step = orig;
-      orig.call(sim, dt);
-      try { resolve(fn()); } catch (e) { reject(e); }
+/** The host Sim's test door (src/sim/simcore.ts SimTestApi): every forced outcome is queued and applied at the start
+ *  of the next Sim.step(), through the rule's own code path, so its events drain like any real change. */
+interface TestSim {
+  test: { down(pid: string): void; spectator(pid: string): void; end(): void; move(pid: string, pos: Vec3): void };
+  tick: number;
+  ended: boolean;
+  players: Map<string, { pos: Vec3; yaw: number; life: string }>;
+  monsters: Array<{ id: string; pos: Vec3; yaw: number; controlledBy: string | null }>;
+}
+
+function testSim(app: App): TestSim | null {
+  const sim = app.session?.debugSim() as unknown as Partial<TestSim> | null;
+  return sim?.test && sim.players && sim.monsters ? sim as TestSim : null;
+}
+
+/** Resolves with `done()`'s first truthy answer once a later Sim step ran (polled), or with false after `timeoutMs`. */
+function afterStep<T>(sim: TestSim, done: () => T | false, timeoutMs = 3000): Promise<T | false> {
+  const tick0 = sim.tick;
+  const t0 = performance.now();
+  return new Promise((resolve) => {
+    const poll = () => {
+      const v = sim.tick > tick0 || sim.ended ? done() : false;
+      if (v !== false) { resolve(v); return; }
+      if (performance.now() - t0 > timeoutMs) { resolve(false); return; }
+      setTimeout(poll, 10);
     };
+    poll();
   });
 }
 
@@ -78,7 +94,8 @@ export function installHooks(app: App): EsHooks {
         pos: v(c.pos),
         hostPos: v(r.me?.pos),
         eye: v({ x: cam.position.x, y: cam.position.y, z: cam.position.z }),
-        yaw: c.yaw, pitch: c.pitch, gait: c.gait, stance: c.stance, stamina: c.stamina,
+        // the view's look (from a hide spot: the spot's view); bodyYaw is the predicted body's own
+        yaw: g.viewLook().yaw, pitch: g.viewLook().pitch, bodyYaw: c.yaw, gait: c.gait, stance: c.stance, stamina: c.stamina,
         hiddenIn: r.hiddenIn, carrying: r.me?.carrying ?? [], flashBattery: r.me?.flashBattery ?? null, camBattery: r.me?.camBattery ?? null,
         flashOn: r.flashOn, camUp: r.camUp, camMode: r.camMode, catchT: r.catchT, proximity: r.proximity,
         downs: r.me?.downs ?? 0, reviveProgress: r.me?.reviveProgress ?? 0,
@@ -129,9 +146,14 @@ export function installHooks(app: App): EsHooks {
       for (const c of down) st.codeDown(c);
       for (const c of up) st.codeUp(c);
     },
+    // like the mouse: from a hide spot it turns the spot's view (within its limits), otherwise the body's
     look: (dYaw, dPitch) => {
-      const r = app.game?.currentRound;
-      if (r) r.controller.look(dYaw, dPitch);
+      const g = app.game;
+      const r = g?.currentRound;
+      if (!g || !r) return;
+      const l = g.viewLook();
+      if (r.hiddenIn) g.setLook(l.yaw + dYaw, l.pitch + dPitch);
+      else r.controller.look(dYaw, dPitch);
     },
     setLook: (yaw, pitch) => app.game?.setLook(yaw, pitch),
     // raw mouse pixels into the input state (headless has no pointer lock, so no movementX): the ping wheel uses it
@@ -139,61 +161,65 @@ export function installHooks(app: App): EsHooks {
     teleport: (x, z) => app.game?.teleport(x, z),
     action: (a) => app.session?.sendAction(a),
     sim: () => app.session?.debugSim() ?? null,
-    // Host/solo only, tests: down a player (optionally moved first) exactly as a monster catch would.
+    // Host/solo only, tests: down a player (optionally moved there first) exactly as a monster catch would (Sim.test).
     debugDown: (pid, at) => {
-      const sim = app.session?.debugSim() as unknown as { players?: Map<string, { pos: Vec3 }>; monsters?: Array<{ id: string }>; catchPlayer?(p: string, by: string): boolean } | null;
-      const p = sim?.players?.get(pid);
-      if (!sim || !p || !sim.catchPlayer) return { ok: false, reason: sim ? 'no such player' : 'not host' };
-      const by = sim.monsters?.[0]?.id ?? 'm1';
-      const catchPlayer = sim.catchPlayer.bind(sim);
-      return inNextStep(sim as unknown as { step(dt: number): void }, () => {
-        if (at) p.pos = { ...at };
-        return { ok: catchPlayer(pid, by), by, at: p.pos };
-      });
+      const sim = testSim(app);
+      const p = sim?.players.get(pid);
+      if (!sim || !p) return { ok: false, reason: sim ? 'no such player' : 'not host' };
+      const by = sim.monsters[0]?.id ?? 'm1';
+      if (at) sim.test.move(pid, { ...at });
+      sim.test.down(pid);
+      return afterStep(sim, () => ({ ok: p.life === 'downed', by, at: v(p.pos) }));
     },
-    // Host/solo only, tests: the monster steps up in front of the player and catches them (the real catch path).
+    // Host/solo only, tests: the monster steps up in front of the player and catches them (the catch rule, Sim.test).
     debugCatch: (pid) => {
-      const sim = app.session?.debugSim() as unknown as {
-        players?: Map<string, { pos: Vec3; yaw: number }>; monsters?: Array<{ id: string; pos: Vec3; yaw: number }>; catchPlayer?(p: string, by: string): boolean;
-      } | null;
-      const p = sim?.players?.get(pid);
-      const m = sim?.monsters?.[0];
-      if (!sim?.catchPlayer || !p || !m) return { ok: false };
-      const catchPlayer = sim.catchPlayer.bind(sim);
-      return inNextStep(sim as unknown as { step(dt: number): void }, () => {
-        // 1 m in front of the player's view (yaw 0 looks toward -Z), facing them
-        m.pos = { x: p.pos.x - Math.sin(p.yaw) * 1.0, y: 0, z: p.pos.z - Math.cos(p.yaw) * 1.0 };
-        m.yaw = p.yaw + Math.PI;
-        const mh = m as { headWorld?: number; headTarget?: number };
-        if (typeof mh.headWorld === 'number') { mh.headWorld = m.yaw; mh.headTarget = m.yaw; } // looking straight at the victim
-        return { ok: catchPlayer(pid, m.id), by: m.id, monster: m.pos };
-      });
+      const sim = testSim(app);
+      const p = sim?.players.get(pid);
+      const m = sim?.monsters[0];
+      if (!sim || !p || !m) return { ok: false };
+      // 1 m in front of the player's view (yaw 0 looks toward -Z), facing them; set between two steps, and the queued
+      // catch runs first thing in the next one, before the brain moves the body
+      m.pos = { x: p.pos.x - Math.sin(p.yaw) * 1.0, y: 0, z: p.pos.z - Math.cos(p.yaw) * 1.0 };
+      m.yaw = p.yaw + Math.PI;
+      const mh = m as { headWorld?: number; headTarget?: number };
+      if (typeof mh.headWorld === 'number') { mh.headWorld = m.yaw; mh.headTarget = m.yaw; } // looking straight at the victim
+      const monster = v(m.pos);
+      sim.test.down(pid);
+      return afterStep(sim, () => ({ ok: p.life === 'downed', by: m.id, monster }));
     },
     // Host/solo only, tests: a player becomes a spectator now (as after bleed-out / being dragged away).
     debugSpectate: (pid) => {
-      const sim = app.session?.debugSim() as unknown as { players?: Map<string, unknown>; toSpectator?(p: unknown): void } | null;
-      const p = sim?.players?.get(pid);
-      if (!sim?.toSpectator || !p) return false;
-      const toSpectator = sim.toSpectator.bind(sim);
-      return inNextStep(sim as unknown as { step(dt: number): void }, () => { toSpectator(p); return true; });
+      const sim = testSim(app);
+      const p = sim?.players.get(pid);
+      if (!sim || !p) return false;
+      sim.test.spectator(pid);
+      return afterStep(sim, () => p.life === 'spectator');
     },
-    // Host/solo only, tests: move the LOCAL player on both sides (sim body + predicted body), e.g. next to a hide spot.
-    // The hunt-mode monster player moves the body it drives.
+    // Host/solo only, tests: move the LOCAL player on both sides (Sim.test.move: the host body, then a 'correct' brings
+    // the predicted body); resolves once both are there. The hunt-mode monster player moves the body it drives.
     debugMove: (x, z) => {
-      const sim = app.session?.debugSim() as unknown as { players?: Map<string, { pos: Vec3; moveBudget?: number }>; monsters?: Array<{ pos: Vec3; controlledBy: string | null }> } | null;
+      const sim = testSim(app);
       const id = app.session?.localId;
-      const p = id ? sim?.players?.get(id) ?? sim?.monsters?.find((m) => m.controlledBy === id) : undefined;
-      if (!p) return false;
-      p.pos = { x, y: 0, z };
+      if (!sim || !id) return false;
+      const to = { x, y: 0, z };
+      const at = (q: Vec3 | undefined) => !!q && Math.hypot(q.x - x, q.z - z) < 0.05;
+      const p = sim.players.get(id);
+      if (p) {
+        sim.test.move(id, to);
+        return afterStep(sim, () => at(p.pos) && at(app.game?.currentRound?.controller.pos));
+      }
+      const m = sim.monsters.find((b) => b.controlledBy === id);
+      if (!m) return false;
+      m.pos = to;
       app.game?.teleport(x, z);
       return true;
     },
     // Host/solo only, tests: end the round now (the Sim computes the result as at a normal end).
     debugEnd: () => {
-      const sim = app.session?.debugSim() as unknown as { endRound?: () => void } | null;
-      if (!sim?.endRound) return false;
-      const endRound = sim.endRound.bind(sim);
-      return inNextStep(sim as unknown as { step(dt: number): void }, () => { endRound(); return true; });
+      const sim = testSim(app);
+      if (!sim) return false;
+      sim.test.end();
+      return afterStep(sim, () => sim.ended);
     },
     overlay: (on) => { if (on !== undefined) app.overlay?.toggle(on); return app.overlay ? { visible: app.overlay.visible, ...app.overlay.counts } : null; },
     missingStrings: () => missingStrings(),
@@ -216,7 +242,7 @@ export function installHooks(app: App): EsHooks {
     },
     reel: () => {
       const rl = app.reel;
-      return rl ? { playing: rl.playing, ...rl.stats } : { playing: false, note: app.reelNote };
+      return rl ? { playing: rl.playing, ...rl.stats, sync: app.reelSync } : { playing: false, note: app.reelNote, waiting: !!app.reelPending };
     },
     fx: () => {
       const r = app.game?.currentRound;
@@ -232,6 +258,12 @@ export function installHooks(app: App): EsHooks {
       if (on === true) g.showPause();
       else if (on === false) g.resumeForTest();
       return { menu: app.ui.screen === 'pause', paused: g.isPaused, simPaused: app.session?.paused() ?? false, simTime: app.session?.serverTime() ?? 0 };
+    },
+    holdLights: (on) => {
+      const g = app.game;
+      if (!g) return null;
+      g.lightClockOverride = on ? (app.session?.serverTime() ?? 0) : null;
+      return g.lightClockOverride;
     },
     proximity: (val) => {
       const g = app.game;

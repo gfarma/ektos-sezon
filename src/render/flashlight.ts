@@ -104,6 +104,18 @@ export function createFlashlightCookie(): THREE.CanvasTexture {
   return tex;
 }
 
+/**
+ * Gear on a flashlight (unlocks.json flashIntensityMult / flashRangeMult, the product over the carrier's gear).
+ * intensityMult scales the beam's brightness (the light and the volumetric cone); rangeMult scales its reach (the
+ * light's cut-off distance, its shadow camera's far plane, which three takes from the distance, and the volumetric
+ * cone's length). The cone ANGLE and the cookie do not change: the Sim's beam (what holds a Mannequin, what reveals a
+ * monster) has the tuning angle whatever the gear, and the drawn beam must not promise more than the Sim does.
+ */
+export interface FlashlightGear {
+  intensityMult: number;
+  rangeMult: number;
+}
+
 export interface FlashlightOptions {
   intensity: number;
   distance: number;
@@ -160,6 +172,7 @@ export class Flashlight {
   private battery = 1;
   private levelNow = 0;
   private follow: { obj: THREE.Object3D; offset: THREE.Vector3; aim: THREE.Vector3 } | null = null;
+  private readonly gearNow: FlashlightGear = { intensityMult: 1, rangeMult: 1 };
   private readonly coneHalfAngle: number;
   private readonly tmpA = new THREE.Vector3();
   private readonly tmpB = new THREE.Vector3();
@@ -233,8 +246,25 @@ export class Flashlight {
   /** Battery 0..1: the beam dims and warms as it drains (render.json flashlight.batteryDim / batteryWarm). */
   setBattery(b01: number): void { this.battery = THREE.MathUtils.clamp(b01, 0, 1); }
 
-  /** Current brightness multiplier 0..1 (on × flicker × battery), for dust and audio. */
+  /** Current brightness multiplier 0..1 (on × flicker × battery), for dust and audio. Gear does not change it. */
   get level(): number { return this.levelNow; }
+
+  /**
+   * The carrier's gear (see FlashlightGear). Each multiplier is clamped to render.json flashlight.gearRange; a
+   * missing or non-finite one counts as 1. Values only (intensity, distance, uniforms): no shader recompiles, free at
+   * any time (e.g. when a remote flashlight slot is handed to another player).
+   */
+  setGear(g: Partial<FlashlightGear>): void {
+    const [lo, hi] = FL.gearRange;
+    const m = (v: number | undefined): number => (typeof v === 'number' && Number.isFinite(v) ? THREE.MathUtils.clamp(v, lo, hi) : 1);
+    this.gearNow.intensityMult = m(g.intensityMult);
+    this.gearNow.rangeMult = m(g.rangeMult);
+    this.light.distance = this.opts.distance * this.gearNow.rangeMult;
+    if (this.cone) this.cone.material.uniforms.uLength.value = FL.cone.length * this.gearNow.rangeMult;
+  }
+
+  /** The multipliers in use (one object, updated in place: copy it to keep it). */
+  get gear(): Readonly<FlashlightGear> { return this.gearNow; }
 
   /**
    * Follow `obj`: the light sits at `offset` in obj's local space and points along `aim` (local, default −Z, the
@@ -277,7 +307,8 @@ export class Flashlight {
     const batteryMul = 1 - FL.batteryDim * drain * drain;
     const lvl = this.on ? flashlightFlicker(this.opts.seed, this.flicker, time) * batteryMul : 0;
     this.levelNow = lvl;
-    l.intensity = this.opts.intensity * lvl;
+    const gi = this.gearNow.intensityMult, gr = this.gearNow.rangeMult;
+    l.intensity = this.opts.intensity * gi * lvl;
     l.color.copy(this.baseColor).lerp(this.warmColor, drain * drain);
     // A dark light does not need its shadow map re-rendered (saves a scene pass while the flashlight is off).
     l.shadow.autoUpdate = l.castShadow && lvl > 0;
@@ -288,12 +319,13 @@ export class Flashlight {
       u.uApex.value.copy(l.position);
       const dir = (u.uDir.value as THREE.Vector3).subVectors(l.target.position, l.position).normalize();
       // Nothing below the floor: shorten the cone (uniform scale keeps its angle) so its lowest edge ends at the floor.
+      // Gear reach lengthens it (uniform scale gr: same angle); the floor cut applies to the lengthened cone.
       const low = Math.sin(Math.asin(THREE.MathUtils.clamp(dir.y, -1, 1)) - this.coneHalfAngle);
       const room = l.position.y - FLOOR_Y - FLOOR_MARGIN;
-      const s = low < 0 ? THREE.MathUtils.clamp((room * Math.cos(this.coneHalfAngle)) / (-low * FL.cone.length), 0, 1) : 1;
-      this.cone.scale.setScalar(Math.max(s, 1e-3));
+      const s = low < 0 ? THREE.MathUtils.clamp((room * Math.cos(this.coneHalfAngle)) / (-low * FL.cone.length * gr), 0, 1) : 1;
+      this.cone.scale.setScalar(Math.max(s, 1e-3) * gr);
       (u.uColor.value as THREE.Color).copy(l.color);
-      u.uIntensity.value = FL.cone.opacity * lvl;
+      u.uIntensity.value = FL.cone.opacity * gi * lvl;
       this.cone.visible = lvl > 0;
     }
   }

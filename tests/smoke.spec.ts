@@ -2,6 +2,7 @@
 // shows the objective, keys move the body, the camcorder changes the image, F3 shows the debug overlay.
 // Every check prints its number (test annotations) so a PASS can be read back, not just trusted.
 import { expect, test } from '@playwright/test';
+import { readFileSync } from 'node:fs';
 import { collect, es, greenBias, meanDiff, meanLuma, shot, sleep, waitReady } from './helpers';
 
 const URL = '/?autostart=solo&debug=1&quality=low&seed=1234&nomonster=1';
@@ -100,7 +101,7 @@ test('solo round: boot, light, HUD, walk, camcorder, F3', async ({ page }, info)
   // ── hiding: walk up to the nearest hide spot (debug move next to it), face it, real E press, look, E again
   const lv = await es(page, 'ES.level()');
   const me0 = (await es(page, 'ES.state().pos')) as { x: number; z: number };
-  const spots = (lv.hideSpots as Array<{ id: string; kind: string; eye: { x: number; y: number; z: number }; exit: { x: number; z: number } }>)
+  const spots = (lv.hideSpots as Array<{ id: string; kind: string; yaw: number; eye: { x: number; y: number; z: number }; exit: { x: number; z: number } }>)
     .map((h) => ({ ...h, d: Math.hypot(h.exit.x - me0.x, h.exit.z - me0.z) })).sort((a, b) => a.d - b.d);
   const kinds = new Map<string, (typeof spots)[number]>();
   for (const h of spots) if (!kinds.has(h.kind)) kinds.set(h.kind, h);
@@ -115,8 +116,14 @@ test('solo round: boot, light, HUD, walk, camcorder, F3', async ({ page }, info)
     await sleep(900);
     const hid = await es(page, 'ES.state().hiddenIn');
     await page.screenshot({ path: info.outputPath(`hide-${kind}.png`) });
-    note(`hide ${kind}`, `${h.id}: hiddenIn ${hid}`);
+    // the look reported from a hide spot is the spot's view (the camera's), not the body's: the camera's own forward
+    // is the second instrument (yaw 0 looks toward -Z)
+    const look = await es(page, `(() => { const s = ES.state(); const d = window.__app.game.camera.getWorldDirection(new (window.__app.game.camera.position.constructor)());
+      return { yaw: s.yaw, bodyYaw: s.bodyYaw, camYaw: Math.atan2(-d.x, -d.z) }; })()`);
+    const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+    note(`hide ${kind}`, `${h.id}: hiddenIn ${hid}; reported yaw ${look.yaw.toFixed(3)}, camera ${look.camYaw.toFixed(3)}, spot ${h.yaw.toFixed(3)}, body ${look.bodyYaw.toFixed(3)}`);
     expect(hid).toBe(h.id);
+    expect(Math.abs(wrap(look.yaw - look.camYaw)), 'ES.state().yaw is not the hidden view\'s yaw').toBeLessThan(0.05);
     await page.keyboard.press('KeyE');
     await sleep(700);
     expect(await es(page, 'ES.state().hiddenIn')).toBeNull();
@@ -168,5 +175,41 @@ test('solo pause: the menu stops the Sim, leaving it starts it again', async ({ 
   expect(r1.simTime - r0.simTime).toBeGreaterThan(1.0);
   note('console errors', String(c.errors.length));
   for (const e of c.errors) console.log('  ' + e);
+  expect(c.errors).toEqual([]);
+});
+
+// Gear (unlocks.json strong_flashlight: flashIntensityMult, flashRangeMult): the client draws the beam its owner's
+// roster gear asks for (render Flashlight.setGear), the same numbers the Sim takes for what the beam reaches. Two
+// solo rounds on the same seed, one with ?gear=strong_flashlight: the multipliers in force, the light's reach, and
+// the picture (beam on the floor ahead, median of three frames) are compared. The round without the gear is the
+// planted opposite: the measures can tell a plain flashlight from a strong one.
+test('gear: strong_flashlight makes the drawn beam brighter and longer', async ({ page }, info) => {
+  const c = collect(page);
+  const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[gear] ${type}: ${description}`); };
+  const unlocks = JSON.parse(readFileSync('src/config/unlocks.json', 'utf8')) as { gear: Array<{ id: string; effects: Record<string, number> }> };
+  const fx = unlocks.gear.find((g) => g.id === 'strong_flashlight')!.effects;
+  const run = async (gear: string) => {
+    await page.goto(`/?autostart=solo&quality=low&seed=1234&nomonster=1&nodirector=1${gear ? `&gear=${gear}` : ''}`);
+    await waitReady(page);
+    await sleep(1200);
+    await es(page, 'ES.setLook(ES.state().yaw, -0.3)');
+    await sleep(500);
+    const lumas: number[] = [];
+    for (let k = 0; k < 3; k++) { lumas.push(meanLuma(await shot(page), 0.3, 0.45, 0.7, 0.8)); await sleep(150); }
+    await page.screenshot({ path: info.outputPath(`beam-${gear || 'plain'}.png`) });
+    const st = await es(page, `(() => { const l = window.__app.game.currentRound.lights.local; return { gear: { ...l.gear }, distance: l.light.distance, used: ES.sim().gearUsed?.p1?.used ?? null }; })()`);
+    return { ...st, luma: lumas.sort((a, b) => a - b)[1] };
+  };
+  const plain = await run('');
+  const strong = await run('strong_flashlight');
+  note('plain', JSON.stringify(plain));
+  note('strong', JSON.stringify(strong));
+  expect(strong.used).toEqual(['strong_flashlight']);
+  expect(plain.gear).toEqual({ intensityMult: 1, rangeMult: 1 });
+  expect(strong.gear.intensityMult).toBeCloseTo(fx.flashIntensityMult, 6);
+  expect(strong.gear.rangeMult).toBeCloseTo(fx.flashRangeMult, 6);
+  expect(strong.distance / plain.distance).toBeCloseTo(fx.flashRangeMult, 6);
+  note('beam', `floor ahead luma ${plain.luma.toFixed(2)} -> ${strong.luma.toFixed(2)}`);
+  expect(strong.luma - plain.luma, 'the strong beam lights the floor ahead more').toBeGreaterThan(2);
   expect(c.errors).toEqual([]);
 });

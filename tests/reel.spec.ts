@@ -46,7 +46,9 @@ test('reel: a recorded clip replays in the debrief', async ({ page }, info) => {
   await es(page, `(() => { const s = ES.state(); const dx = ${spot.m.x} - s.eye.x, dy = 1.6 - s.eye.y, dz = ${spot.m.z} - s.eye.z; ES.setLook(Math.atan2(-dx, -dz), Math.atan2(dy, Math.hypot(dx, dz))); })()`);
   await page.mouse.move(640, 360);
   await page.mouse.down({ button: 'right' });
-  await sleep(4500);
+  // a clip long enough to outlast the captures below on a loaded machine (measured: 5 canvas captures + 4 x 450 ms took
+  // 4.9 s of a 5.8 s tape, and the tape ran out before the skip button was looked for)
+  await sleep(7000);
   await page.mouse.up({ button: 'right' });
   await sleep(1500);
   expect(await es(page, 'ES.debugEnd()')).toBe(true);
@@ -61,11 +63,17 @@ test('reel: a recorded clip replays in the debrief', async ({ page }, info) => {
   expect(st0.playing).toBe(true);
   expect(st0.hasOwner).toBe(true);
 
+  const skip = page.getByRole('button', { name: /Παράλειψη/ });
+  await expect(skip, 'the debrief has no skip button while the reel plays').toBeVisible();
+
+  // captures only while the tape plays (an ended tape shows its last frame: that is not "playing")
   const shots: Array<{ data: Buffer; luma: number }> = [];
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 5 && (await es(page, 'ES.reel().playing')); i++) {
     shots.push(await canvasImg(page));
-    await sleep(450);
+    await sleep(300);
   }
+  note('captures while playing', String(shots.length));
+  expect(shots.length, 'the tape ended before three captures (NOT EXERCISED)').toBeGreaterThanOrEqual(3);
   await page.screenshot({ path: info.outputPath('debrief-reel.png') });
   const lumas = shots.map((s) => s.luma);
   const diffs = shots.slice(1).map((s, i) => diff(s.data, shots[i].data));
@@ -79,8 +87,7 @@ test('reel: a recorded clip replays in the debrief', async ({ page }, info) => {
 
   // skip: the debrief's button moves the reel on to the next clip; after the last one the tape ends (client.json
   // reel.loop false): the reel stops drawing and the skip button goes away
-  const skip = page.getByRole('button', { name: /Παράλειψη/ });
-  await expect(skip, 'the debrief has no skip button while the reel plays').toBeVisible();
+  expect(await es(page, 'ES.reel().playing'), 'the tape ended before the skip button could be pressed (NOT EXERCISED)').toBe(true);
   for (let n = 0; n < 8 && (await es(page, 'ES.reel().playing')); n++) {
     const before = await es(page, 'ES.reel()');
     await skip.click();

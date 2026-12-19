@@ -7,7 +7,6 @@ import type { Action, FloorId, Vec3 } from './types';
 import { SimCore } from './simcore';
 import { realLevel } from './testing/level';
 import { BotBase, FuseBot, IdleBot, RandomBot, ScriptBot, ShuttleBot, makeStart, memoryHost, runRound, type Bot, type BotCtx } from './testing/bots';
-import { runBaselineRound, summarize, type RoundStats } from './testing/baseline';
 import { probeDetection, skipArrival } from './testing/scenarios';
 import { closedDoorsCrossed, type SimLevel } from './state';
 import { propagate } from './noise';
@@ -15,6 +14,10 @@ import { losSlack } from './camview';
 import { dist2, withY } from './geom';
 
 const log = (...a: unknown[]) => console.log('[real]', ...a);
+const ENV = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
+/** SIM_LONG=1: the long sweeps at full size (default sizes keep the whole sim suite well inside its time limits). */
+const LONG = ENV.SIM_LONG === '1';
+const ACHIEVABLE_SEEDS = LONG ? 200 : 60;
 const probe = await realLevel('lobby' as FloorId, 1);
 if (!probe.level) console.log(`[real] NOT EXERCISED: real level unavailable (${probe.reason})`);
 const live = probe.level ? describe : describe.skip;
@@ -111,29 +114,14 @@ live('real level (generator + CollisionWorld + NavGrid)', () => {
     expect(viaWall).toBe(1);
   }, 120_000);
 
-  it('(h) 100 random-bot rounds on the real level without exceptions (balance baseline)', async () => {
-    const rows: RoundStats[] = [];
-    const cache = new Map<number, SimLevel>();
-    for (let i = 1; i <= 100; i++) {
-      const seed = 2000 + i;
-      const level = await lvl(seed);
-      cache.set(seed, level);
-      rows.push(runBaselineRound(seed, ((i - 1) % 4) + 1, () => level));
-      cache.delete(seed);
-    }
-    const s = summarize(rows);
-    console.log('[real] baseline ' + JSON.stringify(s, null, 1));
-    const bad = rows.filter((r) => r.outcome === 'exception');
-    if (bad.length) console.log('[real] exceptions:', JSON.stringify(bad.map((r) => ({ seed: r.seed, error: r.error }))));
-    expect(bad.length).toBe(0);
-  }, 900_000);
+  // (h) the 100-round random-bot baseline moved to reallevel.balance.test.ts (its own file: runs beside this one)
 
-  it('every offered shot target is achievable (200 seeds): room reachable from both spawns with a point inside it, a reachable filming point for elevator/bell/anomaly, no anomaly in the spawn room', async () => {
+  it(`every offered shot target is achievable (${ACHIEVABLE_SEEDS} seeds): room reachable from both spawns with a point inside it, a reachable filming point for elevator/bell/anomaly, no anomaly in the spawn room`, async () => {
     const P = TUNING.player;
     const byKind: Record<string, { n: number; ok: number }> = {};
     const bad: string[] = [];
     let rawRooms = 0, rawUnreach = 0;
-    for (let seed = 1; seed <= 200; seed++) {
+    for (let seed = 1; seed <= ACHIEVABLE_SEEDS; seed++) {
       const level = await lvl(seed);
       const sim = new SimCore({ start: makeStart({ seed }), host: memoryHost(), level, flags: { monsterDisabled: true } });
       const L = sim.layout, nav = sim.nav;
@@ -168,7 +156,7 @@ live('real level (generator + CollisionWorld + NavGrid)', () => {
       }
       if (ok) row.ok++; else bad.push(`seed ${seed} ${k} ${t.id}: ${why}`);
     }
-    log(`achievable shot targets (200 seeds): ${JSON.stringify(byKind)}; contrast: numbered rooms unreachable from the spawn before the filter ${rawUnreach}/${rawRooms}`);
+    log(`achievable shot targets (${ACHIEVABLE_SEEDS} seeds): ${JSON.stringify(byKind)}; contrast: numbered rooms unreachable from the spawn before the filter ${rawUnreach}/${rawRooms}`);
     if (bad.length) log(bad.slice(0, 20).join('\n'));
     expect(bad).toEqual([]);
     expect(rawUnreach).toBeGreaterThan(0); // the filter has something to remove: the check is not vacuous
@@ -210,61 +198,66 @@ live('real level (generator + CollisionWorld + NavGrid)', () => {
     expect(times.every((x) => x <= N)).toBe(true);
   }, 900_000);
 
-  it('monster_in_room end to end: a survivor hidden in the shot room films the monster when it comes in (6 seeds)', async () => {
-    // Hides in the room's own hide spot (or the closest one), camcorder up toward the room point; turns to the monster
-    // when it is in the room and on the opening's side of the spot; holds breath while it is within 4 m.
-    // (First version looked only at the room point and held breath from 6 m: 0/6, the monster came in behind the
-    // camera and the breath ran out before it got close. That was the bot's play, not the rule.)
+  it('monster_in_room end to end (6 seeds, catches off: the scoring path, not the bot\'s survival): a survivor standing in the shot room films the monster when it comes in; one hidden in the room\'s spot (a wardrobe: louvres) films nothing', async () => {
+    // Wave 3 review: a hidden camcorder films only what the client draws (objectives.json hideView). The guest rooms'
+    // spots are wardrobes (louvred doors: closed to the camcorder) and beds (from under one only the feet show, the
+    // shot needs the head or chest), so a hidden filmer cannot do this shot; one standing at the spot's exit can.
+    // (wave 2: filmed from inside the wardrobe, 5-6/6; with catches on, a filmer stepping out next to the monster as it
+    // comes in is caught at once: 0/6, measured.)
     class RoomFilmer extends BotBase {
       private stage = 0;
-      constructor(private spot: { id: string; exit: Vec3; eye: Vec3 }, private look: Vec3, private room: string) { super(); }
+      constructor(private spot: { id: string; exit: Vec3; eye: Vec3 }, private look: Vec3, private room: string, private hide: boolean) { super(); }
       decide(ctx: BotCtx): Action[] {
         const p = ctx.sim.players.get(ctx.pid)!;
         const actions: Action[] = [];
         if (p.life !== 'alive') return actions;
-        if (this.stage === 0) { if (this.walkTo(ctx, this.spot.exit, actions, 0.4) !== 'moving') { actions.push({ a: 'use', id: this.spot.id }); this.stage = 1; } return actions; }
-        if (!p.hiddenIn) { this.stage = 0; return actions; }
+        if (this.stage === 0) {
+          if (this.walkTo(ctx, this.spot.exit, actions, 0.4) !== 'moving') { if (this.hide) actions.push({ a: 'use', id: this.spot.id }); this.stage = 1; }
+          return actions;
+        }
+        if (this.hide && !p.hiddenIn) { this.stage = 0; return actions; }
         const m = ctx.sim.monsters[0];
-        const face = Math.atan2(-(this.spot.exit.x - this.spot.eye.x), -(this.spot.exit.z - this.spot.eye.z));
-        const toM = Math.atan2(-(m.pos.x - p.pos.x), -(m.pos.z - p.pos.z));
-        const off = Math.abs(Math.atan2(Math.sin(toM - face), Math.cos(toM - face)));
         const inRoom = ctx.sim.nav.zoneAt(m.pos)?.room === this.room;
-        this.camcorder = p.camBattery > 0.02;
-        this.lookAt = inRoom && off < (80 * Math.PI) / 180 ? { ...m.pos, y: 1.5 } : this.look;
-        this.holdBreath = dist2(m.pos, p.pos) < 4 && p.stamina > 0.1;
+        this.camcorder = p.camBattery > 0.02; this.flashlight = false; this.gait = 'idle';
+        this.lookAt = inRoom ? { ...m.pos, y: 1.3 } : this.look;
         return actions;
       }
     }
     const rows: string[] = [];
-    let done = 0, n = 0;
-    for (const { seed, sim } of await roomSeeds(6)) {
-      n++;
-      const t = sim.objective.target;
-      const look = { ...t.pos!, y: 1.4 };
-      const spot = sim.hides.filter((h) => h.def.room === t.room)[0]
-        ?? sim.hides.slice().sort((a, b) => dist2(a.def.exit, t.pos!) - dist2(b.def.exit, t.pos!))[0];
-      const sp = sim.layout.spawn.players[0];
-      const far = sim.hides.filter((h) => h !== spot && Number.isFinite(sim.nav.pathDistance(sp, h.def.exit)))
-        .sort((a, b) => sim.nav.pathDistance(sp, a.def.exit) - sim.nav.pathDistance(sp, b.def.exit))[0];
-      const bots: Record<string, Bot> = {
-        p1: new RoomFilmer({ id: spot.def.id, exit: spot.def.exit, eye: spot.def.eye }, look, t.room!),
-        p2: new ScriptBot([{ goto: far.def.exit, tol: 0.4 }, { act: { a: 'use', id: far.def.id } }, { set: { holdBreath: true } }, { wait: 999 }]),
-      };
-      let doneAt = null as number | null, firstIn = null as number | null;
-      runRound(sim, bots, {
-        maxSeconds: TUNING.round.durationSeconds,
-        onTick: (s) => {
-          if (firstIn === null && s.nav.zoneAt(s.monsters[0].pos)?.room === t.room) firstIn = s.time;
-          if (doneAt === null && s.objective.state.shot.done) doneAt = s.time;
-        },
-        stopWhen: (s) => s.objective.state.shot.done || s.players.get('p1')!.life !== 'alive',
-      });
-      if (doneAt !== null) done++;
-      rows.push(`seed ${seed} ${t.room} hide ${spot.def.id} (${spot.def.kind}, in room: ${spot.def.room === t.room}): monster first inside ${firstIn?.toFixed(1) ?? 'never'} s, shot ${doneAt === null ? 'NOT done' : 'done at ' + doneAt.toFixed(1) + ' s'}, filmer ${sim.players.get('p1')!.life}`);
+    let n = 0, standing = 0, hidden = 0;
+    for (const hide of [false, true]) {
+      for (const { seed, sim } of await roomSeeds(6, { noCatch: true })) {
+        if (!hide) n++;
+        const tg = sim.objective.target;
+        const look = { ...tg.pos!, y: 1.4 };
+        const spot = sim.hides.filter((h) => h.def.room === tg.room)[0]
+          ?? sim.hides.slice().sort((a, b) => dist2(a.def.exit, tg.pos!) - dist2(b.def.exit, tg.pos!))[0];
+        const sp = sim.layout.spawn.players[0];
+        const far = sim.hides.filter((h) => h !== spot && Number.isFinite(sim.nav.pathDistance(sp, h.def.exit)))
+          .sort((a, b) => sim.nav.pathDistance(sp, a.def.exit) - sim.nav.pathDistance(sp, b.def.exit))[0];
+        const bots: Record<string, Bot> = {
+          p1: new RoomFilmer({ id: spot.def.id, exit: spot.def.exit, eye: spot.def.eye }, look, tg.room!, hide),
+          p2: new ScriptBot([{ goto: far.def.exit, tol: 0.4 }, { act: { a: 'use', id: far.def.id } }, { set: { holdBreath: true } }, { wait: 999 }]),
+        };
+        let doneAt = null as number | null, firstIn = null as number | null, inside = 0;
+        runRound(sim, bots, {
+          maxSeconds: TUNING.round.durationSeconds,
+          onTick: (s) => {
+            const there = s.nav.zoneAt(s.monsters[0].pos)?.room === tg.room;
+            if (there) inside += 1 / TUNING.sim.hz;
+            if (firstIn === null && there) firstIn = s.time;
+            if (doneAt === null && s.objective.state.shot.done) doneAt = s.time;
+          },
+          stopWhen: (s) => s.objective.state.shot.done || (hide && firstIn !== null && inside > 20),
+        });
+        if (doneAt !== null) { if (hide) hidden++; else standing++; }
+        rows.push(`${hide ? 'hidden  ' : 'standing'} seed ${seed} ${tg.room} spot ${spot.def.id} (${spot.def.kind}, in room: ${spot.def.room === tg.room}, p1 hidden ${sim.players.get('p1')!.hiddenIn === spot.def.id}): monster first inside ${firstIn?.toFixed(1) ?? 'never'} s, inside ${inside.toFixed(1)} s, shot ${doneAt === null ? 'NOT done' : 'done at ' + doneAt.toFixed(1) + ' s'}`);
+      }
     }
-    log(`monster_in_room filmed from a hide spot: ${done}/${n}\n` + rows.join('\n'));
+    log(`monster_in_room: filmed standing in the room ${standing}/${n}; filmed hidden in the room's spot ${hidden}/${n}\n` + rows.join('\n'));
     expect(n).toBe(6);
-    expect(done).toBeGreaterThanOrEqual(5); // declared before measuring
+    expect(standing).toBeGreaterThanOrEqual(5); // declared before measuring (the wave-2 criterion, now standing)
+    expect(hidden).toBe(0); // the hidden camcorder cannot film through louvres, nor a head or chest from under a bed
   }, 900_000);
 
   // (a) part 2, SOLID wall: a 10 m line through exactly one wall (no closed door on it) and no way around within the
@@ -310,8 +303,26 @@ live('real level (generator + CollisionWorld + NavGrid)', () => {
     expect((r!.heard as { heard: boolean }).heard).toBe(r!.R * TUNING.noise.wallFactor >= r!.dist); // the noise model, as configured
   }, 900_000);
 
-  it.fails('(a2) CRITERION as assigned on the real level: a running bot 10 m away behind one SOLID wall is investigated [KNOWN FAIL: tuning.noise.wallFactor]', async () => {
+  // The assigned criterion holds since DECISIONS 12 (wallFactor 0.72). Planted: the wave-1 wallFactor 0.5 at the same
+  // pair -> not investigated (the check can fail).
+  it('(a2) CRITERION as assigned on the real level: a running bot 10 m away behind one SOLID wall is investigated (DECISIONS 12: wallFactor 0.72); planted wallFactor 0.5: it is not', async () => {
     const r = await solidCase();
+    expect(r).not.toBeNull();
     expect(r!.det.hearAt).not.toBeNull();
+    const N = TUNING.noise as { wallFactor: number };
+    const keep = N.wallFactor;
+    let planted: number | null;
+    try {
+      N.wallFactor = 0.5;
+      const level = await lvl(r!.seed);
+      level.layout.patrol = [r!.g];
+      const sim = new SimCore({ start: makeStart({ seed: r!.seed }), host: memoryHost(), level, flags: { monsterSpawn: r!.g, monsterNoBias: true, directorDisabled: true } });
+      sim.players.get('p1')!.pos = { ...r!.a };
+      skipArrival(sim);
+      planted = probeDetection(sim, { p1: new ShuttleBot(r!.a, { x: r!.a.x + 0.8, y: 0, z: r!.a.z }, { gait: 'run' }) }, 10).hearAt;
+    } finally { N.wallFactor = keep; }
+    log(`solid wall criterion: investigated after ${r!.det.hearAt!.toFixed(2)} s at wallFactor ${keep}; planted 0.5: ${planted === null ? 'never (10 s)' : planted.toFixed(2) + ' s'}`);
+    expect(planted).toBeNull();
   }, 900_000);
 });
+

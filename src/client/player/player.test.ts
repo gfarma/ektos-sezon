@@ -9,6 +9,8 @@ import { PingWheel, PING_ORDER } from './pings';
 import { pingSegmentAt } from '../../ui/overlays';
 import { catchCamPose, catchDuration, lookAtAngles } from './catchcam';
 import { pickDowned, pickInteractable, promptKey, type InteractTarget } from './interact';
+import { patchLift, ViewModel, VM_LIFT_KEY } from './viewmodel';
+import * as THREE from 'three';
 import { nextTarget } from './spectator';
 import { ringKey } from './rings';
 import { hasString } from '../../core/strings';
@@ -330,6 +332,12 @@ describe('interact', () => {
     const doors = new Map([['door:1', { id: 'door:1', open: false, locked: true, by: null }]]);
     const ctx = { doors, items: new Map(), carrying: [], exitItemKind: 'fuse' as const, exitOpen: false, hidden: false };
     expect(promptKey({ id: 'door:1', kind: 'door', dist: 1 }, ctx)?.key).toBe('client.prompt.door_locked');
+    // the monster player while the hotel closes: the same locked door gives way to E (simcore hunterUse)
+    expect(promptKey({ id: 'door:1', kind: 'door', dist: 1 }, { ...ctx, forceLocked: true })?.key).toBe('client.prompt.door_force');
+    expect(hasString('client.prompt.door_force')).toBe(true);
+    // an open door is closed as usual, forced or not
+    const open = new Map([['door:1', { id: 'door:1', open: true, locked: false, by: null }]]);
+    expect(promptKey({ id: 'door:1', kind: 'door', dist: 1 }, { ...ctx, doors: open, forceLocked: true })?.key).toBe('client.prompt.door_close');
     expect(promptKey(null, { ...ctx, hidden: true })?.key).toBe('client.prompt.unhide');
     expect(promptKey({ id: 'panel:1', kind: 'panel', dist: 1 }, { ...ctx, carrying: ['fuse'] })?.key).toBe('client.prompt.panel_insert');
   });
@@ -372,5 +380,68 @@ describe('revive ring', () => {
     expect(ringKey({ progress: 0.5001, needed: 3, bleedout: 0.9 })).toBe(a);
     expect(ringKey({ progress: 0.6, needed: 3, bleedout: 0.9 })).not.toBe(a);
     expect(ringKey({ progress: 0.5, needed: 6, bleedout: 0.9 })).not.toBe(a);
+  });
+});
+
+describe('first-person viewmodel', () => {
+  const step = (vm: ViewModel, raised: boolean, dt: number, bounce = 0, bounceAt: number | null = null) => vm.update(dt, { visible: true, raised, flashOn: true, recording: raised, lookDYaw: 0, lookDPitch: 0, bobX: 0, bobY: 0, bounce, bounceAt });
+  it('the camcorder comes up on an ease-out curve and the view may switch only near the eye', () => {
+    const vm = new ViewModel();
+    const dt = CLIENT.viewmodel.raiseS / 10;
+    const poses: number[] = [];
+    for (let i = 0; i < 10; i++) { step(vm, true, dt); poses.push(vm.raisedPose); }
+    expect(vm.raisedFraction).toBeCloseTo(1, 6);
+    expect(vm.raisedPose).toBeCloseTo(1, 6);
+    // ease-out: monotonic, ahead of the linear time all the way (fast off the hip, settling at the eye)
+    for (let i = 1; i < poses.length; i++) expect(poses[i]).toBeGreaterThan(poses[i - 1]);
+    poses.slice(0, -1).forEach((k, i) => expect(k).toBeGreaterThan((i + 1) / 10));
+    // the switch point is reached after more than a third of the raise (the camcorder is seen coming up first)
+    const at = poses.findIndex((k) => k >= CLIENT.viewmodel.camcorderViewAt);
+    expect(at).toBeGreaterThanOrEqual(3);
+    for (let i = 0; i < 10; i++) step(vm, false, dt);
+    expect(vm.raisedPose).toBeCloseTo(0, 6);
+    vm.dispose();
+  });
+  it('the beam\'s bounce lights the hands through their own textured albedo and normals, never a flat colour', () => {
+    const vm = new ViewModel();
+    const B = CLIENT.viewmodel.bounce;
+    const u = vm.liftUniforms;
+    step(vm, false, 0.016, 0);
+    expect(vm.lift).toBeCloseTo(CLIENT.viewmodel.ambient, 6);
+    expect(u.vmAmbient.value).toBeCloseTo(CLIENT.viewmodel.ambient, 6);
+    expect(u.vmBounce.value).toBe(0);
+    const mats = vm.liftedMaterials;
+    expect(mats.length).toBeGreaterThan(0);
+    const emissive = mats.map((m) => m.emissive.getHex());
+    // every hand/tool material carries the patch and shares its program key
+    for (const m of mats) expect(m.customProgramCacheKey()).toBe(VM_LIFT_KEY);
+    step(vm, false, 0.016, B.max, 0.3);
+    expect(vm.lift).toBeCloseTo(CLIENT.viewmodel.ambient + B.max, 6);
+    expect(u.vmBounce.value).toBeCloseTo(B.max, 6);
+    // the bounce shines from the lit spot ahead, never nearer than srcMinM (apparent metres, drawn scaled)
+    expect(u.vmSrc.value.z).toBeCloseTo(-B.srcMinM * CLIENT.viewmodel.scale, 6);
+    step(vm, false, 0.016, B.max, 3);
+    expect(u.vmSrc.value.z).toBeCloseTo(-3 * CLIENT.viewmodel.scale, 6);
+    // planted against the old flat term: the material colours are never touched (a flat emissive = colour x level
+    // washes a textured tool to its near-white colour factor)
+    expect(mats.map((m) => m.emissive.getHex())).toEqual(emissive);
+    // the shader term: after the emissive map, on diffuseColor (colour x map, so the texture survives) and the
+    // mapped normal (faces away from the spot stay in shade)
+    const sh = { uniforms: {} as Record<string, unknown>, fragmentShader: THREE.ShaderLib.physical.fragmentShader };
+    patchLift(sh, u);
+    const frag = sh.fragmentShader;
+    const at = frag.indexOf('totalEmissiveRadiance += diffuseColor.rgb');
+    expect(at).toBeGreaterThan(frag.indexOf('#include <map_fragment>'));
+    expect(at).toBeGreaterThan(frag.indexOf('#include <normal_fragment_maps>'));
+    expect(at).toBeGreaterThan(frag.indexOf('#include <emissivemap_fragment>'));
+    expect(at).toBeLessThan(frag.indexOf('#include <lights_physical_fragment>'));
+    expect(frag).toContain('dot( normal, vmL )');
+    expect(sh.uniforms.vmBounce).toBe(u.vmBounce);
+    expect(() => patchLift({ uniforms: {}, fragmentShader: 'void main() {}' }, u)).toThrow();
+    // no bounce brings it back to the ambient floor
+    step(vm, false, 0.016, 0);
+    expect(u.vmBounce.value).toBe(0);
+    expect(vm.lift).toBeCloseTo(CLIENT.viewmodel.ambient, 6);
+    vm.dispose();
   });
 });

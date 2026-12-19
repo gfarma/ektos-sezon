@@ -10,7 +10,8 @@ import type { FixtureOptions } from './testing/fixture';
 import { FuseBot, HunterBot, IdleBot, ObjectiveBot, RandomBot, ScriptBot, makeStart, memoryHost, runRound, type Bot } from './testing/bots';
 import { skipArrival } from './testing/scenarios';
 import { forceShot } from './testing/shots';
-import { EXIT_CFG, FLOOR_POOLS, SHOT_CFG, chooseObjective, exitEligible, objectiveText, shotAllowedFor } from './objective';
+import { EXIT_CFG, FLOOR_POOLS, NO_SHOT_PARAM, SHOT_CFG, chooseObjective, exitEligible, floorHasShot, hasShot, objectiveText, shotAllowedFor } from './objective';
+import { clipPoints } from './clips';
 import { ReelRecorder } from './reel';
 import { packReel, unpackReel } from '../net/codec';
 import unlocks from '../config/unlocks.json';
@@ -267,25 +268,29 @@ function roundAll(o: object): Record<string, number> {
 // ───────────────────────────── director: elevator/bell repeats (wave-1 open issue) ─────────────────────────────
 
 describe('director: the elevator/bell shot trigger does not repeat for a loiterer', () => {
+  // Counts the director's SHOT triggers (Director.shotTriggers). The elevator also moves as an ambient scare
+  // (director.json scares.kinds.elevator_move in build_up/relax), which this rule does not limit: reported apart.
   const run = (camcorder: boolean) => {
     const s = mk({ seed: 3, players: 1, flags: { monsterDisabled: true } });
     const t = forceShot(s, 'elevator_moving');
     s.players.get('p1')!.pos = { x: 5, y: 0, z: 6.25 };
     const bot = new ScriptBot([{ set: { lookAt: t.pos!, camcorder } }, { wait: 999 }]);
     const { log: L } = runRound(s, { p1: bot }, { maxSeconds: 330, onTick: (q) => { if (camcorder) { q.objective.state.shot.done = false; q.players.get('p1')!.camBattery = 1; } } });
-    return L.filter((e) => e.ev.e === 'scare' && e.ev.kind === 'elevator_move').map((e) => e.t);
+    const moves = L.filter((e) => e.ev.e === 'scare' && e.ev.kind === 'elevator_move').map((e) => e.t);
+    return { triggers: s.debug().director.shotTriggers, moves };
   };
   it(`standing near it without filming: exactly minTriggers (${DIRECTOR.shotTriggers.minTriggers}) in 310 s; filming (shot kept open, battery kept full): repeats up to maxTriggers (${DIRECTOR.shotTriggers.maxTriggers}); planted repeatNeedsCamcorder=false: the loiterer gets more`, () => {
     const loiter = run(false), film = run(true);
     const S = DIRECTOR.shotTriggers as { repeatNeedsCamcorder: boolean };
     const keep = S.repeatNeedsCamcorder;
     S.repeatNeedsCamcorder = false;
-    let planted: number[];
+    let planted: ReturnType<typeof run>;
     try { planted = run(false); } finally { S.repeatNeedsCamcorder = keep; }
-    log(`elevator triggers: loiterer ${loiter.length} (${loiter.map((x) => x.toFixed(0)).join(',')}), filmer ${film.length}, planted loiterer ${planted.length}`);
-    expect(loiter.length).toBe(DIRECTOR.shotTriggers.minTriggers);
-    expect(film.length).toBe(DIRECTOR.shotTriggers.maxTriggers);
-    expect(planted.length).toBeGreaterThan(DIRECTOR.shotTriggers.minTriggers);
+    const fmt = (r: ReturnType<typeof run>) => `${r.triggers} triggers (elevator moves at ${r.moves.map((x) => x.toFixed(0)).join(',')} s, ambient scares included)`;
+    log(`elevator shot triggers: loiterer ${fmt(loiter)}, filmer ${fmt(film)}, planted loiterer ${fmt(planted)}`);
+    expect(loiter.triggers).toBe(DIRECTOR.shotTriggers.minTriggers);
+    expect(film.triggers).toBe(DIRECTOR.shotTriggers.maxTriggers);
+    expect(planted.triggers).toBeGreaterThan(DIRECTOR.shotTriggers.minTriggers);
   });
 });
 
@@ -393,7 +398,7 @@ describe('determinism (same seed + same intents -> the same event log)', () => {
       log(`${m}: log ${a.length} chars, identical ${a === b}, other seed differs ${a !== c}`);
       expect(a).toBe(b);
       expect(a).not.toBe(c);
-    });
+    }, 180_000); // three full rounds
   }
   it('hunt mode (clerk, scripted hunter with abilities): identical', () => {
     const a = run('clerk', 33, true), b = run('clerk', 33, true);
@@ -488,6 +493,71 @@ describe('M6 finale (checkout)', () => {
 
 // ───────────────────────────── objective variety ─────────────────────────────
 
+describe('wave 3: the finale asks for no shot (DECISIONS 16); every clip in the result carries its points', () => {
+  it('finale: no shot in the state (hasShot false, HUD key obj.shot.none with none = true), filming the monster up close moves nothing, no shot points; the true ending completes; every other floor still has its shot; planted finale pool with a shot: a shot is asked again', () => {
+    const rows: string[] = [];
+    for (const monster of MONSTERS) {
+      const s = mk({ seed: 3, players: 1, floor: 'finale', monster, fixture: { exit: 'checkout' }, flags: { noCatch: true, directorDisabled: true, monsterDisabled: true } });
+      expect(hasShot(s.objective.state)).toBe(false);
+      expect(s.objective.target.kind).toBe('none');
+      const txt = objectiveText(s.objective.state, monster);
+      expect(txt.shot.none).toBe(true);
+      expect(txt.shot.key).toBe('obj.shot.none');
+      expect(typeof (strings as Record<string, string>)[txt.shot.key]).toBe('string');
+      // film the (standing) monster from 2 m for 10 s of play: clips are recorded, the shot never progresses
+      skipArrival(s);
+      const m = s.monsters[0];
+      s.players.get('p1')!.pos = s.nav.nearestWalkable({ x: m.pos.x + 2, y: 0, z: m.pos.z });
+      const film = new ScriptBot([{ set: { camcorder: true, lookAt: { ...m.pos, y: 1.3 } } }, { wait: 10 }]);
+      let maxProg = 0;
+      runRound(s, { p1: film }, { maxSeconds: 10, onTick: (q) => { maxProg = Math.max(maxProg, q.objective.state.shot.progress); } });
+      s.test.end(); s.step(dt);
+      const r = s.result!;
+      rows.push(`${monster}: shot ${s.objective.state.shot.kind}+${JSON.stringify(s.objective.state.shot.params)} progress max ${maxProg}, done ${r.shotDone}, outcome ${r.outcome}, shot points ${s.points.p1.shotTeam + s.points.p1.shotOwn}, clips ${r.clips.length}`);
+      expect(r.clips.length).toBeGreaterThan(0);
+      expect(maxProg).toBe(0);
+      expect(r.shotDone).toBe(false);
+      expect(s.points.p1.shotTeam + s.points.p1.shotOwn).toBe(0);
+    }
+    // the true ending itself still completes (monster off)
+    const fin = mk({ seed: 4, players: 1, floor: 'finale', fixture: { exit: 'checkout' }, flags: { monsterDisabled: true } });
+    runRound(fin, { p1: new FuseBot() });
+    expect(fin.result!.outcome).toBe('finale_complete');
+    // the other floors keep a shot
+    const others = FLOORS.filter((f) => f !== 'finale').map((f) => [f, floorHasShot(f), hasShot(mk({ seed: 5, floor: f, flags: { monsterDisabled: true } }).objective.state)] as const);
+    // planted: the finale pool with a shot kind again -> a shot is asked for (the check can fail)
+    const pool = FLOOR_POOLS.finale!;
+    const keep = { ...pool.shots };
+    let planted: boolean;
+    try {
+      pool.shots.monster_close = 1;
+      planted = hasShot(mk({ seed: 3, floor: 'finale', fixture: { exit: 'checkout' }, flags: { monsterDisabled: true } }).objective.state);
+    } finally { pool.shots = keep; }
+    log(`finale without a shot:\n  ${rows.join('\n  ')}\n  true ending ${fin.result!.outcome}; other floors (floorHasShot, hasShot): ${others.map((o) => o.join(' ')).join(', ')}; planted finale pool with a shot -> hasShot ${planted}; marker param '${NO_SHOT_PARAM}'`);
+    expect(others.every((o) => o[1] && o[2])).toBe(true);
+    expect(planted).toBe(true);
+  });
+
+  it('RoundResult.clips: every clip has points = clipPoints(clip) (the debrief reads it); a player\'s clip points are the sum over their top clips', () => {
+    let n = 0, bad = 0;
+    for (const seed of [31, 32, 33]) {
+      const s = mk({ seed, players: 3, flags: { noCatch: true } });
+      const bots: Record<PlayerId, Bot> = {};
+      for (let i = 1; i <= 3; i++) bots[`p${i}`] = new RandomBot(new Rng(seed * 10 + i));
+      runRound(s, bots);
+      const r = s.result!;
+      for (const c of r.clips) { n++; if (typeof c.points !== 'number' || Math.abs(c.points - clipPoints(c)) > 1e-3) bad++; }
+      for (const pid of Object.keys(s.points)) {
+        const mine = r.clips.filter((c) => c.player === pid).reduce((a, c) => a + (c.points ?? NaN), 0);
+        expect(Math.abs(mine - s.points[pid].clips)).toBeLessThan(0.01);
+      }
+    }
+    log(`clip points: ${n} clips in 3 results, ${bad} without points = clipPoints`);
+    expect(n).toBeGreaterThan(3);
+    expect(bad).toBe(0);
+  });
+});
+
 describe('objective variety (objectives.json floors pools)', () => {
   const EXITS: ExitKind[] = ['fuses', 'keycards', 'key_generator'];
 
@@ -510,7 +580,7 @@ describe('objective variety (objectives.json floors pools)', () => {
             // an exit outside the pool only when the layout supports none of the pool's exits (the generator decides)
             const poolOk = Object.keys(pool.exits).some((k) => pool.exits[k] > 0 && exitEligible(fx.layout, k));
             if ((poolOk && !(pool.exits[o.state.exit.kind] > 0)) || !exitEligible(fx.layout, o.state.exit.kind)) { bad++; why.add(`exit ${floor}/${monster}/${ev}->${o.state.exit.kind}`); }
-            if (!(pool.shots[o.state.shot.kind] > 0) || !shotAllowedFor(o.state.shot.kind, monster)) { bad++; why.add(`shot ${floor}/${monster}->${o.state.shot.kind}`); }
+            if (floorHasShot(floor) ? !hasShot(o.state) || !(pool.shots[o.state.shot.kind] > 0) || !shotAllowedFor(o.state.shot.kind, monster) : hasShot(o.state)) { bad++; why.add(`shot ${floor}/${monster}->${o.state.shot.kind}`); }
             const txt = objectiveText(o.state, monster);
             if (typeof (strings as Record<string, string>)[txt.exit.key] !== 'string' || typeof (strings as Record<string, string>)[txt.shot.key] !== 'string') { bad++; why.add(`text ${txt.exit.key} ${txt.shot.key}`); }
           }

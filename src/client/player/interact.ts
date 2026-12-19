@@ -73,6 +73,9 @@ export interface PromptContext {
   hidden: boolean;
   /** layout.panel.kind: what the exit's target is (fuse panel, card reader, generator) */
   panelKind?: string;
+  /** a locked door gives way to this player's E (the monster player while the hotel closes: director.json
+   *  ai.monsterOpensLockedInClosing, simcore hunterUse) */
+  forceLocked?: boolean;
 }
 
 /** String key (client.prompt.*) + params for the aimed thing. */
@@ -82,7 +85,7 @@ export function promptKey(aim: Aim | null, ctx: PromptContext): { key: string; p
   switch (aim.kind) {
     case 'door': {
       const d = ctx.doors.get(aim.id);
-      if (d?.locked && !d.open) return { key: 'client.prompt.door_locked' };
+      if (d?.locked && !d.open) return { key: ctx.forceLocked ? 'client.prompt.door_force' : 'client.prompt.door_locked' };
       return { key: d?.open ? 'client.prompt.door_close' : 'client.prompt.door_open' };
     }
     case 'item': {

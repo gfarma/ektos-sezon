@@ -15,6 +15,13 @@ export const RULES = objectivesJson.rules;
 /** The camcorder frame scored by the host. The vertical FOV is the client's own camera.fovCamcorder (one value drives
  *  what the player sees and what the Sim scores); aspect/range/LOS slack are objectives.json camcorder. */
 export const CAMCORDER = { ...objectivesJson.camcorder, fovDeg: clientJson.camera.fovCamcorder };
+/** A hidden player's camcorder (objectives.json hideView): the client's overlay per hide kind (overlay coordinates), the
+ *  openings of the hiding furniture per prop kind (prop-local boxes [x0, y0, z0, x1, y1, z1]). */
+export const HIDE_VIEW = objectivesJson.hideView as unknown as {
+  openTolM: number; overlayFit: number; defaultOverlay: string;
+  overlays: Record<string, { base: 'open' | 'opaque'; rects: number[][]; ellipses?: number[][] }>;
+  props: Record<string, number[][]>;
+};
 /** Eye height of a downed survivor: the client's downed camera (client.json downed.eyeY), for filming while down. */
 export const DOWNED_EYE_Y = clientJson.downed.eyeY;
 /** Hunt mode: abilities, cooldowns, radii (src/config/hunt.json). */

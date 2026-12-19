@@ -1,11 +1,11 @@
 // Level view (render side, the only three-render file of src/level): turns a LevelLayout into batched meshes.
 // - kit.glb / props.glb / items.glb nodes (KIT_* / PROP_* / ITEM_*), material slots 'M_<id>' resolved through
 //   render/materials.ts (baked AO atlas on uv1 kept as aoMap). One THREE.BatchedMesh per (material, casts shadow,
-//   layer) holds every placement of every part with that material: one multi-draw call, and every instance is
-//   culled on its own against the camera frustum (and the shadow camera's) and beyond the distance where the
-//   scene's fog leaves less than view.cull.fogTransmittance of it. Per-instance emissive fixtures and the CAM_ONLY
-//   anomalies stay InstancedMeshes. A missing GLB or node is built from boxes of the right size, so the level is
-//   always playable.
+//   layer) holds every placement of every part with that material: one multi-draw call. Once per frame every
+//   instance is culled on its own (grid cells seen through open portals, frustum, fog distance) for the camera AND
+//   each shadow-casting light that is on; every pass of the frame draws that one set. Per-instance emissive fixtures
+//   and the CAM_ONLY anomalies stay InstancedMeshes. A missing GLB or node is built from boxes of the right size, so
+//   the level is always playable.
 // - doors are hinged leaves on the kit's ANCHOR_hinge_* (animated per instance), elevator leaves slide, the bell
 //   shakes, fixture emissives follow LightMode through render/flicker.ts (the same function as the pool lights),
 //   signs are one canvas atlas (Greek text from t()), anomalies live on the CAM_ONLY layer.
@@ -19,7 +19,7 @@ import type { DoorStateMsg, EntityId, ItemKind, ItemStateMsg, LightMode, LightSt
 import type { DoorDef, LevelLayout, LightDef, SignDef } from './layout';
 import {
   CELL, DOOR_H, DOOR_W, DOUBLE_W, ELEVATOR_W, FLOORS, PILLAR, POOL_DEPTH, POOL_WATER_Y, WALL_H, WALL_T, WINDOW_H, WINDOW_SILL, WINDOW_W,
-  edgeKey, halfWallBoxes, interactWorld, isBasinZone, lightAnchorWorld, parseColor, pillarVertices, portraitFaceWorld, propLocalBounds, propLocalColBoxes, resolveFloor, sideYaw,
+  SIDE_DIR, edgeKey, halfWallBoxes, opposite, interactWorld, isBasinZone, lightAnchorWorld, parseColor, pillarVertices, portraitFaceWorld, propLocalBounds, propLocalColBoxes, resolveFloor, sideYaw,
   type SolidBox,
 } from './catalog';
 
@@ -46,6 +46,10 @@ export interface LevelView {
   dispose(): void;
   /** draw-object counts for budgets / debug overlay */
   stats(): ViewStats;
+  /** every sign and door plaque drawn into the atlas: its text and where its measured ink landed (SignFit) */
+  debugSigns(): Array<SignFit & { id: string; text: string; style: string; w: number; h: number }>;
+  /** true: draw every instance the game shows (no instance culling) until false (tests compare the two frames) */
+  debugCullBypass(on: boolean): void;
   /** world matrix of a door's first leaf part (debug / tests) */
   debugDoorLeaf(id: EntityId): number[] | null;
   /** which scare objects are showing: portrait eyes (prop ids, wide open) and made beds (bed prop ids) (debug / tests) */
@@ -61,7 +65,11 @@ export interface LevelView {
    *  at the first update() if nobody called it; calling it after the scene (lights included) is assembled is
    *  better (the cost lands in the loading screen). */
   compile(renderer: THREE.WebGLRenderer, camera: THREE.Camera, scene?: THREE.Object3D): void;
-  /** The level's fixed ambient light (floors.json view.ambient, or the floor's own): render/lights adds it once. */
+  /** The level's ambient fill where the camera is (render/lights LightPool.setAmbient). The floor's own (floors.json
+   *  floors.<id>.ambient, else view.ambient) times the factor of the room the camera is in (ambient.rooms, by room
+   *  kind), eased over view.ambient.adaptUpS / adaptDownS as the camera moves (eye adaptation: an unlit
+   *  dark-panelled office and an unlit tiled corridor both show only the faintest silhouettes). update() moves it:
+   *  call it after update() every frame; before the first update() it is the floor's base (factor 1). */
   ambient(): { color: number; intensity: number };
   /** What a hidden player sees from a hide spot's eye: the fraction of rays in a cone (half angles in degrees) around
    *  the hide yaw that leave the hiding prop's own geometry within maxM (debug / tests; null for an unknown id). */
@@ -71,6 +79,15 @@ export interface ViewStats {
   batchedMeshes: number; instancedMeshes: number; meshes: number; drawObjects: number; materials: number; instances: number; triangles: number;
   /** current fog cull distance (m, Infinity = no fog) */
   cullDistance: number;
+  /** instance culling (once per frame: the camera + every shadow-casting light that is on): instances culled now,
+   *  instances tested per update, culling updates run, and the updates that changed any instance (each change = one
+   *  draw-list upload of its batch); cellsSeen = cells of the camera's flood (-1: outside the building) */
+  cull: {
+    culled: number; tested: number; updates: number; changedUpdates: number; changedInstances: number; cellsSeen: number;
+    /** viewers of the last update: 1 (the camera) + the shadow-casting lights that were on and in reach; cells their
+     *  floods reached; lights left out because more than 15 were on (their shadows may miss culled casters) */
+    viewers: number; lightCells: number; viewerOverflow: number;
+  };
   fallbackNodes: string[];
 }
 
@@ -98,18 +115,21 @@ const CAM_ONLY = (RENDER_MODS['../render/layers.ts'] as LayersMod | undefined)?.
 const WATER = RENDER_MODS['../render/water.ts'] as WaterMod | undefined;
 let materialsInited = false;
 
+/** A floor's ambient fill: colour, intensity, and the factor per room kind (template id, 'corridor') it is scaled by
+ *  while the camera is in a room of that kind (absent = 1). */
+interface AmbientDef { color: string; intensity: number; rooms?: Record<string, number> }
 interface ViewCfg {
   doorSwingS: number; ajarRad: number; hideAjarRad: number; hideAjarRadPerS: number; doubleDoorAngle: number;
   elevator: { openS: number; holdS: number; closeS: number; needleRad: number; needleRate: number };
   bell: { seconds: number; amp: number; hz: number; tiltRatio: number };
-  ambient: { color: string; intensity: number };
+  ambient: AmbientDef & { adaptUpS: number; adaptDownS: number; factorRange: [number, number] };
   moonGlass: { color: string; intensity: number };
   fuseGlow: { color: string; intensity: number };
   emissiveGain: number;
   signGlowGain: number;
   signs: { pxPerM: number; dpr: number; atlas: number };
   plaque: { w: number; h: number; y: number; offsetM: number };
-  cull: { fogTransmittance: number; marginM: number };
+  cull: { fogTransmittance: number; marginM: number; frustumMarginM: number; hysteresisM: number; portals: boolean; maxCellsPerInstance: number; shadowLights: boolean; lightScanUpdates: number };
   figure: { height: number; color: string; unit: number; limbs: number[][]; head: { r: number; scaleY: number; y: number; z: number } };
   eyes: { color: string; size: number; sep: number; idle: number; seconds: number; heightFrac: number; lookShiftM: number; faceOffsetM: number };
   madeBed: { color: string; overhangM: number; sheetM: number; sinkM: number; pillow: number[]; pillowGapM: number; pillowFromHeadM: number };
@@ -314,6 +334,14 @@ interface Group {
   im?: THREE.InstancedMesh;
   /** BatchedMesh instance id of each inst */
   ids?: number[];
+  /** static batches: world bounding sphere of each inst (x, y, z, r) and whether it passed the last cull (1) */
+  sph?: Float32Array;
+  inView?: Uint8Array;
+  /** static batches: grid cells of each inst (cellList[cellStart[k] .. cellStart[k+1]]); none = frustum test only */
+  cellStart?: Int32Array;
+  cellList?: Int32Array;
+  /** batches of moving parts: each inst's bounding sphere in its own frame (world one = it.m applied at each cull) */
+  lsph?: Float32Array;
 }
 interface Ref { g: Group; i: number }
 interface ElevatorRt { refs: Map<string, Ref[]>; world: THREE.Matrix4; pc: Piece; t: number; slide: Map<string, number> }
@@ -323,6 +351,10 @@ const _m2 = new THREE.Matrix4();
 const _m3 = new THREE.Matrix4();
 const _v = new THREE.Vector3();
 const _sphere = new THREE.Sphere();
+const _frustum = new THREE.Frustum();
+const _pv = new THREE.Matrix4();
+const _cp = new THREE.Vector3();
+const _fw = new THREE.Vector3();
 const ZERO = new THREE.Matrix4().makeScale(0, 0, 0);
 /** Level parts that go below y = 0 on purpose (the pool basin: nothing walks in it). */
 const BELOW_FLOOR = /^kit:KIT_pool_(basin|side):/;
@@ -342,22 +374,24 @@ function poseMatrix(pos: Vec3, yaw: number, out = new THREE.Matrix4()): THREE.Ma
   return out.makeRotationY(yaw).setPosition(pos.x, pos.y, pos.z);
 }
 
-type DrawItem = { start: number; count: number; z: number; index: number };
-/** BatchedMesh custom sort: drop instances whose nearest point is deeper than the view's cull distance (fully
- *  fogged), then sort front-to-back (opaque) or back-to-front (transparent). Runs for the camera and every shadow
- *  camera, after three's per-instance frustum culling. */
-function cullSort(this: THREE.BatchedMesh, list: DrawItem[]): void {
-  const radius = this.userData.radius as Float32Array;
-  const lim = (this.userData.cull as { dist: number }).dist;
-  let n = 0;
-  for (let i = 0; i < list.length; i++) {
-    const it = list[i];
-    if (it.z - radius[it.index] > lim) continue;
-    list[n++] = it;
+/** A floor's ambient fill: its own (floors.<id>.ambient), else the floor it extends's, else view.ambient. */
+function ambientOf(floor: string): AmbientDef {
+  const defs = FLOORS.floors as Record<string, { ambient?: AmbientDef; extends?: string } | undefined>;
+  let f: string | undefined = floor;
+  for (let guard = 0; f !== undefined && guard < 8; guard++) {
+    const d: { ambient?: AmbientDef; extends?: string } | undefined = defs[f];
+    if (d?.ambient) return d.ambient;
+    f = d?.extends;
   }
-  list.length = n;
-  if ((this.material as THREE.Material).transparent) list.sort((a, b) => b.z - a.z);
-  else list.sort((a, b) => a.z - b.z);
+  return VIEW.ambient;
+}
+
+/** Instance visibility of a batched placement: shown by the game (it.visible) and not culled (static batches).
+ *  BatchedMesh rebuilds and uploads its draw list only when an instance's visibility changes. */
+function applyVis(g: Group, k: number): void {
+  const v = g.insts[k].visible && (!g.inView || g.inView[k] === 1);
+  const id = g.ids![k];
+  if (g.bm!.getVisibleAt(id) !== v) g.bm!.setVisibleAt(id, v);
 }
 
 // ───────────────────────────── signs atlas ─────────────────────────────
@@ -368,14 +402,19 @@ const FONTS: Record<string, string> = {
   mono: "'Courier New', Courier, 'DejaVu Sans Mono', monospace",
 };
 
-interface AtlasRect { x: number; y: number; w: number; h: number }
+export interface AtlasRect { x: number; y: number; w: number; h: number }
 
 function signText(s: SignDef, params: Record<string, string | number>): string {
   if (s.textKey.startsWith('raw:')) return s.textKey.slice(4);
   return t(s.textKey, params);
 }
 
-function drawSign(ctx: CanvasRenderingContext2D, r: AtlasRect, s: { style: string; text: string; seed: number }): void {
+/** Where the lettering of one drawn sign landed (atlas px): the measured ink box of every line (accents and
+ *  diacritics included) against the panel's inner text box. fits = the ink stays inside it. */
+export interface SignFit { inkTop: number; inkBottom: number; inkLeft: number; inkRight: number; boxTop: number; boxBottom: number; boxLeft: number; boxRight: number; size: number; fits: boolean }
+
+/** Draw one sign into its atlas rect (exported for the sign probe in the browser). */
+export function drawSign(ctx: CanvasRenderingContext2D, r: AtlasRect, s: { style: string; text: string; seed: number }): SignFit {
   const st = FLOORS.signStyles[s.style] ?? FLOORS.signStyles.plaque;
   const rng = new Rng(s.seed);
   ctx.save();
@@ -418,27 +457,41 @@ function drawSign(ctx: CanvasRenderingContext2D, r: AtlasRect, s: { style: strin
     box.w -= aw;
     if (arrowLeft) box.x += aw;
   }
-  // text: largest size that fits every line
+  // text: the style's size (lines x lineGap fill the inner height), made smaller until every line's MEASURED ink
+  // (glyph bounds, so capitals with accents and diacritics too) fits the inner box; the ink box is centred. (A
+  // 'middle' baseline centres the em box, not the letters: a font whose Greek capitals sit high clipped their tops.)
   const lines = text.split('\n');
   const availW = box.w - pad * 2, availH = r.h - pad * 2;
   const lineGap = st.lineGap ?? 1.18;
   const track = (px: number): void => { (ctx as CanvasRenderingContext2D & { letterSpacing?: string }).letterSpacing = `${((st.tracking ?? 0) * px).toFixed(2)}px`; };
-  let size = availH / (lines.length * lineGap);
-  ctx.font = `${st.weight} ${size}px ${FONTS[st.font]}`;
-  track(size);
-  const widest = Math.max(1, ...lines.map((l) => ctx.measureText(l).width));
-  if (widest > availW) size *= availW / widest;
-  ctx.font = `${st.weight} ${size}px ${FONTS[st.font]}`;
-  track(size);
-  ctx.fillStyle = st.fg;
-  ctx.textBaseline = 'middle';
+  const setFont = (px: number): void => { ctx.font = `${st.weight} ${px}px ${FONTS[st.font]}`; track(px); };
   const left = st.font === 'mono' || lines.length > 3;
   ctx.textAlign = left ? 'left' : 'center';
-  const total = lines.length * size * lineGap;
-  lines.forEach((l, i) => {
-    const y = r.y + r.h / 2 - total / 2 + (i + 0.5) * size * lineGap;
-    ctx.fillText(l, left ? box.x + pad : box.x + box.w / 2, y);
-  });
+  ctx.textBaseline = 'alphabetic';
+  const REF = 100;
+  setFont(REF);
+  const ms = lines.map((l) => ctx.measureText(l));
+  const ink = ms.filter((_, i) => lines[i].trim().length > 0);
+  const asc = Math.max(0, ...ink.map((m) => m.actualBoundingBoxAscent));
+  const desc = Math.max(0, ...ink.map((m) => m.actualBoundingBoxDescent));
+  // horizontal ink of a line relative to its anchor (left- or centre-aligned), at REF
+  const inkL = Math.max(0, ...ink.map((m) => m.actualBoundingBoxLeft)), inkR = Math.max(1, ...ink.map((m) => m.actualBoundingBoxRight));
+  const inkW = left ? inkL + inkR : 2 * Math.max(inkL, inkR);
+  const inkH = (lines.length - 1) * REF * lineGap + asc + desc;
+  const size = Math.min(availH / (lines.length * lineGap), REF * availH / Math.max(1, inkH), REF * availW / Math.max(1, inkW));
+  const k = size / REF;
+  setFont(size);
+  ctx.fillStyle = st.fg;
+  const total = inkH * k;
+  const top = r.y + r.h / 2 - total / 2;
+  const ax = left ? box.x + pad + inkL * k : box.x + box.w / 2;
+  lines.forEach((l, i) => ctx.fillText(l, ax, top + asc * k + i * size * lineGap));
+  const fit: SignFit = {
+    inkTop: top, inkBottom: top + total, inkLeft: ax - inkL * k, inkRight: ax + inkR * k,
+    boxTop: r.y + pad, boxBottom: r.y + r.h - pad, boxLeft: box.x + pad, boxRight: box.x + box.w - pad, size, fits: false,
+  };
+  const eps = 0.5;
+  fit.fits = fit.inkTop >= fit.boxTop - eps && fit.inkBottom <= fit.boxBottom + eps && fit.inkLeft >= fit.boxLeft - eps && fit.inkRight <= fit.boxRight + eps;
   // fade + scratches over everything
   ctx.fillStyle = `rgba(235,225,200,${(st.age * 0.28).toFixed(3)})`;
   ctx.fillRect(r.x, r.y, r.w, r.h);
@@ -452,6 +505,7 @@ function drawSign(ctx: CanvasRenderingContext2D, r: AtlasRect, s: { style: strin
     ctx.stroke();
   }
   ctx.restore();
+  return fit;
 }
 
 interface SignJob { key: string; style: string; text: string; wPx: number; hPx: number; seed: number }
@@ -476,8 +530,8 @@ function packAtlas(jobs: SignJob[], size: number): Map<string, AtlasRect> | null
 // ───────────────────────────── build ─────────────────────────────
 
 /**
- * The view adds no light: the fixed ambient is LevelView.ambient() (render/lights.ts LightPool.setAmbient adds it
- * once per round). ctx.ambient is accepted for old callers and ignored.
+ * The view adds no light: the ambient fill is LevelView.ambient() (render/lights.ts LightPool.setAmbient), which
+ * follows the camera's room after every update(). ctx.ambient is accepted for old callers and ignored.
  */
 export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE.WebGLRenderer; quality: QualityPreset; onProgress?(f: number): void; ambient?: boolean }): Promise<LevelView> {
   const q = ctx.quality;
@@ -602,7 +656,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     const it = r.g.insts[r.i];
     if (it.visible === v) return;
     it.visible = v;
-    if (r.g.bm) r.g.bm.setVisibleAt(r.g.ids![r.i], v);
+    if (r.g.bm) applyVis(r.g, r.i);
     else if (r.g.im) { r.g.im.setMatrixAt(r.i, v ? it.m : ZERO); r.g.im.instanceMatrix.needsUpdate = true; }
   };
   /** Place every part of a piece; animated children get their own refs. */
@@ -684,7 +738,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   progress(0.86);
 
   // ── doors ──
-  interface DoorRt { def: DoorDef; leaves: Array<{ refs: Ref[]; base: THREE.Matrix4; sign: number }>; angle: number; target: number; locked: boolean; proxy: THREE.Object3D }
+  interface DoorRt { def: DoorDef; leaves: Array<{ refs: Ref[]; base: THREE.Matrix4; sign: number }>; angle: number; target: number; locked: boolean; proxy: THREE.Object3D; glazed: boolean }
   const doors = new Map<EntityId, DoorRt>();
   const plaqueJobs: Array<{ door: DoorDef; base: THREE.Matrix4; leafW: number; leafT: number }> = [];
   for (const d of layout.doors) {
@@ -702,7 +756,9 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       return null;
     };
     const sides: Array<'L' | 'R'> = d.kind === 'double' ? ['L', 'R'] : [d.hinge === 'right' ? 'R' : 'L'];
-    const rt: DoorRt = { def: d, leaves: [], angle: d.openAtStart ? 1 : 0, target: d.openAtStart ? 1 : 0, locked: d.lockedAtStart, proxy: new THREE.Object3D() };
+    // a leaf with glass (a fire door's vision panel) does not hide what is behind it: the cell flood passes it shut
+    const glazed = leafPc.parts.some((p) => p.slot === 'M_glass');
+    const rt: DoorRt = { def: d, leaves: [], angle: d.openAtStart ? 1 : 0, target: d.openAtStart ? 1 : 0, locked: d.lockedAtStart, proxy: new THREE.Object3D(), glazed };
     for (const sd of sides) {
       const w = tag === 'double' ? DOUBLE_W : DOOR_W;
       const anchor = findAnchor(sd) ?? (sd === 'L' ? new THREE.Matrix4().makeTranslation(-w / 2 + 0.02, 0, 0) : new THREE.Matrix4().makeRotationY(Math.PI).setPosition(w / 2 - 0.02, 0, 0));
@@ -985,7 +1041,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   const canvas = document.createElement('canvas');
   canvas.width = atlasSize; canvas.height = atlasSize;
   const c2d = canvas.getContext('2d')!;
-  for (const j of jobs) drawSign(c2d, rects.get(j.key)!, j);
+  const signFits = new Map<string, SignFit & { text: string; style: string; w: number; h: number }>();
+  for (const j of jobs) { const rr = rects.get(j.key)!; signFits.set(j.key, { ...drawSign(c2d, rr, j), text: j.text, style: j.style, w: rr.w, h: rr.h }); }
   const atlas = new THREE.CanvasTexture(canvas);
   atlas.colorSpace = THREE.SRGBColorSpace;
   atlas.anisotropy = Math.min(ctx.renderer.capabilities.getMaxAnisotropy(), Math.max(1, q.anisotropy));
@@ -1066,7 +1123,28 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   // ── assemble scene graph ──
   const root = new THREE.Group();
   root.name = `level:${layout.floor}:${layout.seed}`;
-  const ambientDef = (FLOORS.floors[layout.floor]?.ambient ?? VIEW.ambient) as { color: string; intensity: number };
+  const ambientDef = ambientOf(layout.floor);
+  const ambientColor = parseColor(ambientDef.color);
+  // the factor of every room (by its kind), looked up by the camera's cell
+  const [fLo, fHi] = VIEW.ambient.factorRange;
+  const roomAmb = new Float32Array(layout.rooms.length + 1).fill(1);
+  const roomIdx = new Map<string, number>();
+  layout.rooms.forEach((rm, i) => {
+    roomIdx.set(rm.id, i);
+    const f = ambientDef.rooms?.[rm.kind];
+    roomAmb[i] = typeof f === 'number' && f > 0 ? Math.min(fHi, Math.max(fLo, f)) : 1;
+  });
+  const cellRoomIdx = new Int32Array(layout.w * layout.h).fill(-1);
+  layout.cells.forEach((c, i) => { if (c.room) cellRoomIdx[i] = roomIdx.get(c.room) ?? -1; });
+  const ambFactorAt = (x: number, z: number): number => {
+    const cx = Math.floor(x / CELL), cz = Math.floor(z / CELL);
+    if (cx < 0 || cz < 0 || cx >= layout.w || cz >= layout.h) return -1;
+    const ri = cellRoomIdx[cz * layout.w + cx];
+    return ri >= 0 ? roomAmb[ri] : -1;
+  };
+  // the floor's own fill until update() moves it (a caller that reads ambient() once per round gets the base, as
+  // before eye adaptation)
+  let ambNow = 1;
   const cull = { dist: Infinity };
   // Own shadow-depth material per caster mesh: three copies each caster's map onto the depth material it uses, and
   // a SHARED one is re-programmed whenever casters of different kinds alternate, so its program variant would depend
@@ -1075,6 +1153,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   const depthMatFor = (): THREE.MeshDepthMaterial => { const m = new THREE.MeshDepthMaterial(); depthMats.push(m); return m; };
   const bms: THREE.BatchedMesh[] = [];
   const ims: THREE.InstancedMesh[] = [];
+  const cullGroups: Group[] = [];
   for (const g of [...groups.values()].sort((p, q2) => (p.key < q2.key ? -1 : 1))) {
     if (g.batched) {
       let verts = 0;
@@ -1082,26 +1161,44 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       const bm = new THREE.BatchedMesh(g.insts.length, verts, 0, g.mat);
       bm.name = `${(g.mat as THREE.MeshStandardMaterial).name || g.mat.type}|${g.cast ? 'cast' : 'nocast'}|L${g.layer}`;
       const gid = new Map<string, number>();
-      const radiusOfGeo = new Map<number, number>();
-      for (const [k, geo] of [...g.parts.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-        const id = bm.addGeometry(geo);
-        gid.set(k, id);
-        radiusOfGeo.set(id, bm.getBoundingSphereAt(id, _sphere)!.radius);
-      }
-      const radius = new Float32Array(g.insts.length);
-      g.ids = g.insts.map((it) => {
+      for (const [k, geo] of [...g.parts.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) gid.set(k, bm.addGeometry(geo));
+      // static batches are culled per instance once per frame (updateInstanceCull); three's own per-object culling
+      // and sorting rebuild and re-upload the draw list for every pass (camera + each shadow map), every frame
+      // (moving parts too: their bounding spheres are re-placed from their current matrices at each cull)
+      const sph = new Float32Array(g.insts.length * 4);
+      const lsph = g.dynamic ? new Float32Array(g.insts.length * 4) : undefined;
+      g.ids = g.insts.map((it, k) => {
         const geoId = gid.get(it.part)!;
         const id = bm.addInstance(geoId);
         bm.setMatrixAt(id, it.m);
         if (!it.visible) bm.setVisibleAt(id, false);
-        radius[id] = radiusOfGeo.get(geoId)!;
+        const gs = bm.getBoundingSphereAt(geoId, _sphere)!;
+        if (lsph) lsph.set([gs.center.x, gs.center.y, gs.center.z, gs.radius], k * 4);
+        gs.applyMatrix4(it.m);
+        sph.set([gs.center.x, gs.center.y, gs.center.z, gs.radius], k * 4);
         return id;
       });
-      bm.userData.radius = radius;
-      bm.userData.cull = cull;
-      bm.perObjectFrustumCulled = true;
-      bm.sortObjects = true;
-      bm.setCustomSort(cullSort as unknown as Parameters<THREE.BatchedMesh['setCustomSort']>[0]);
+      g.lsph = lsph;
+      if (sph) {
+        g.sph = sph;
+        g.inView = new Uint8Array(g.insts.length).fill(1);
+        // grid cells each instance's bounding sphere overlaps (its box in x/z), for the cell visibility test
+        const lists: number[][] = [];
+        for (let k = 0; k < g.insts.length; k++) {
+          const x = sph[k * 4], z = sph[k * 4 + 2], r = sph[k * 4 + 3];
+          const c0 = Math.max(0, Math.floor((x - r) / CELL)), c1 = Math.min(layout.w - 1, Math.floor((x + r) / CELL));
+          const r0 = Math.max(0, Math.floor((z - r) / CELL)), r1 = Math.min(layout.h - 1, Math.floor((z + r) / CELL));
+          const l: number[] = [];
+          if ((c1 - c0 + 1) * (r1 - r0 + 1) <= VIEW.cull.maxCellsPerInstance) for (let cz = r0; cz <= r1; cz++) for (let cx = c0; cx <= c1; cx++) l.push(cz * layout.w + cx);
+          lists.push(l);
+        }
+        g.cellStart = new Int32Array(g.insts.length + 1);
+        lists.forEach((l, k) => { g.cellStart![k + 1] = g.cellStart![k] + l.length; });
+        g.cellList = Int32Array.from(lists.flat());
+        cullGroups.push(g);
+      }
+      bm.perObjectFrustumCulled = false;
+      bm.sortObjects = false;
       bm.castShadow = g.cast;
       if (g.cast) bm.customDepthMaterial = depthMatFor();
       bm.receiveShadow = true;
@@ -1167,7 +1264,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     inter.push({ id: rt.def.id, kind: 'door', pos: { x: rt.def.pos.x, y: 1.0, z: rt.def.pos.z }, radius: rt.def.kind === 'double' ? 0.95 : 0.6, object: rt.proxy });
   }
   inter.push({ id: layout.exit.id, kind: 'exit', pos: { ...layout.exit.pos, y: 1.0 }, radius: 0.6, object: doors.get(layout.exit.doorId)?.proxy ?? mkProxy(layout.exit.id, layout.exit.pos) });
-  inter.push({ id: layout.panel.id, kind: 'panel', pos: layout.panel.pos, radius: 0.45, object: mkProxy(layout.panel.id, layout.panel.pos) });
+  // a panel that IS a prop (the finale's bell: floors.json panel.useProp) is used through that prop's own interactable
+  if (!layout.props.some((p) => p.id === layout.panel.id)) inter.push({ id: layout.panel.id, kind: 'panel', pos: layout.panel.pos, radius: 0.45, object: mkProxy(layout.panel.id, layout.panel.pos) });
   const propById = new Map(layout.props.map((p) => [p.id, p]));
   for (const h of layout.hideSpots) {
     const prop = propById.get(h.propId);
@@ -1220,6 +1318,241 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     else cull.dist = (fog as THREE.Fog).far + VIEW.cull.marginM;
   };
 
+  // ── the viewers of a frame: the camera, and every shadow-casting light that is on. Every pass of the frame draws ONE
+  //    culled set (see updateInstanceCull), so a light's shadow map has only what that set holds: a teammate's
+  //    flashlight (High: quality.remoteShadows) needs the walls and props between it and what the camera sees, or its
+  //    beam shines through them. Each viewer floods its own cells (one bit each) through see-through edges (open,
+  //    arch, window, a doorway whose door is not shut or has glass) whose opening is inside its frustum and its reach,
+  //    and an instance is kept when some viewer has one of its cells and its sphere inside that viewer's frustum.
+  //    Outside cells (void: the courtyard, around the building) pass the flood on, so a window across a courtyard
+  //    still shows the rooms behind it.
+  const doorAtEdge = new Map<string, DoorRt>();
+  for (const rt of doors.values()) {
+    const d = rt.def;
+    const [dx, dz] = SIDE_DIR[d.side];
+    doorAtEdge.set(edgeKey(d.cx, d.cz, d.side), rt);
+    doorAtEdge.set(edgeKey(d.cx + dx, d.cz + dz, opposite(d.side)), rt);
+  }
+  const LW = layout.w, LH = layout.h;
+  /** one viewer: frustum (null: every direction, a point light), position, unit direction (depth = distance along
+   *  it; radial for a point light), reach (m) and whether it flooded cells (false: no cell test for it) */
+  interface Viewer { bit: number; frustum: THREE.Frustum; hasFrustum: boolean; radial: boolean; px: number; py: number; pz: number; dx: number; dy: number; dz: number; lim: number; cells: boolean; seen: number }
+  const MAX_VIEWERS = 16;
+  const viewers: Viewer[] = Array.from({ length: MAX_VIEWERS }, (_, i) => ({
+    bit: 1 << i, frustum: new THREE.Frustum(), hasFrustum: true, radial: false, px: 0, py: 0, pz: 0, dx: 0, dy: 0, dz: -1, lim: Infinity, cells: false, seen: 0,
+  }));
+  let nViewers = 0;
+  const cellBits = new Uint16Array(LW * LH);
+  const flood: number[] = [];
+  const passable = (cx: number, cz: number, side: 0 | 1 | 2 | 3): boolean => {
+    const c = layout.cells[cz * LW + cx];
+    if (c.zone === 'void') return true;
+    const k = c.edges[side];
+    if (k === 'open' || k === 'arch' || k === 'window') return true;
+    if (k === 'doorway' || k === 'exit') { const rt = doorAtEdge.get(edgeKey(cx, cz, side)); return !rt || rt.glazed || rt.angle > 1e-3 || rt.target > 0; }
+    return false;
+  };
+  /** the box of an edge's opening (full cell width, floor to ceiling) intersects the viewer's frustum grown by m and
+   *  lies within its reach */
+  const portalInView = (v: Viewer, cx: number, cz: number, side: 0 | 1 | 2 | 3, m: number, lim: number): boolean => {
+    const x0 = (cx + (side === 1 ? 1 : 0)) * CELL, x1 = (cx + (side === 3 ? 0 : 1)) * CELL;
+    const z0 = (cz + (side === 2 ? 1 : 0)) * CELL, z1 = (cz + (side === 0 ? 0 : 1)) * CELL;
+    if (v.hasFrustum) {
+      for (const p of v.frustum.planes) {
+        const n = p.normal;
+        const px = n.x >= 0 ? x1 : x0, py = n.y >= 0 ? WALL_H : 0, pz = n.z >= 0 ? z1 : z0;
+        if (n.x * px + n.y * py + n.z * pz + p.constant < -m) return false;
+      }
+    }
+    if (v.radial) {
+      // nearest point of the box
+      const ex = Math.max(x0 - v.px, 0, v.px - x1), ey = Math.max(-v.py, 0, v.py - WALL_H), ez = Math.max(z0 - v.pz, 0, v.pz - z1);
+      return ex * ex + ey * ey + ez * ez <= lim * lim;
+    }
+    // nearest corner along the view direction
+    const fx = v.dx >= 0 ? x0 : x1, fz = v.dz >= 0 ? z0 : z1, fy = v.dy >= 0 ? 0 : WALL_H;
+    return (fx - v.px) * v.dx + (fy - v.py) * v.dy + (fz - v.pz) * v.dz <= lim;
+  };
+  /** Flood the cells a viewer sees this frame (its bit in cellBits); false when it is not in a building cell. */
+  const floodCells = (v: Viewer, m: number, lim: number): boolean => {
+    const cx = Math.floor(v.px / CELL), cz = Math.floor(v.pz / CELL);
+    if (cx < 0 || cz < 0 || cx >= LW || cz >= LH || layout.cells[cz * LW + cx].zone === 'void') return false;
+    const bit = v.bit;
+    flood.length = 0;
+    const i0 = cz * LW + cx;
+    cellBits[i0] |= bit;
+    flood.push(i0);
+    for (let q = 0; q < flood.length; q++) {
+      const i = flood[q];
+      const x = i % LW, z = (i - x) / LW;
+      for (let s4 = 0; s4 < 4; s4++) {
+        const side = s4 as 0 | 1 | 2 | 3;
+        const nx = x + SIDE_DIR[side][0], nz = z + SIDE_DIR[side][1];
+        if (nx < 0 || nz < 0 || nx >= LW || nz >= LH) continue;
+        const j = nz * LW + nx;
+        if (cellBits[j] & bit) continue;
+        if (!passable(x, z, side) || !passable(nx, nz, opposite(side))) continue;
+        if (!portalInView(v, x, z, side, m, lim)) continue;
+        cellBits[j] |= bit;
+        flood.push(j);
+      }
+    }
+    v.seen = flood.length;
+    return true;
+  };
+
+  // shadow-casting lights of the scene the view is in (found by a scan: the LightPool is built after the view; lights
+  // are never added mid-round, see render/lights.ts, but the scan repeats every cull.lightScanUpdates updates)
+  type ShadowLight = THREE.SpotLight | THREE.PointLight | THREE.DirectionalLight;
+  const sceneLights: ShadowLight[] = [];
+  let lightScene: THREE.Object3D | null = null, lightSceneN = -1, lightScanAge = Infinity;
+  const scanLights = (scene: THREE.Object3D): void => {
+    lightScanAge++;
+    if (scene === lightScene && scene.children.length === lightSceneN && lightScanAge < VIEW.cull.lightScanUpdates) return;
+    lightScene = scene;
+    lightSceneN = scene.children.length;
+    lightScanAge = 0;
+    sceneLights.length = 0;
+    scene.traverse((o) => {
+      const l = o as ShadowLight;
+      if (((l as THREE.SpotLight).isSpotLight || (l as THREE.PointLight).isPointLight || (l as THREE.DirectionalLight).isDirectionalLight) && l.shadow) sceneLights.push(l);
+    });
+  };
+  /** The frame's viewers: [0] the camera (cull.dist reach), then each light that casts a shadow this frame (on, in
+   *  the scene, castShadow) and can reach what the camera may see. */
+  const setViewers = (scene: THREE.Object3D | null): void => {
+    const c = viewers[0];
+    c.frustum.copy(_frustum);
+    c.hasFrustum = true;
+    c.radial = false;
+    c.px = _cp.x; c.py = _cp.y; c.pz = _cp.z;
+    c.dx = _fw.x; c.dy = _fw.y; c.dz = _fw.z;
+    c.lim = cull.dist;
+    nViewers = 1;
+    if (!scene || !VIEW.cull.shadowLights) return;
+    scanLights(scene);
+    for (const l of sceneLights) {
+      if (!l.castShadow || !l.visible || !(l.intensity > 0) || !l.shadow || l.parent === null) continue;
+      if (nViewers >= MAX_VIEWERS) { cullStats.viewerOverflow++; continue; }
+      const v = viewers[nViewers];
+      l.updateWorldMatrix(true, false);
+      _v.setFromMatrixPosition(l.matrixWorld);
+      const reach = (l as THREE.SpotLight | THREE.PointLight).distance > 0 ? (l as THREE.SpotLight).distance : Infinity;
+      // a light farther from the camera than its reach + the camera's cannot light anything the camera sees
+      if (Number.isFinite(reach) && Number.isFinite(cull.dist) && _v.distanceTo(_cp) > reach + cull.dist + VIEW.cull.marginM) continue;
+      v.px = _v.x; v.py = _v.y; v.pz = _v.z;
+      if ((l as THREE.PointLight).isPointLight) {
+        v.hasFrustum = false;
+        v.radial = true;
+      } else {
+        const tl = l as THREE.SpotLight | THREE.DirectionalLight;
+        tl.target.updateWorldMatrix(true, false);
+        // the same frustum the shadow pass will use (three calls updateMatrices again when it renders the map)
+        tl.shadow.updateMatrices(tl as THREE.SpotLight);
+        v.frustum.copy(tl.shadow.getFrustum());
+        v.hasFrustum = true;
+        v.radial = false;
+        const cam = tl.shadow.camera;
+        cam.getWorldDirection(_v);
+        v.dx = _v.x; v.dy = _v.y; v.dz = _v.z;
+      }
+      v.lim = reach;
+      nViewers++;
+    }
+  };
+
+  /** Static instances are hidden when no viewer of the frame (the camera, each shadow-casting light that is on) has
+   *  one of their grid cells (VIEW.cull.portals) and their bounding sphere inside its frustum grown by
+   *  VIEW.cull.frustumMarginM and within its reach (the camera's: the fog cull distance); an instance hidden comes
+   *  back inside the plain margin and goes only past margin + hysteresisM. Every pass of the frame (camera, shadow
+   *  maps) draws this one list, re-sent to the GPU only when it changes: three's per-object culling + sorting rebuilt
+   *  and uploaded it for every pass, every frame. */
+  const cullStats = { culled: 0, tested: 0, updates: 0, changedUpdates: 0, changedInstances: 0, cellsSeen: 0, viewers: 0, lightCells: 0, viewerOverflow: 0 };
+  let cullBypass = false;
+  const updateInstanceCull = (camera: THREE.Camera, scene: THREE.Object3D | null): void => {
+    if (cullBypass) return;
+    camera.updateWorldMatrix(true, false);
+    _frustum.setFromProjectionMatrix(_pv.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+    camera.getWorldPosition(_cp);
+    camera.getWorldDirection(_fw);
+    const mIn = VIEW.cull.frustumMarginM, hy = VIEW.cull.hysteresisM;
+    setViewers(scene);
+    cellBits.fill(0);
+    let lightCells = 0;
+    for (let vi = 0; vi < nViewers; vi++) {
+      const v = viewers[vi];
+      v.cells = VIEW.cull.portals && floodCells(v, mIn, v.lim + hy);
+      if (vi > 0 && v.cells) lightCells += v.seen;
+    }
+    cullStats.cellsSeen = viewers[0].cells ? viewers[0].seen : -1;
+    cullStats.viewers = nViewers;
+    cullStats.lightCells = lightCells;
+    // viewers that flooded no cells pass every instance's cell test
+    let anyCells = 0;
+    for (let vi = 0; vi < nViewers; vi++) if (!viewers[vi].cells) anyCells |= viewers[vi].bit;
+    let changed = 0, culled = 0, tested = 0;
+    for (const g of cullGroups) {
+      const s = g.sph!, iv = g.inView!, cs = g.cellStart!, cl = g.cellList!, ls = g.lsph;
+      for (let k = 0; k < iv.length; k++) {
+        if (ls) {
+          // a moving part: its sphere where its matrix puts it now
+          const e = g.insts[k].m.elements;
+          const lx = ls[k * 4], ly = ls[k * 4 + 1], lz = ls[k * 4 + 2];
+          s[k * 4] = e[0] * lx + e[4] * ly + e[8] * lz + e[12];
+          s[k * 4 + 1] = e[1] * lx + e[5] * ly + e[9] * lz + e[13];
+          s[k * 4 + 2] = e[2] * lx + e[6] * ly + e[10] * lz + e[14];
+          s[k * 4 + 3] = ls[k * 4 + 3] * Math.sqrt(Math.max(e[0] * e[0] + e[1] * e[1] + e[2] * e[2], e[4] * e[4] + e[5] * e[5] + e[6] * e[6], e[8] * e[8] + e[9] * e[9] + e[10] * e[10]));
+        }
+        const x = s[k * 4], y = s[k * 4 + 1], z = s[k * 4 + 2], r = s[k * 4 + 3];
+        const was = iv[k] === 1;
+        // which viewers have one of its cells (every viewer: no cell list, e.g. too many cells)
+        let bits = 0xffff;
+        if (ls) {
+          const c0 = Math.max(0, Math.floor((x - r) / CELL)), c1 = Math.min(LW - 1, Math.floor((x + r) / CELL));
+          const r0 = Math.max(0, Math.floor((z - r) / CELL)), r1 = Math.min(LH - 1, Math.floor((z + r) / CELL));
+          if ((c1 - c0 + 1) * (r1 - r0 + 1) <= VIEW.cull.maxCellsPerInstance && c1 >= c0 && r1 >= r0) {
+            bits = anyCells;
+            for (let cz = r0; cz <= r1; cz++) for (let cx = c0; cx <= c1; cx++) bits |= cellBits[cz * LW + cx];
+          }
+        } else if (cs[k + 1] > cs[k]) {
+          bits = anyCells;
+          for (let c = cs[k]; c < cs[k + 1]; c++) bits |= cellBits[cl[c]];
+        }
+        const m = r + (was ? mIn + hy : mIn);
+        let inside = false;
+        for (let vi = 0; vi < nViewers && !inside; vi++) {
+          const v = viewers[vi];
+          if (!(bits & v.bit)) continue;
+          const reach = v.lim + (was ? hy : 0);
+          if (v.radial) {
+            const ddx = x - v.px, ddy = y - v.py, ddz = z - v.pz, rr = reach + r;
+            if (ddx * ddx + ddy * ddy + ddz * ddz > rr * rr) continue;
+          } else if ((x - v.px) * v.dx + (y - v.py) * v.dy + (z - v.pz) * v.dz - r > reach) continue;
+          inside = true;
+          if (v.hasFrustum) {
+            const P = v.frustum.planes;
+            for (let p = 0; p < 6; p++) {
+              const n = P[p].normal;
+              if (n.x * x + n.y * y + n.z * z + P[p].constant < -m) { inside = false; break; }
+            }
+          }
+        }
+        tested++;
+        if (!inside) culled++;
+        if (inside !== was) { iv[k] = inside ? 1 : 0; applyVis(g, k); changed++; }
+      }
+    }
+    cullStats.updates++;
+    cullStats.tested = tested;
+    cullStats.culled = culled;
+    if (changed) { cullStats.changedUpdates++; cullStats.changedInstances += changed; }
+  };
+  /** Draw every instance the game shows (compile frame), or go back to the culled set. */
+  const setCullBypass = (on: boolean): void => {
+    cullBypass = on;
+    for (const g of cullGroups) { if (on) g.inView!.fill(1); for (let k = 0; k < g.insts.length; k++) applyVis(g, k); }
+  };
+
   let compiled = false;
   const view: LevelView = {
     root,
@@ -1227,11 +1560,22 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       lastTime = time;
       if (waters.length) WATER!.setWaterTime(time);
       updateCull();
+      // the scene (graph) the view is in: its shadow-casting lights are viewers of the cull
+      let top: THREE.Object3D = root;
+      while (top.parent) top = top.parent;
+      updateInstanceCull(camera, top === root ? null : top);
+      // eye adaptation: the ambient factor eases toward the camera's room's (log space; outside every room it stays)
+      camera.getWorldPosition(_v);
+      const fT = ambFactorAt(_v.x, _v.z);
+      if (fT > 0 && dt > 0) {
+        // rising (into a room that needs more fill) slowly, like eyes getting used to the dark; falling fast, so
+        // stepping out of a dark room does not flash the corridor
+        const a = Math.exp(-dt / Math.max(1e-3, fT > ambNow ? VIEW.ambient.adaptUpS : VIEW.ambient.adaptDownS));
+        ambNow = Math.exp(Math.log(ambNow) * a + Math.log(fT) * (1 - a));
+      }
       if (!compiled) {
         // nobody compiled the round's programs yet: do it now, once, in the scene the view is in
-        let sc: THREE.Object3D | null = root;
-        while (sc && !(sc as THREE.Scene).isScene) sc = sc.parent;
-        if (sc) view.compile(ctx.renderer, camera, sc);
+        if ((top as THREE.Scene).isScene) view.compile(ctx.renderer, camera, top);
         else compiled = true;
       }
       // doors
@@ -1394,7 +1738,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
           const m = o as THREE.Mesh;
           if (m.isMesh || (o as THREE.Points).isPoints || (o as THREE.Line).isLine || (o as THREE.Sprite).isSprite) { keep.push([o, o.frustumCulled]); o.frustumCulled = false; }
         });
-        for (const bm of bms) bm.perObjectFrustumCulled = false;
+        const bypassWas = cullBypass;
+        setCullBypass(true);
         const refresh = (): void => scene.traverse((o) => {
           const l = o as THREE.Light & { shadow?: THREE.LightShadow };
           if (l.isLight && l.castShadow && l.shadow) l.shadow.needsUpdate = true;
@@ -1402,7 +1747,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
         refresh();
         renderer.render(scene, camera);
         for (const [o, f] of keep) o.frustumCulled = f;
-        for (const bm of bms) bm.perObjectFrustumCulled = true;
+        setCullBypass(bypassWas); // a test's debugCullBypass(true) stays on
         cull.dist = dist;
         refresh();
       } finally {
@@ -1411,7 +1756,9 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
         camera.layers.mask = mask;
       }
     },
-    ambient() { return { color: parseColor(ambientDef.color), intensity: ambientDef.intensity }; },
+    ambient() { return { color: ambientColor, intensity: ambientDef.intensity * ambNow }; },
+    debugSigns() { return [...signFits.entries()].map(([id, f]) => ({ id, ...f })); },
+    debugCullBypass(on) { setCullBypass(on); },
     debugHideView(id, o = {}) {
       const h = layout.hideSpots.find((x) => x.id === id);
       const prop = h && propById.get(h.propId);
@@ -1483,6 +1830,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       return {
         batchedMeshes: bms.length, instancedMeshes: instanced, meshes: signMeshes.length + waters.length, drawObjects: bms.length + instanced + signMeshes.length + waters.length,
         materials: mats.size, instances, triangles: Math.round(triangles), cullDistance: cull.dist, fallbackNodes: [...new Set(fallbackNodes)].sort(),
+        cull: { ...cullStats },
       };
     },
   };

@@ -294,8 +294,20 @@
     "swayLerp": 9,
     "bobFactor": 0.6,
     "ambient": 0.02,
-    "_ambientDoc": "emissive = base colour x ambient: the hands and tools stay faintly readable in total darkness (no extra light may be added mid-round)",
-    "camcorderShowAbove": 0.02
+    "_ambientDoc": "self-light = the textured albedo x ambient (viewmodel.ts patchLift): the hands and tools stay faintly readable in total darkness (no extra light may be added mid-round)",
+    "camcorderShowAbove": 0.02,
+    "raiseEasePow": 3,
+    "_raiseDoc": "The camcorder's path from the hip to the eye follows 1 - (1 - t)^raiseEasePow over raiseS (ease-out: it leaves the hip fast and settles at the eye). The view switches to the camcorder once that eased pose passes camcorderViewAt: before, the camcorder is seen coming up.",
+    "camcorderViewAt": 0.9,
+    "bounce": {
+      "_doc": "The beam's light thrown back onto the hands and tools by what it hits (no light may be added mid-round: a shader term on their own textured albedo, viewmodel.ts patchLift). bounce = max x min(1, (refM / d)^2) x the beam's level now (flicker, battery, gear: light intensity / tuning equipment.flashlight.intensity), d = distance along the view ray to the first surface (rayM at most), eased by lerpPerS. It shines from the lit spot d ahead (never nearer than srcMinM, apparent metres: the tools are drawn scaled toward the eye) as a soft diffuse light: (n.l + wrap) / (1 + wrap), so faces toward the spot brighten and faces toward the eye stay in shade.",
+      "refM": 0.6,
+      "max": 0.35,
+      "rayM": 8,
+      "lerpPerS": 10,
+      "srcMinM": 0.75,
+      "wrap": 0.4
+    }
   },
   "slap": {
     "shakeAmp": 0.02,
@@ -336,7 +348,6 @@
   "debug": {
     "frameStatsMinSamples": 30,
     "navMaxCells": 20000,
-    "noiseRingS": 2.5,
     "fpsUpdateS": 0.5,
     "hitchMs": 33.4
   },
@@ -402,7 +413,10 @@
     "aspect": 1.7778,
     "padS": 1,
     "canvasMinW": 320,
-    "maxDpr": 2
+    "maxDpr": 2,
+    "_syncDoc": "DECISIONS 15, the group watches together: the reel starts when the host clock (session.serverTime) reaches RoundResult.reelStartAt. syncMaxWaitS caps the wait (a local deadline: a host clock that stopped or a page that lost the host still starts). A page whose debrief opens after that moment skips ahead by its lateness when it is at most syncMaxLateS; later than that (e.g. after the true ending's credits) it plays from the top.",
+    "syncMaxWaitS": 10,
+    "syncMaxLateS": 8
   },
   "wetPrints": {
     "_doc": "The Lady at the Pool's footprints arrive as GameEvent scare kind <kind> (pos already under the foot, params yaw/side): drawn on render's DecalPool (look <look>, decal kind <decal> in render.json decals), never through view.playScare.",

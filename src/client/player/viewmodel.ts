@@ -10,6 +10,53 @@ const V = CLIENT.viewmodel;
 
 function vec(a: number[]): THREE.Vector3 { return new THREE.Vector3(a[0], a[1], a[2]); }
 
+/** Program cache key of the self-light patch (every hand/tool material shares it: one program per parameter set). */
+export const VM_LIFT_KEY = 'es-vm-lift-1';
+const VM_FRAG_DECL = `
+uniform float vmAmbient;
+uniform float vmBounce;
+uniform vec3 vmSrc;
+uniform float vmWrap;
+`;
+/**
+ * Self-light, after the emissive map: a faint floor plus the beam's bounce, lit like a soft diffuse light from the
+ * lit spot ahead (vmSrc, view space). It uses the shaded albedo (diffuseColor = colour x map) and the mapped normal,
+ * so the worn texture and the form of the hands and tools survive: faces toward the spot brighten, faces toward the
+ * eye stay in shade.
+ */
+const VM_FRAG_MAIN = `
+{
+  vec3 vmL = normalize( vmSrc + vViewPosition );
+  float vmN = clamp( ( dot( normal, vmL ) + vmWrap ) / ( 1.0 + vmWrap ), 0.0, 1.0 );
+  totalEmissiveRadiance += diffuseColor.rgb * ( vmAmbient + vmBounce * vmN );
+}
+`;
+export interface LiftUniforms {
+  vmAmbient: { value: number };
+  vmBounce: { value: number };
+  vmSrc: { value: THREE.Vector3 };
+  vmWrap: { value: number };
+}
+/** The shader patch on a parsed program (exported for tests). Throws if the chunk it follows is missing. */
+export function patchLift(shader: { uniforms: Record<string, unknown>; fragmentShader: string }, u: LiftUniforms): void {
+  const at = '#include <emissivemap_fragment>';
+  if (!shader.fragmentShader.includes(at)) throw new Error('viewmodel lift: no emissivemap_fragment in the shader');
+  Object.assign(shader.uniforms, u);
+  shader.fragmentShader = shader.fragmentShader
+    .replace('#include <common>', `#include <common>${VM_FRAG_DECL}`)
+    .replace(at, `${at}${VM_FRAG_MAIN}`);
+}
+
+/** Frees a procedural stand-in (its own geometry and materials). */
+function freeTree(root: THREE.Object3D): void {
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh) return;
+    m.geometry.dispose();
+    (Array.isArray(m.material) ? m.material : [m.material]).forEach((x) => x.dispose());
+  });
+}
+
 /** Procedural stand-ins, replaced by HELD_flashlight / HELD_camcorder from held.glb when it loads. */
 function makeFlashlight(): THREE.Object3D {
   const g = new THREE.Group();
@@ -53,6 +100,16 @@ export class ViewModel {
   private ledMat: THREE.MeshStandardMaterial | null = null;
   /** something the models came with that frees itself (the first-person arms' materials) */
   private owned: { dispose(): void } | null = null;
+  /** the lifted (cloned, shader-patched) materials */
+  private lifted: THREE.MeshStandardMaterial[] = [];
+  private liftNow = -1;
+  /** shared by every lifted material's program: one write per frame lights them all */
+  readonly liftUniforms: LiftUniforms = {
+    vmAmbient: { value: V.ambient },
+    vmBounce: { value: 0 },
+    vmSrc: { value: new THREE.Vector3(0, 0, -V.bounce.srcMinM * V.scale) },
+    vmWrap: { value: V.bounce.wrap },
+  };
 
   constructor() {
     this.root.name = 'viewmodel';
@@ -74,8 +131,9 @@ export class ViewModel {
    */
   useModels(flashlight: THREE.Object3D | null, camcorder: THREE.Object3D | null, material?: (id: string) => THREE.Material | null, owned?: { dispose(): void } | null): void {
     this.owned = owned ?? null;
-    if (flashlight) { this.flash.remove(this.flashModel); this.flashModel = flashlight; this.flash.add(flashlight); }
-    if (camcorder) { this.cam.remove(this.camModel); this.camModel = camcorder; this.cam.add(camcorder); }
+    // the stand-ins it replaces were never drawn: free them
+    if (flashlight) { this.flash.remove(this.flashModel); freeTree(this.flashModel); this.flashModel = flashlight; this.flash.add(flashlight); }
+    if (camcorder) { this.cam.remove(this.camModel); freeTree(this.camModel); this.camModel = camcorder; this.cam.add(camcorder); }
     if (material) {
       this.root.traverse((o) => {
         const mesh = o as THREE.Mesh;
@@ -94,23 +152,53 @@ export class ViewModel {
     this.root.traverse((o) => { o.frustumCulled = false; o.castShadow = false; o.receiveShadow = false; });
   }
 
-  /** Faint self-light so the silhouettes read in the dark (materials are cloned: GLB materials stay untouched). */
+  /**
+   * Self-light of the hands and tools (materials are cloned: GLB materials stay untouched): a faint floor so the
+   * silhouettes read in the dark, plus the beam's bounce (setLift) — no light may be added mid-round, so the light
+   * the lit wall in front throws back onto the hands is a shader term (patchLift) on their own textured albedo,
+   * shaded by their normals, never a flat colour.
+   */
   private liftMaterials(): void {
+    this.lifted = [];
+    const u = this.liftUniforms;
     this.root.traverse((o) => {
       const mesh = o as THREE.Mesh;
       if (!mesh.isMesh || o.name === 'lens' || o.name === 'led') return;
       const list = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
       const next = list.map((m) => {
         const sm = m as THREE.MeshStandardMaterial;
-        if (!sm.isMeshStandardMaterial || sm.userData.vmLifted) return m;
+        if (!sm.isMeshStandardMaterial) return m;
+        if (sm.userData.vmLifted) { this.lifted.push(sm); return m; }
         const c = sm.clone();
-        c.emissive = c.color.clone().multiplyScalar(V.ambient);
         c.userData.vmLifted = true;
+        c.onBeforeCompile = (shader) => patchLift(shader, u);
+        c.customProgramCacheKey = () => VM_LIFT_KEY;
+        this.lifted.push(c);
         return c;
       });
       mesh.material = Array.isArray(mesh.material) ? next : next[0];
     });
+    this.liftNow = -1;
+    this.setLift(0, null);
   }
+
+  /**
+   * Self-light level = ambient + bounce (0.. viewmodel.bounce.max x the beam's level); the bounce comes from the lit
+   * spot `at` metres ahead along the view (never nearer than viewmodel.bounce.srcMinM: the tools are drawn scaled
+   * toward the eye, so a spot nearer than their apparent depth would light them from behind).
+   */
+  private setLift(bounce: number, at: number | null): void {
+    const u = this.liftUniforms;
+    u.vmBounce.value = Math.max(0, bounce);
+    u.vmSrc.value.set(0, 0, -Math.max(V.bounce.srcMinM, at ?? V.bounce.rayM) * V.scale);
+    this.liftNow = V.ambient + u.vmBounce.value;
+  }
+
+  /** The self-light in force now (tests): ambient + bounce. */
+  get lift(): number { return this.liftNow; }
+
+  /** The materials carrying the self-light patch (tests). */
+  get liftedMaterials(): readonly THREE.MeshStandardMaterial[] { return this.lifted; }
 
   private findMats(): void {
     this.liftMaterials();
@@ -130,8 +218,9 @@ export class ViewModel {
    * @param lookDelta yaw/pitch change this frame (radians) for sway
    * @param bob head-bob offsets (metres)
    */
-  update(dt: number, s: { visible: boolean; raised: boolean; flashOn: boolean; recording: boolean; lookDYaw: number; lookDPitch: number; bobX: number; bobY: number }): void {
+  update(dt: number, s: { visible: boolean; raised: boolean; flashOn: boolean; recording: boolean; lookDYaw: number; lookDPitch: number; bobX: number; bobY: number; bounce?: number; bounceAt?: number | null }): void {
     this.root.visible = s.visible;
+    this.setLift(s.bounce ?? 0, s.bounceAt ?? null);
     const target = s.raised ? 1 : 0;
     const step = dt / Math.max(1e-3, V.raiseS);
     this.raise = target > this.raise ? Math.min(target, this.raise + step) : Math.max(target, this.raise - step);
@@ -154,8 +243,9 @@ export class ViewModel {
       this.flash.position.x -= k * 0.12;
       if (this.swing >= 1) this.swing = -1;
     }
-    // camcorder
-    const k = this.raise * this.raise * (3 - 2 * this.raise);
+    // camcorder: an ease-out lift (fast off the hip, settling at the eye) reads as a quick, solid raise; lowering
+    // runs the same curve back (it drops away slowly at first, then falls)
+    const k = this.raisedPose;
     const a = vec(V.camcorderDown.pos), b = vec(V.camcorderUp.pos);
     this.cam.position.copy(a.lerp(b, k)).add(new THREE.Vector3(this.sway.x + bx * 0.5, this.sway.y + by * 0.5, 0));
     const ra = V.camcorderDown.rot, rb = V.camcorderUp.rot;
@@ -166,8 +256,15 @@ export class ViewModel {
     if (this.ledMat) this.ledMat.emissiveIntensity = s.recording ? 3 : 0;
   }
 
-  /** Fully raised (the caller switches the post chain to the camcorder view at this point). */
+  /** Time through the raise, 0..1 (linear). */
   get raisedFraction(): number { return this.raise; }
+
+  /** Where the camcorder is on its way to the eye, 0..1 (the eased curve: viewmodel.raiseEasePow); the caller switches
+   *  the post chain to the camcorder view once it passes viewmodel.camcorderViewAt. */
+  get raisedPose(): number { return 1 - Math.pow(1 - this.raise, V.raiseEasePow); }
+
+  /** The camcorder model is drawn now (on its way up or down). */
+  get camcorderShown(): boolean { return this.cam.visible && this.root.visible; }
 
   dispose(): void {
     this.root.traverse((o) => {

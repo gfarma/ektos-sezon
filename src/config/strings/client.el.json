@@ -3,6 +3,7 @@
   "client.prompt.door_open": "[{key}] Άνοιξε",
   "client.prompt.door_close": "[{key}] Κλείσε",
   "client.prompt.door_locked": "Κλειδωμένη",
+  "client.prompt.door_force": "[{key}] Σπάσε την κλειδαριά",
   "client.prompt.item": "[{key}] Πάρε: {item}",
   "client.prompt.note": "[{key}] Διάβασε το σημείωμα",
   "client.prompt.hide": "[{key}] Κρύψου",

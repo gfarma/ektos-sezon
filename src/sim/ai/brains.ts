@@ -39,18 +39,27 @@ const spawnAtMonster: SpawnFn = (c) => {
   return out;
 };
 
+/** The level's spread spawn points for several bodies (layout.shotTargets kind 'monster_spawn', farthest-point order:
+ *  the farthest walk from the players first), snapped to the walkable grid. */
+export function levelSpawnPoints(layout: LevelLayout, nav: INavGrid): Vec3[] {
+  return layout.shotTargets.filter((s) => s.kind === MONSTER_SPAWN_KIND).map((s) => nav.nearestWalkable(s.pos));
+}
+const MONSTER_SPAWN_KIND = 'monster_spawn';
+
 /**
- * Statue bodies: distinct places across the floor. Candidates are the patrol nodes (shuffled with the seed), then random
- * walkable points; each must be out of line of sight of every player spawn (at eye height), at least spawnMinPathM
- * walking from the spawn, and spawnSpacingM from the other bodies. The constraints relax (director.json
- * statue.spawnRelax, in order) only when a floor cannot hold that many bodies.
+ * Statue bodies: distinct places across the floor. Candidates are the level's spread spawn points (layout.shotTargets
+ * 'monster_spawn', far from the players), then the patrol nodes (shuffled with the seed), then random walkable points;
+ * each must be out of line of sight of every player spawn (at eye height), at least spawnMinPathM walking from the
+ * spawn, and spawnSpacingM from the other bodies. The constraints relax (director.json statue.spawnRelax, in order)
+ * only when a floor cannot hold that many bodies.
  */
 const spawnSpread: SpawnFn = (c) => {
   const h = monsterConfig(c.kind).height;
   const eyes = c.layout.spawn.players.map((p) => withY(p, TUNING.player.eyeStand));
   const sp = c.layout.spawn.players[0] ?? c.layout.spawn.monster;
-  const nodes = c.layout.patrol.map((p) => c.nav.nearestWalkable(p));
-  c.rng.shuffle(nodes);
+  const patrol = c.layout.patrol.map((p) => c.nav.nearestWalkable(p));
+  c.rng.shuffle(patrol);
+  const nodes = [...levelSpawnPoints(c.layout, c.nav), ...patrol];
   const out: Vec3[] = c.first ? [c.nav.nearestWalkable(c.first)] : [];
   const unseen = (p: Vec3) => !bodyPoints(p, h).some((q) => eyes.some((e) => c.collision.lineOfSight(e, q)));
   const levels: Array<{ spacingM: number; pathM: number; sight: boolean }> = [

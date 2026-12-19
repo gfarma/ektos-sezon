@@ -77,7 +77,7 @@ describe('LightPool assignment', () => {
     const per: Record<string, number> = {};
     for (const s of pool.assignment()) if (s.fixture) per[s.fixture] = (per[s.fixture] ?? 0) + s.intensity;
     expect(bad).toEqual([]);
-    expect(per).toEqual({ Y: 9, Z: 9 });
+    expect(per).toEqual({ Y: 9 * RCFG.lights.fixtureIntensityScale, Z: 9 * RCFG.lights.fixtureIntensityScale });
     expect(sceneLightCount(scene)).toBe(lights0);
     pool.dispose();
   });
@@ -120,7 +120,7 @@ describe('LightPool assignment', () => {
     for (let k = 0; k < 120; k++) pool.update(dt, v, 0);
     const nearest = [...list].sort((p, q) => Math.hypot(p.pos.x - v.x, p.pos.y - v.y, p.pos.z - v.z) - Math.hypot(q.pos.x - v.x, q.pos.y - v.y, q.pos.z - v.z) || (p.id < q.id ? -1 : 1)).slice(0, 5).map((f) => f.id);
     expect(pool.assignment().map((s) => s.fixture).sort()).toEqual([...nearest].sort());
-    expect(pool.assignment().every((s) => s.weight === 1 && s.intensity === 9)).toBe(true);
+    expect(pool.assignment().every((s) => s.weight === 1 && Math.abs(s.intensity - 9 * RCFG.lights.fixtureIntensityScale) < 1e-9)).toBe(true);
     pool.dispose();
   });
 });
@@ -355,6 +355,78 @@ describe('LightPool IR gate and audit', () => {
     expect(pool.ir.visible).toBe(true);
     expect(sceneLightCount(scene)).toBe(n0);
     expect(err).toHaveBeenCalledTimes(2);
+    pool.dispose();
+  });
+});
+
+describe('Flashlight gear (strong_flashlight: unlocks.json flashIntensityMult / flashRangeMult)', () => {
+  it('brighter and longer for local and remote lights; angle, cookie, shadows and the light count unchanged', () => {
+    const scene = new THREE.Scene();
+    const pool = new LightPool(scene, QUALITY.high); // volumetric cones + remote shadows: every gear target exists
+    const E = TUNING.equipment.flashlight;
+    const cam = new THREE.PerspectiveCamera();
+    scene.add(cam);
+    pool.attachToCamera(cam);
+    const lights = [pool.local, pool.remote(0), pool.remote(1), pool.remote(2)];
+    const base = [E.intensity, E.remoteIntensity, E.remoteIntensity, E.remoteIntensity];
+    const before = lights.map((f) => ({ angle: f.light.angle, map: f.light.map, cast: f.light.castShadow, len: f.cone!.material.uniforms.uLength.value as number }));
+    const n0 = sceneLightCount(scene);
+    const v = new THREE.Vector3();
+    const run = (): void => { for (const f of lights) f.setOn(true); pool.update(0.016, v, 1); };
+    run();
+    lights.forEach((f, i) => {
+      expect(f.gear).toEqual({ intensityMult: 1, rangeMult: 1 });
+      expect(f.light.intensity).toBeCloseTo(base[i], 6);
+      expect(f.light.distance).toBe(E.distance);
+    });
+    const coneScale0 = pool.local.cone!.scale.x; // camera looks level: no floor cut
+    const g = { intensityMult: 1.35, rangeMult: 1.25 };
+    for (const f of lights) f.setGear(g);
+    run();
+    lights.forEach((f, i) => {
+      expect(f.light.intensity).toBeCloseTo(base[i] * g.intensityMult, 6);
+      expect(f.light.distance).toBeCloseTo(E.distance * g.rangeMult, 6); // the Sim's reach: tuning distance x the same path's factor
+      expect(f.light.angle).toBe(before[i].angle);
+      expect(f.light.map).toBe(before[i].map);
+      expect(f.light.castShadow).toBe(before[i].cast);
+      expect(f.cone!.material.uniforms.uLength.value).toBeCloseTo(before[i].len * g.rangeMult, 6);
+    });
+    expect(pool.local.cone!.scale.x).toBeCloseTo(coneScale0 * g.rangeMult, 6);
+    expect(pool.local.level).toBe(1); // gear never leaks into the 0..1 level (dust, audio)
+    // a remote slot handed to a player without the gear: back to plain
+    pool.remote(1).setGear({ intensityMult: 1, rangeMult: 1 });
+    run();
+    expect(pool.remote(1).light.intensity).toBeCloseTo(E.remoteIntensity, 6);
+    expect(pool.remote(1).light.distance).toBe(E.distance);
+    // clamped to render.json flashlight.gearRange; missing / non-finite = 1
+    const [lo, hi] = RCFG.flashlight.gearRange;
+    pool.local.setGear({ intensityMult: 50, rangeMult: Number.NaN });
+    expect(pool.local.gear).toEqual({ intensityMult: hi, rangeMult: 1 });
+    pool.local.setGear({ intensityMult: 0 });
+    expect(pool.local.gear).toEqual({ intensityMult: lo, rangeMult: 1 });
+    expect(sceneLightCount(scene)).toBe(n0);
+    pool.dispose();
+  });
+
+  it('the floor cut still holds on a longer cone (nothing below the floor)', () => {
+    const scene = new THREE.Scene();
+    const pool = new LightPool(scene, QUALITY.high);
+    const cam = new THREE.PerspectiveCamera();
+    cam.position.set(0, 1.6, 0);
+    cam.lookAt(0, 0, -1.2); // steeply down
+    scene.add(cam);
+    pool.attachToCamera(cam);
+    const f = pool.local;
+    f.setOn(true);
+    f.setGear({ intensityMult: 1.35, rangeMult: 1.25 });
+    pool.update(0.016, new THREE.Vector3(), 1);
+    const cone = f.cone!;
+    cone.updateMatrixWorld(true);
+    const pos = cone.geometry.getAttribute('position');
+    const p = new THREE.Vector3();
+    let minY = Infinity;
+    for (let i = 0; i < pos.count; i++) { p.fromBufferAttribute(pos, i).applyMatrix4(cone.matrixWorld); minY = Math.min(minY, p.y); }
+    expect(minY).toBeGreaterThanOrEqual(RCFG.atmosphere.floorY - 1e-3);
     pool.dispose();
   });
 });

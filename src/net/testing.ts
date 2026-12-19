@@ -2,6 +2,8 @@
 // network sandbox page. Players move to wherever their intents say; one monster walks a circle; it emits a numbered
 // 'scare' event to everyone every `eventEveryS`, a 'noise' to the hunter every `noiseEveryS`, a 'ping' per ping
 // action, a 'spectator' when a player leaves, and ends after `endAfterS` with a 'roundEnd' (carrying `reel` if given).
+// Like the real Sim, an ACTION can end the round between two steps (endOnHit: a 'hit' action is a hunter's grab of
+// the last survivor: caught + downed + phase ended + roundEnd at once), and endNow() ends it from outside any call.
 // makeTestReel builds a deterministic ReelData of a given JSON size, shaped like the host's reel (src/sim/reel.ts ReelRecorder.build).
 
 import { Rng } from '../core/rng';
@@ -23,6 +25,10 @@ export interface FakeSimOptions {
   fakePings?: Array<{ atS: number; from: PlayerId; to: 'all' | 'hunter' | PlayerId; kind: PingKind; pos: Vec3 }>;
   /** called once when the round ends (the step that emits roundEnd), e.g. to timestamp it */
   onEnd?: () => void;
+  /** a 'hit' action ends the round at once, inside applyAction (a hunter's grab of the last survivor) */
+  endOnHit?: boolean;
+  /** the last player to leave ends the round inside playerLeft (the last survivor gone) */
+  endOnLastLeave?: boolean;
 }
 
 export class FakeSim implements SimLike {
@@ -74,18 +80,25 @@ export class FakeSim implements SimLike {
     for (const fp of this.opts.fakePings ?? []) {
       if (this.time + 1e-9 >= fp.atS && this.time - dt + 1e-9 < fp.atS) this.queue.push({ to: fp.to, ev: { e: 'ping', from: fp.from, kind: fp.kind, pos: { ...fp.pos } } });
     }
-    if (this.opts.endAfterS !== undefined && this.time + 1e-9 >= this.opts.endAfterS) {
-      this.ended = true;
-      const stats: RoundResult['stats'] = {};
-      for (const id of this.players.keys()) stats[id] = { shots: 0, downs: 0, revives: 0, timeAlive: this.time, escaped: true, points: 100, itemsDelivered: 0 };
-      this.result = { outcome: 'all_escaped', shotDone: false, stats, clips: [], monsterWon: false };
-      const reel = this.opts.reel;
-      if (reel) this.result.reel = typeof reel === 'function' ? reel(this.start) : reel;
-      this.phase = 'ended';
-      this.queue.push({ to: 'all', ev: { e: 'phase', phase: 'ended' } }, { to: 'all', ev: { e: 'roundEnd', result: this.result } });
-      this.opts.onEnd?.();
-    }
+    if (this.opts.endAfterS !== undefined && this.time + 1e-9 >= this.opts.endAfterS) this.end(false);
   }
+
+  /** The round ends now (phase ended + roundEnd; monsterWon: a catch ended it). No-op once ended. */
+  private end(monsterWon: boolean): void {
+    if (this.ended) return;
+    this.ended = true;
+    const stats: RoundResult['stats'] = {};
+    for (const id of this.players.keys()) stats[id] = { shots: 0, downs: 0, revives: 0, timeAlive: this.time, escaped: !monsterWon, points: 100, itemsDelivered: 0 };
+    this.result = { outcome: monsterWon ? 'none_escaped' : 'all_escaped', shotDone: false, stats, clips: [], monsterWon };
+    const reel = this.opts.reel;
+    if (reel) this.result.reel = typeof reel === 'function' ? reel(this.start) : reel;
+    this.phase = 'ended';
+    this.queue.push({ to: 'all', ev: { e: 'phase', phase: 'ended' } }, { to: 'all', ev: { e: 'roundEnd', result: this.result } });
+    this.opts.onEnd?.();
+  }
+
+  /** Ends the round from outside step(), applyAction() and playerLeft() (the session's tick must still deliver it). */
+  endNow(): void { this.end(false); }
 
   applyIntent(pid: PlayerId, i: Intent): void {
     const p = this.players.get(pid);
@@ -103,6 +116,13 @@ export class FakeSim implements SimLike {
   applyAction(pid: PlayerId, action: Action): void {
     this.actionsApplied.push({ pid, action });
     if (action.a === 'ping') this.queue.push({ to: 'all', ev: { e: 'ping', from: pid, kind: action.kind, pos: action.pos } });
+    if (action.a === 'hit' && this.opts.endOnHit && !this.ended) {
+      const victim = action.target;
+      this.queue.push({ to: 'all', ev: { e: 'caught', id: victim, by: this.monster.id } }, { to: 'all', ev: { e: 'downed', id: victim, by: this.monster.id, downs: 1, needed: 0 } });
+      const v = this.players.get(victim);
+      if (v) v.life = 'downed';
+      this.end(true);
+    }
   }
 
   private phase: 'play' | 'ended' = 'play';
@@ -136,6 +156,7 @@ export class FakeSim implements SimLike {
     this.left.push(pid);
     this.players.delete(pid);
     this.queue.push({ to: 'all', ev: { e: 'spectator', id: pid } });
+    if (this.opts.endOnLastLeave && this.players.size <= 1) this.end(false);
   }
 }
 

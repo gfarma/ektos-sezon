@@ -8,6 +8,20 @@
 // pair would read as a body. The monster-proximity distortion (BRIEF: proximity distorts the image, every monster,
 // the Lady included: a tell by design) is held at 0 through ES.proximity(0) so the pair differs by the body alone;
 // measured without it, the Lady's naked-eye pair differed by 16.8 (noise 3.2) from the glitch bands alone.
+// Every frame of a measure is taken under the same lighting as its first one: the fixtures of the level flicker on their
+// own (a dying tube's stutter, LightPool slot intensities), and a tube that dipped between the 'with' and the 'without'
+// frame read as a body. Measured on seed 1234 before this rule: the Lady's pair 1.31-1.55 (noise 0.04) exactly when one
+// pool slot went 2.6 -> 0 between the two frames, 0.05-0.12 whenever the slots matched; the noise pair alone reached
+// 1.54 the same way. The measures hold the level's flicker clock still (ES.holdLights: the fixtures, the tubes'
+// emissive and the beams' haze keep one moment; everything else runs), and as a guard
+// lit() reads the pool's fixture slots right before and after the screenshot; a frame is kept only
+// when both equal the reference (the flashlight and the camcorder IR, which dim slowly with their batteries, are left
+// out: with the IR in the reference a camcorder measure never matched again).
+// Through the camcorder the gate is a grain-proof measure (blockDiff): the night-vision grain differs in every frame, so
+// the mean over the box carries a noise floor of 2-4 that a small pale body barely clears (run 8: a Mannequin, white
+// on a pale wall, 6.57 against a floor of 3.96; the gate of 3 above the floor failed with the body plainly on screen).
+// Block means of 8x8 pixels average the grain out and keep the body; the mean of the top decile of block differences
+// is the body's part of the box however small it is. The naked eye keeps the mean over the box (no grain: noise 0.0x).
 import { expect, test, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { collect, es, meanDiff, shot, sleep, waitReady, type Img } from './helpers';
@@ -17,6 +31,39 @@ const monstersSounds = Object.fromEntries(Object.entries(monsters).map(([k, m]) 
 const KINDS = ['clerk', 'mannequins', 'pool_lady', 'guest214'] as const;
 /** a body adds at least this much (0..255 mean abs diff over the box) above the noise floor */
 const SEEN = 3;
+/** camcorder gate (blockDiff, 0..255): a body adds at least this much above the noise floor, and the floor itself (two
+ *  frames without the body: grain and the rolling static, 4-9.5 measured) stays under it, so grain alone never passes.
+ *  Measured bodies 45-143 (the Mannequin, white on a pale wall, the least). */
+const SEEN_BLOCK = 20;
+const BLOCK_PX = 8;
+const BLOCK_TOP = 0.9;
+
+/** Grain-proof difference: the images as BLOCK_PX x BLOCK_PX block means, then the mean of the top (1 - q) share of the
+ *  block differences (mean abs over RGB). */
+function blockDiff(a: Img, b: Img, k = BLOCK_PX, q = BLOCK_TOP): number {
+  expect(a.w).toBe(b.w);
+  expect(a.h).toBe(b.h);
+  const bw = Math.floor(a.w / k), bh = Math.floor(a.h / k);
+  const d: number[] = [];
+  for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
+    let dr = 0, dg = 0, db = 0;
+    for (let y = 0; y < k; y++) for (let x = 0; x < k; x++) {
+      const i = ((by * k + y) * a.w + bx * k + x) * a.ch;
+      dr += a.data[i] - b.data[i]; dg += a.data[i + 1] - b.data[i + 1]; db += a.data[i + 2] - b.data[i + 2];
+    }
+    d.push((Math.abs(dr) + Math.abs(dg) + Math.abs(db)) / (3 * k * k));
+  }
+  d.sort((x, y) => x - y);
+  const top = d.slice(Math.floor(d.length * q));
+  return top.reduce((t, x) => t + x, 0) / Math.max(1, top.length);
+}
+
+/** pixel-wise mean of same-sized images */
+function average(list: Img[]): Img {
+  const out = Buffer.alloc(list[0].data.length);
+  for (let i = 0; i < out.length; i++) { let s = 0; for (const im of list) s += im.data[i]; out[i] = Math.round(s / list.length); }
+  return { w: list[0].w, h: list[0].h, ch: list[0].ch, data: out };
+}
 
 /** crop a box (fractions) out of an image */
 function crop(img: Img, x0: number, y0: number, x1: number, y1: number): Img {
@@ -28,6 +75,24 @@ function crop(img: Img, x0: number, y0: number, x1: number, y1: number): Img {
 }
 // the body stands at the centre of the view (the camera looks at its chest): a box around it, below the toasts
 const box = (img: Img) => crop(img, 0.38, 0.2, 0.62, 0.95);
+
+/** The level's fixture lights as the pool serves them now (render LightPool slots 'PoolLight<i>'); the lights the
+ *  player carries (flashlight, camcorder IR) dim slowly with their batteries and are left out. */
+const lit = (page: Page): Promise<string> => page.evaluate(() => (window as unknown as { __app: { game: { currentRound: { lights: { lights(): Array<{ name: string; intensity: number }> } } } } })
+  .__app.game.currentRound.lights.lights().filter((l) => l.name.startsWith('PoolLight')).map((l) => l.intensity.toFixed(3)).join(','));
+
+/** A frame taken while the lighting is steady (same before and after) and, when given, equal to `ref`; tries counted. */
+async function steadyShot(page: Page, ref: string | null, stats: { retries: number }, tries = 30): Promise<{ img: Img; lights: string } | null> {
+  for (let n = 0; n < tries; n++) {
+    const l0 = await lit(page);
+    const img = await shot(page);
+    const l1 = await lit(page);
+    if (l0 === l1 && (ref === null || l0 === ref)) return { img, lights: l0 };
+    stats.retries++;
+    await sleep(60);
+  }
+  return null;
+}
 
 async function placeMonster(page: Page, at: { x: number; z: number } | null): Promise<void> {
   // inside the Sim's own step, like every change (the dormant brain does not move it back)
@@ -74,34 +139,64 @@ for (const kind of KINDS) {
 
     // body: the smaller of the two with/without pairs (a body must show in both); bodyMax: the larger (a body that must
     // NOT be seen may not show in either)
-    const measure = async (label: string): Promise<{ body: number; bodyMax: number; noise: number }> => {
-      const a1 = box(await shot(page));
+    // a reference caught in a state the lighting does not come back to (a slot mid-fade, a tube's buzz level) cannot be
+    // matched: after 30 tries the whole measure starts over with a new reference (at most 4 times)
+    const measureOnce = async (label: string, stats: { retries: number; restarts: number }, n: number): Promise<Img[] | null> => {
+      // n captures under the same lighting averaged into one frame: the camcorder's grain changes every frame and two
+      // single frames of it differ by ~3-6 on their own (run 4: a Mannequin seen 8.04 against a noise floor of 5.29)
+      const take = async (ref: string | null): Promise<{ img: Img; lights: string } | null> => {
+        const shots: Img[] = [];
+        let lights = ref;
+        for (let k = 0; k < n; k++) {
+          const s1 = await steadyShot(page, lights, stats);
+          if (!s1) return null;
+          lights = s1.lights;
+          shots.push(box(s1.img));
+          if (k + 1 < n) await sleep(80);
+        }
+        return { img: average(shots), lights: lights! };
+      };
+      const first = await take(null);
+      if (!first) return null;
       await page.screenshot({ path: info.outputPath(`${kind}-${label}-with.png`) });
       await placeMonster(page, null);
-      const b1 = box(await shot(page));
+      const b1 = await take(first.lights);
       await sleep(300);
-      const b2 = box(await shot(page));
+      const b2 = b1 && await take(first.lights);
       await page.screenshot({ path: info.outputPath(`${kind}-${label}-without.png`) });
       await placeMonster(page, home);
-      const a2 = box(await shot(page));
+      const a2 = b2 && await take(first.lights);
+      return a2 && b1 && b2 ? [first.img, b1.img, b2.img, a2.img] : null;
+    };
+    const measure = async (label: string, n: number): Promise<{ body: number; bodyMax: number; noise: number; blockBody: number; blockNoise: number }> => {
+      const stats = { retries: 0, restarts: 0 };
+      let imgs = await measureOnce(label, stats, n);
+      while (!imgs && stats.restarts < 4) { stats.restarts++; imgs = await measureOnce(label, stats, n); }
+      if (!imgs) throw new Error(`${label}: the lighting never held still long enough for a with/without pair (${stats.restarts} restarts)`);
+      const [a1, b1, b2, a2] = imgs;
       const noise = meanDiff(b1, b2);
       const body = Math.min(meanDiff(a1, b1), meanDiff(a2, b2));
       const bodyMax = Math.max(meanDiff(a1, b1), meanDiff(a2, b2));
-      note(label, `with/without diff ${body.toFixed(2)} (pairs ${meanDiff(a1, b1).toFixed(2)}, ${meanDiff(a2, b2).toFixed(2)}), noise floor ${noise.toFixed(2)}, mode ${await es(page, 'ES.state().camMode')}`);
-      return { body, bodyMax, noise };
+      const blockNoise = blockDiff(b1, b2);
+      const blockBody = Math.min(blockDiff(a1, b1), blockDiff(a2, b2));
+      note(label, `with/without diff ${body.toFixed(2)} (pairs ${meanDiff(a1, b1).toFixed(2)}, ${meanDiff(a2, b2).toFixed(2)}), noise floor ${noise.toFixed(2)}; block measure ${blockBody.toFixed(2)} (pairs ${blockDiff(a1, b1).toFixed(2)}, ${blockDiff(a2, b2).toFixed(2)}), noise floor ${blockNoise.toFixed(2)}; mode ${await es(page, 'ES.state().camMode')}; frames retaken for a light change ${stats.retries}, measures restarted ${stats.restarts}, ${n} captures averaged per frame`);
+      return { body, bodyMax, noise, blockBody, blockNoise };
     };
 
-    const eye = await measure('eye');
+    // the level's own flicker (dying tubes) is held still for the measures: it is not the body (see lit() above)
+    expect(typeof (await es(page, 'ES.holdLights(true)'))).toBe('number');
+    const eye = await measure('eye', 1);
     const canvas = await page.locator('canvas').first().boundingBox();
     await page.mouse.move((canvas?.x ?? 0) + (canvas?.width ?? 1280) / 2, (canvas?.y ?? 0) + (canvas?.height ?? 720) / 2);
     await page.mouse.down({ button: 'right' });
     await sleep(1000);
     expect(await es(page, 'ES.state().camMode')).toBe('camcorder');
-    const cam = await measure('camcorder');
+    const cam = await measure('camcorder', 3);
     await page.mouse.up({ button: 'right' });
 
     const camOnly = monsters[kind].visibleTo === 'camcorder';
-    expect(cam.body - cam.noise, 'the body is seen through the camcorder').toBeGreaterThan(SEEN);
+    expect(cam.blockNoise, 'the camcorder noise floor (grain) alone stays under the gate').toBeLessThan(SEEN_BLOCK);
+    expect(cam.blockBody - cam.blockNoise, 'the body is seen through the camcorder').toBeGreaterThan(SEEN_BLOCK);
     if (camOnly) expect(eye.bodyMax - eye.noise, 'a camcorder-only body is NOT seen by the naked eye (in either pair)').toBeLessThan(1);
     else expect(eye.body - eye.noise, 'the body is seen by the naked eye').toBeGreaterThan(SEEN);
 

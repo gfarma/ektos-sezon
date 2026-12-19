@@ -250,6 +250,11 @@ export interface DebriefModel {
   mode: GameMode;
   monsterWon: boolean;
   shotDone: boolean;
+  /**
+   * the round asked for a shot (absent = true). false for the finale floor (DECISIONS 16: checkout only), so a lost
+   * finale does not say "the shot was not taken"; outcome 'finale_complete' never shows the shot line either
+   */
+  shotAsked?: boolean;
   players: DebriefPlayer[];
   clips: ClipRef[];
   /** persist/store addRoundResult() for the local player */

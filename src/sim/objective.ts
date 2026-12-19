@@ -11,7 +11,8 @@ import { CAMCORDER, DIRECTOR, KIT, OBJECTIVES, RULES, TUNING, monsterConfig } fr
 import { dist2, sortedKeys, withY } from './geom';
 import { losSlack } from './camview';
 
-export type ShotTargetKind = 'monster' | 'monster_moving' | 'room' | 'elevator' | 'bell' | 'anomaly' | 'zone';
+/** 'none': the round asks for no shot (a floor pool with no shot kinds: the finale, DECISIONS 16). */
+export type ShotTargetKind = 'monster' | 'monster_moving' | 'room' | 'elevator' | 'bell' | 'anomaly' | 'zone' | 'none';
 export interface ShotTarget { kind: ShotTargetKind; id: string | null; pos: Vec3 | null; room: string | null; zone: string | null; label: string | null }
 /** What the target finders may look at: the layout with the nav/collision in their START door states. The round's
  *  floor and monster pick the pool (objectives.json floors) and the shots the monster allows (monsterFilter). */
@@ -59,6 +60,28 @@ export interface ObjectiveRuntime {
   distM: number | null; // max distance (monster_close / anomaly)
   hold: Record<PlayerId, number>;
   activeUntil: number; // elevator/bell: time until which the target is "moving/ringing" (set by the director)
+}
+
+/**
+ * A round without a shot (its floor pool lists no shot kind with a weight above 0: the finale, DECISIONS 16) carries
+ * this marker in ObjectiveState.shot.params; shot.kind is then only a placeholder (types.ts ShotKind has no 'none').
+ * Read it through hasShot(), never through the kind. The HUD drops the shot line, no shot points are paid, escaping
+ * counts in full.
+ */
+export const NO_SHOT_PARAM = 'none';
+/** The kind written into a shotless round's state (a placeholder; see NO_SHOT_PARAM). */
+const NO_SHOT_KIND: ShotKind = 'monster_close';
+
+/** Does this round ask for a shot at all? false for a floor whose pool has no shot kinds (the finale). */
+export function hasShot(s: Pick<ObjectiveState, 'shot'>): boolean {
+  return s.shot.params[NO_SHOT_PARAM] === undefined;
+}
+
+/** A floor whose objectives.json pool lists no shot kind (weights all 0 or none): its rounds ask for no shot. */
+export function floorHasShot(floor: FloorId | undefined): boolean {
+  const pool = floor ? FLOOR_POOLS[floor] : undefined;
+  if (!pool) return true;
+  return Object.keys(pool.shots).some((k) => pool.shots[k] > 0);
 }
 
 /** Does the round's monster allow this shot (objectives.json shots.<k>.monsterFilter)? */
@@ -348,6 +371,24 @@ export function chooseObjective(ctx: FinderCtx, rng: Rng): ObjectiveRuntime {
   for (const k of Object.keys(needs).sort()) required += needs[k];
   const target0 = exitTargetOf(layout, exitKind) ?? { id: layout.panel.id, pos: layout.panel.pos };
 
+  const delivered: Record<string, number> = {};
+  for (const k of Object.keys(needs)) delivered[k] = 0;
+  const exitState: ObjectiveState['exit'] = {
+    kind: exitKind, itemKind: ex.items[0].kind as ItemKind, required, inserted: 0,
+    targetId: target0.id, open: required === 0 && !ex.finale,
+  };
+  const base = { realItems, needs, delivered, finale: !!ex.finale, relentlessAfterPickup: !!ex.relentlessAfterPickup, relentlessDelayS: ex.relentlessDelayS ?? 0, hold: {}, activeUntil: -Infinity };
+
+  // No shot on this floor (the finale): only the exit. Nothing is rolled, so the rng draws of every other floor stay as
+  // they were.
+  if (!floorHasShot(ctx.floor)) {
+    return {
+      ...base,
+      state: { exit: exitState, shot: { kind: NO_SHOT_KIND, params: { [NO_SHOT_PARAM]: 1 }, progress: 0, done: false, by: null } },
+      target: { kind: 'none', id: null, pos: null, room: null, zone: null, label: null }, holdS: Infinity, distM: null,
+    };
+  }
+
   // Shot: kinds of the floor's pool the monster allows, with at least one achievable target in this layout.
   const shotKinds = sortedKeys(SHOT_CFG);
   const pool = ctx.floor ? FLOOR_POOLS[ctx.floor] : undefined;
@@ -373,19 +414,8 @@ export function chooseObjective(ctx: FinderCtx, rng: Rng): ObjectiveRuntime {
   if (target.id) params.target = target.id;
   if (target.zone) params.zone = target.zone;
 
-  const state: ObjectiveState = {
-    exit: {
-      kind: exitKind, itemKind: ex.items[0].kind as ItemKind, required, inserted: 0,
-      targetId: target0.id, open: required === 0 && !ex.finale,
-    },
-    shot: { kind: shotKind, params, progress: 0, done: false, by: null },
-  };
-  const delivered: Record<string, number> = {};
-  for (const k of Object.keys(needs)) delivered[k] = 0;
-  return {
-    state, realItems, needs, delivered, finale: !!ex.finale, relentlessAfterPickup: !!ex.relentlessAfterPickup, relentlessDelayS: ex.relentlessDelayS ?? 0,
-    target, holdS: seconds, distM, hold: {}, activeUntil: -Infinity,
-  };
+  const state: ObjectiveState = { exit: exitState, shot: { kind: shotKind, params, progress: 0, done: false, by: null } };
+  return { ...base, state, target, holdS: seconds, distM };
 }
 
 /** Display form of a param: whole numbers as they are, fractions with the text decimal separator ("3,5"). */
@@ -394,12 +424,15 @@ function displayParam(v: string | number): string | number {
   return String(Math.round(v * 10) / 10).replace('.', OBJECTIVES.text.decimalSeparator);
 }
 
-/** String keys + params for the HUD. Keys live in src/config/strings/objectives.el.json. */
-export function objectiveText(s: ObjectiveState, monster: MonsterKind): { exit: { key: string; params: Record<string, string | number> }; shot: { key: string; params: Record<string, string | number> } } {
+/** String keys + params for the HUD. Keys live in src/config/strings/objectives.el.json. A round without a shot
+ *  (hasShot false) gets shot.key NO_SHOT_TEXT_KEY and shot.none = true: the HUD leaves that line out. */
+export function objectiveText(s: ObjectiveState, monster: MonsterKind): { exit: { key: string; params: Record<string, string | number> }; shot: { key: string; params: Record<string, string | number>; none?: true } } {
   const ex = EXIT_CFG[s.exit.kind];
   // a finale exit is done when its items are in (its exit door never opens: the round ends there)
   const done = s.exit.open || (!!ex.finale && s.exit.required > 0 && s.exit.inserted >= s.exit.required);
   const exitKey = done ? ex.openTextKey ?? 'obj.exit.open' : ex.textKey;
+  const exitText = { key: exitKey, params: { required: s.exit.required, inserted: s.exit.inserted } };
+  if (!hasShot(s)) return { exit: exitText, shot: { key: NO_SHOT_TEXT_KEY, params: {}, none: true } };
   const sc = SHOT_CFG[s.shot.kind];
   let shotKey = sc.textKey;
   if (sc.perMonster) shotKey += `.${monster}`;
@@ -408,11 +441,10 @@ export function objectiveText(s: ObjectiveState, monster: MonsterKind): { exit: 
   if (s.shot.done) shotKey = 'obj.shot.done';
   const params: Record<string, string | number> = {};
   for (const k of Object.keys(s.shot.params).sort()) params[k] = displayParam(s.shot.params[k]);
-  return {
-    exit: { key: exitKey, params: { required: s.exit.required, inserted: s.exit.inserted } },
-    shot: { key: shotKey, params },
-  };
+  return { exit: exitText, shot: { key: shotKey, params } };
 }
+/** objectives.el.json key of a shotless round's (hidden) shot line. */
+export const NO_SHOT_TEXT_KEY = 'obj.shot.none';
 
 /** Distance helper used by the director to find who can film the target. */
 export function nearestTo(pos: Vec3, points: Vec3[]): number {

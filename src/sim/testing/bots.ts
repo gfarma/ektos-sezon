@@ -7,7 +7,7 @@ import type {
 import type { SimCore, OutEvent } from '../simcore';
 import { TUNING, monsterConfig } from '../params';
 import { dist2, yawOfDir, yawTo } from '../geom';
-import { filmPoint, interactPoint } from '../objective';
+import { filmPoint, hasShot, interactPoint } from '../objective';
 
 export interface BotCtx { sim: SimCore; pid: PlayerId; dt: number; rng: Rng; events: readonly GameEvent[] }
 export interface BotOut { intent: Intent | null; actions: Action[] }
@@ -274,6 +274,124 @@ export class FuseBot extends BotBase {
   }
 }
 
+/** What a careful player perceives of the monster (balance probes; bot behaviour, not game balance). */
+export interface CarefulOpts {
+  /** Sees the monster within this distance with line of sight (eye to its chest). */
+  sightM?: number;
+  /** Hears it within this distance through walls (its steps; the client's proximity effects). */
+  hearM?: number;
+  /** Takes cover when it is perceived this close, or seen closer than coverSeenM. */
+  coverM?: number;
+  coverSeenM?: number;
+  /** A hide spot whose exit is at most this far (walk) is worth running to. */
+  hideReachM?: number;
+  /** Hidden: holds breath when the monster is this close (stamina left), leaves after it has been gone this long. */
+  holdBreathM?: number;
+  leaveAfterS?: number;
+  leaveFarM?: number;
+  /** Sneaks (crouched) when the monster is perceived within this distance. */
+  sneakM?: number;
+}
+
+/**
+ * A careful solo player (balance probe, wave 3): runs the exit objective like FuseBot (no shot), but keeps watch for the
+ * monster the way a player can (in line of sight within sightM, or within hearM through walls), lights off and sneaks
+ * when it is around, takes cover in the nearest free hide spot that does not lie toward it when it comes close (runs
+ * only when it is already close), holds its breath when it is very close, and goes on once it has been gone a while.
+ * With no hide spot in reach it backs away from it.
+ */
+export class CarefulBot extends FuseBot {
+  private readonly c: Required<CarefulOpts>;
+  private cover: string | null = null;
+  private away: Vec3 | null = null;
+  private awayT = 0;
+  private goneT = 0;
+  private hiddenT = 0;
+  stats = { covers: 0, hides: 0, backOffs: 0 };
+  constructor(o: CarefulOpts = {}) {
+    super({ gait: 'walk', flashlight: true });
+    this.c = { sightM: 16, hearM: 8, coverM: 7, coverSeenM: 12, hideReachM: 9, holdBreathM: 5, leaveAfterS: 5, leaveFarM: 11, sneakM: 14, ...o };
+  }
+
+  /** The nearest monster body the bot perceives, with its distance, or null. */
+  private perceive(ctx: BotCtx): { pos: Vec3; d: number; seen: boolean; chasing: boolean } | null {
+    const sim = ctx.sim;
+    const p = sim.players.get(ctx.pid)!;
+    const eye = p.hiddenIn ? sim.hides.find((h) => h.def.id === p.hiddenIn)!.def.eye : { x: p.pos.x, y: p.pos.y + (this.stance === 'crouch' ? P.eyeCrouch : P.eyeStand), z: p.pos.z };
+    let best: { pos: Vec3; d: number; seen: boolean; chasing: boolean } | null = null;
+    for (const m of sim.monsters) {
+      const d = dist2(m.pos, p.pos);
+      const seen = d <= this.c.sightM && sim.collision.lineOfSight(eye, { x: m.pos.x, y: 1.3, z: m.pos.z });
+      if (!seen && d > this.c.hearM) continue;
+      const snap = m.snapshot();
+      const chasing = (snap.ai === 'chase' || snap.ai === 'stalk') && snap.targetId === ctx.pid;
+      if (!best || d < best.d) best = { pos: m.pos, d, seen, chasing };
+    }
+    return best;
+  }
+
+  override decide(ctx: BotCtx): Action[] {
+    const sim = ctx.sim;
+    const p = sim.players.get(ctx.pid)!;
+    const actions: Action[] = [];
+    if (p.life !== 'alive') return actions;
+    const m = this.perceive(ctx);
+    if (p.hiddenIn) {
+      this.hiddenT += ctx.dt;
+      this.holdBreath = !!m && m.d <= this.c.holdBreathM && p.stamina > 0.12;
+      this.goneT = !m || m.d > this.c.leaveFarM ? this.goneT + ctx.dt : 0;
+      if (this.goneT >= this.c.leaveAfterS) { actions.push({ a: 'unhide' }); this.goneT = 0; this.holdBreath = false; }
+      return actions;
+    }
+    this.holdBreath = false;
+    this.hiddenT = 0;
+    this.flashlight = !m && p.flashBattery > 0.05;
+    // the arrival: it does not move yet, use the calm (no cover next to a sleeping monster)
+    const awake = sim.phase !== 'arrival';
+    const danger = awake && !!m && (m.chasing || m.d <= this.c.coverM || (m.seen && m.d <= this.c.coverSeenM));
+    if (danger && m) {
+      // a free hide spot within reach whose exit does not lie toward the monster
+      if (!this.cover) {
+        // out of its sight first (it opens a spot it saw someone enter), then the nearest
+        const mEye = { x: m.pos.x, y: 1.9, z: m.pos.z };
+        const spots = sim.hides.filter((h) => !h.occupant && dist2(h.def.exit, p.pos) <= this.c.hideReachM && dist2(h.def.exit, m.pos) >= Math.min(m.d, 4))
+          .map((h) => ({ h, d: sim.nav.pathDistance(p.pos, h.def.exit), seen: sim.collision.lineOfSight(mEye, { ...h.def.exit, y: 1.2 }) }))
+          .filter((x) => x.d <= this.c.hideReachM)
+          .sort((a, b) => Number(a.seen) - Number(b.seen) || a.d - b.d || (a.h.def.id < b.h.def.id ? -1 : 1));
+        if (spots.length) { this.cover = spots[0].h.def.id; this.stats.covers++; }
+      }
+      if (this.cover) {
+        const h = sim.hides.find((q) => q.def.id === this.cover)!;
+        if (h.occupant && h.occupant !== ctx.pid) { this.cover = null; return actions; }
+        // quietly unless it is already after us
+        const rush = m.chasing || m.d < 3;
+        this.stance = rush ? 'stand' : 'crouch';
+        this.gait = rush ? 'run' : 'sneak';
+        const r = this.walkTo(ctx, h.def.exit, actions, 1.0);
+        if (r !== 'moving') { actions.push({ a: 'use', id: h.def.id }); this.cover = null; this.stats.hides++; }
+        return actions;
+      }
+      // nowhere to hide: back away from it
+      this.awayT -= ctx.dt;
+      if (!this.away || this.awayT <= 0 || dist2(this.away, p.pos) < 1) {
+        this.away = sim.nav.randomPoint(ctx.rng, (q) => dist2(q, m.pos) > m.d + 8 && dist2(q, p.pos) < 20);
+        this.awayT = 4; this.stats.backOffs++;
+      }
+      this.stance = 'stand';
+      this.gait = m.d < 6 || m.chasing ? 'run' : 'walk';
+      this.walkTo(ctx, this.away, actions, 0.8);
+      return actions;
+    }
+    this.cover = null;
+    this.away = null;
+    // the objective, quietly while the monster is around
+    const near = !!m && m.d <= this.c.sneakM;
+    this.stance = near ? 'crouch' : 'stand';
+    this.gait = near ? 'sneak' : 'walk';
+    return super.decide(ctx);
+  }
+}
+
 /**
  * A plausible random player for balance baselines: wanders with mixed gaits, collects and delivers exit items,
  * revives teammates, films the monster when it is near, runs or hides when chased (holds breath when it is close),
@@ -524,7 +642,7 @@ export class ObjectiveBot extends BotBase {
     if (p.life !== 'alive' || p.hiddenIn) return actions;
     this.camcorder = false; this.lookAt = null; this.flashlight = false; this.stance = 'stand'; this.gait = 'walk';
     const o = sim.objective;
-    if (!o.state.shot.done && !this.shotGaveUp && p.camBattery > 0.02) {
+    if (hasShot(o.state) && !o.state.shot.done && !this.shotGaveUp && p.camBattery > 0.02) {
       this.shotT += ctx.dt;
       if (this.shotT > (this.o.shotPatienceS ?? 240)) this.shotGaveUp = true;
       else { this.shoot(ctx, p.pos, actions); return actions; }

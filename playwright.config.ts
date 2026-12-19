@@ -33,6 +33,7 @@ export default defineConfig({
     { name: 'reel', testMatch: /reel\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, launchOptions: { args: GPU_ARGS } } },
     { name: 'monsters', testMatch: /monsters\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, launchOptions: { args: GPU_ARGS } } },
     { name: 'finale', testMatch: /finale\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, launchOptions: { args: GPU_ARGS } } },
+    { name: 'determinism', testMatch: /determinism\.spec\.ts/, use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 } } },
   ],
   webServer: {
     command: `npx vite --config tests/vite.e2e.config.ts --port ${PORT} --strictPort --bypass-lock`,

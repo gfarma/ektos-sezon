@@ -27,6 +27,8 @@ export interface UrlParams {
   mode: GameMode | null;
   /** ?hunter=p2|random (host autostart, hunt mode): who plays the monster */
   hunter: string | null;
+  /** ?gear=a,b (autostart, tests): the gear this player takes into the round, owned or not (the profile is not changed) */
+  gear: string[] | null;
   /** true when any test automation param is present: input works without pointer lock, no first-launch screens. */
   test: boolean;
 }
@@ -67,6 +69,7 @@ export function parseParams(search: string, hash: string): UrlParams {
     monster: oneOf(q.get('monster'), MONSTER_KINDS),
     mode: oneOf(q.get('mode'), ['coop', 'hunt'] as const),
     hunter: hunter && (hunter === 'random' || /^p[1-4]$/.test(hunter)) ? hunter : null,
+    gear: q.has('gear') ? (q.get('gear') ?? '').split(',').map((g) => g.trim()).filter((g) => g.length > 0) : null,
     test: autostart !== null,
   };
 }

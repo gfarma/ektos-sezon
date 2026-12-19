@@ -8,6 +8,7 @@ import type {
 } from '../types';
 import type { DoorRuntime, HideRuntime, NoiseRec } from '../state';
 import type { HearResult } from '../noise';
+import type { HideFrame } from '../camview';
 
 export interface SurvivorView {
   id: PlayerId;
@@ -19,6 +20,9 @@ export interface SurvivorView {
   flashRangeM: number;
   /** How fast the view turns (rad/s, signed like yaw), measured over director.json statue.turnWindowS. */
   yawRate: number;
+  /** Hidden: the furniture the eye looks out of (camview HideFrame: its collision boxes, openings, the client's
+   *  overlay). The camcorder films through all of it; an observer's eye (statue rule) leaves only the own boxes out. */
+  hide?: HideFrame;
 }
 
 export interface HeardNoise { noise: NoiseRec; hear: HearResult }

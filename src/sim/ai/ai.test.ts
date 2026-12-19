@@ -57,32 +57,33 @@ describe('(a) detection', () => {
   const results = {} as Record<Case, ReturnType<typeof wallCase>>;
   const get = (c: Case) => (results[c] ??= wallCase(c));
 
-  it('(a2) a running bot ~10 m behind one wall, measured against the noise model: closed door / open door', () => {
+  it('(a2) a running bot ~10 m behind one wall, measured against the noise model: closed door / open door (DECISIONS 12: tuning.noise.wallFactor 0.72, heard straight through the wall)', () => {
     for (const c of ['closed', 'open'] as Case[]) {
       const r = get(c);
       log(`run ~10 m behind one wall [door ${c}]: dist ${r.dist.toFixed(2)} m, R ${r.R.toFixed(2)} m, heard ${JSON.stringify(r.noise)}, investigate after ${r.det.hearAt === null ? 'never (10 s)' : r.det.hearAt.toFixed(2) + ' s'}`);
       expect(r.dist).toBeGreaterThan(9.5);
       expect(r.noise.walls).toBe(1);
+      // the straight route through one wall: effective distance = d / wallFactor (noise.ts), loud enough to investigate
+      expect(r.noise.heard).toBe(true);
+      expect(r.noise.route).toBe('straight');
+      expect(r.noise.effDist).toBeCloseTo(r.dist / TUNING.noise.wallFactor, 1);
+      expect(r.noise.loudness).toBeGreaterThanOrEqual(AI.hearInvestigateLoudness);
+      expect(r.det.hearAt).not.toBeNull();
     }
-    // closed: heard around through the closed door (effDist = path / doorClosedFactor), below the investigate threshold
     const c = get('closed');
-    expect(c.noise.heard).toBe(true);
-    expect(c.noise.route).toBe('path');
-    expect(c.noise.loudness).toBeLessThan(AI.hearInvestigateLoudness);
-    expect(c.det.hearAt).toBeNull();
-    // open: heard around through the open doorway, loud enough to investigate
-    const o = get('open');
-    expect(o.noise.route).toBe('path');
-    expect(o.noise.effDist / c.noise.effDist).toBeCloseTo(TUNING.noise.doorClosedFactor, 2);
-    expect(o.noise.loudness).toBeGreaterThanOrEqual(AI.hearInvestigateLoudness);
-    expect(o.det.hearAt).not.toBeNull();
-    log(`closed door: investigated only if loudness >= ${AI.hearInvestigateLoudness} (director.json ai.hearInvestigateLoudness); measured ${c.noise.loudness}. Through the door it would need doorClosedFactor >= ${(o.noise.effDist / (c.R * (1 - AI.hearInvestigateLoudness))).toFixed(2)} (tuning ${TUNING.noise.doorClosedFactor})`);
+    log(`one wall: investigated while loudness >= ${AI.hearInvestigateLoudness} (director.json ai.hearInvestigateLoudness), i.e. up to ${(c.R * (1 - AI.hearInvestigateLoudness) * TUNING.noise.wallFactor).toFixed(1)} m behind one wall at wallFactor ${TUNING.noise.wallFactor} (was 0.5: ${(c.R * (1 - AI.hearInvestigateLoudness) * 0.5).toFixed(1)} m)`);
   });
 
-  // KNOWN FAIL, kept as the assigned criterion: it.fails passes only while the criterion fails. If tuning makes a run
-  // step behind one wall with the door shut loud enough to investigate at 10 m, this turns red: change it.fails to it.
-  it.fails('(a2) CRITERION as assigned: a running bot 10 m away behind one wall (door shut) is investigated [KNOWN FAIL]', () => {
+  // The assigned criterion holds since DECISIONS 12 (wallFactor 0.72). Planted: the wave-1 wallFactor 0.5 -> not
+  // investigated (the check can fail).
+  it('(a2) CRITERION as assigned: a running bot 10 m away behind one wall (door shut) is investigated; planted wallFactor 0.5: it is not', () => {
     expect(get('closed').det.hearAt).not.toBeNull();
+    const N = TUNING.noise as { wallFactor: number };
+    const keep = N.wallFactor;
+    let planted: ReturnType<typeof wallCase>;
+    try { N.wallFactor = 0.5; planted = wallCase('closed'); } finally { N.wallFactor = keep; }
+    log(`planted wallFactor 0.5: ${JSON.stringify(planted.noise)}, investigate ${planted.det.hearAt === null ? 'never (10 s)' : planted.det.hearAt.toFixed(2) + ' s'}`);
+    expect(planted.det.hearAt).toBeNull();
   });
 
   it('detection distance table (open corridor, monster facing the bot, dark): sight and hearing', () => {
@@ -118,7 +119,7 @@ describe('(a) detection', () => {
     expect(maxFor.walk.sight).toBeGreaterThanOrEqual(maxFor.sneak.sight);
     expect(maxFor.run.hear).toBeGreaterThan(maxFor.walk.hear);
     expect(maxFor.sneak.hear).toBeLessThanOrEqual(1);
-  });
+  }, 300_000); // 2x19 distances x 8 s rounds: about 20 s alone, near a minute on a loaded machine
 });
 
 describe('(b) catch', () => {

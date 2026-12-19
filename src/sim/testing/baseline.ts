@@ -5,6 +5,7 @@ import { SimCore } from '../simcore';
 import { TUNING, monsterConfig } from '../params';
 import { fixtureLevel } from './level';
 import { RandomBot, makeStart, memoryHost, runRound, type Bot } from './bots';
+import { hasShot } from '../objective';
 import type { SimLevel } from '../state';
 
 export interface RoundStats {
@@ -23,7 +24,7 @@ export function runBaselineRound(seed: number, players: number, level?: () => Si
   let firstSight: number | null = null, firstHear: number | null = null;
   const st: RoundStats = {
     seed, players, outcome: 'exception', seconds: 0, firstSight: null, firstHear: null, catches: 0, downs: 0, revives: 0, drags: 0,
-    spectators: 0, escapes: 0, exitOpened: false, shotDone: false, shotKind: sim.objective.state.shot.kind, clips: 0, scares: {},
+    spectators: 0, escapes: 0, exitOpened: false, shotDone: false, shotKind: hasShot(sim.objective.state) ? sim.objective.state.shot.kind : 'none', clips: 0, scares: {},
     jumpScares: 0, hideChecks: 0, points: 0, ms: 0,
   };
   const count = (e: GameEvent) => {
@@ -100,10 +101,11 @@ export function summarize(rows: RoundStats[]): Record<string, unknown> {
     hideSpotsOpenedPerRound: mean(rows.map((r) => r.hideChecks)),
     revivesPerRound: mean(rows.map((r) => r.revives)),
     exitOpenedRate: mean(rows.map((r) => (r.exitOpened ? 1 : 0))),
-    shotDoneRate: mean(rows.map((r) => (r.shotDone ? 1 : 0))),
+    // rounds that ask for a shot (the finale asks for none)
+    shotDoneRate: mean(rows.filter((r) => r.shotKind !== 'none').map((r) => (r.shotDone ? 1 : 0))),
     shotDoneByKind: (() => {
       const o: Record<string, string> = {};
-      for (const k of [...new Set(rows.map((r) => r.shotKind))].sort()) {
+      for (const k of [...new Set(rows.map((r) => r.shotKind))].filter((q) => q !== 'none').sort()) {
         const g = rows.filter((r) => r.shotKind === k);
         o[k] = `${g.filter((r) => r.shotDone).length}/${g.length}`;
       }

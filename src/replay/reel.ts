@@ -14,6 +14,7 @@ import { updateMaterials } from '../render/materials';
 import { HideTracker, sampleFrames, speedAt } from './frames';
 import { guestFlashMount } from '../client/fx';
 import { firstStates } from './log';
+import { flashGear } from '../client/gear';
 
 const R = CLIENT.reel;
 
@@ -43,6 +44,8 @@ export interface ReelStats {
   /** replayed players drawn now / hidden in a hide spot now */
   drawnPlayers: number;
   hiddenPlayers: number;
+  /** seconds of tape skipped by seek() (catching up with the group) */
+  seekS: number;
 }
 
 /** Eye height of a replayed player from its frame (stance / life), the same numbers the live game uses. */
@@ -91,6 +94,8 @@ export class ReelPlayer {
   private hides = new HideTracker();
   private spots: Map<string, HideSpotDef>;
   private overlayKind: string | null = null;
+  /** whose gear the replay camera's flashlight (the pool's local light) carries now */
+  private gearOwner: string | null = null;
   /** the round's first known door / item / light / hide state (this client's log), applied at every clip start */
   private initial: GameEvent[];
 
@@ -114,7 +119,7 @@ export class ReelPlayer {
     host.append(this.canvas);
     this.ctx = this.canvas.getContext('2d');
     this.stats_ = { clip: -1, clips: this.list.length, time: 0, framesDrawn: 0, loops: 0, entities: 0, hasOwner: false, dataFrames: data.frames.length, source,
-      cam: { x: 0, y: 0, z: 0 }, ownerHiddenIn: null, drawnPlayers: 0, hiddenPlayers: 0,
+      cam: { x: 0, y: 0, z: 0 }, ownerHiddenIn: null, drawnPlayers: 0, hiddenPlayers: 0, seekS: 0,
     };
     // the live round's flashlight follows the replayed owner's camera
     stage.lights.attachToCamera(stage.camera);
@@ -129,6 +134,21 @@ export class ReelPlayer {
 
   get stats(): ReelStats { return { ...this.stats_ }; }
   get playing(): boolean { return !this.done && this.list.length > 0; }
+
+  /**
+   * Jump `seconds` into the tape without drawing (a page that opened its debrief after the group's start catches up):
+   * through the black gaps and into later clips the same way playback would; a non-looping tape may end.
+   */
+  seek(seconds: number): void {
+    let left = Number.isFinite(seconds) ? seconds : 0;
+    while (left > 1e-6 && !this.done && this.list.length && !this.disposed) {
+      if (this.gap > 0) { const g = Math.min(this.gap, left); this.gap -= g; left -= g; continue; }
+      const { clip } = this.list[this.i];
+      const rem = (clip.t1 + R.tailS) - (clip.t0 - R.leadS) - this.t;
+      if (left < rem) { this.t += left; left = 0; } else { left -= Math.max(0, rem); this.next(); }
+    }
+    this.stats_.seekS += Math.max(0, seconds - left);
+  }
 
   /** Next clip now (the debrief's skip button). */
   skip(): void {
@@ -242,6 +262,7 @@ export class ReelPlayer {
             v.root.updateMatrixWorld(true);
             const m = v.flashlightMount();
             fl.attachTo(m.obj, m.offset, m.aim);
+            fl.setGear(flashGear(this.roster.get(e.id)?.gear, true));
             this.lightOwner[flashIdx] = e.id;
           }
           fl.setOn(!!e.flashlight && v.root.visible);
@@ -273,6 +294,7 @@ export class ReelPlayer {
           if (this.lightOwner[flashIdx] !== e.id) {
             m.root.updateMatrixWorld(true);
             fl.attachTo(mount.obj, mount.offset, mount.aim);
+            fl.setGear(flashGear([], true));
             this.lightOwner[flashIdx] = e.id;
           }
           fl.setOn(true);
@@ -291,6 +313,7 @@ export class ReelPlayer {
     const s = this.stage;
     const cam = s.camera;
     if (owner) {
+      if (this.gearOwner !== owner.id) { this.gearOwner = owner.id; s.lights.local.setGear(flashGear(this.roster.get(owner.id)?.gear, false)); }
       const inside = this.hides.of(owner.id);
       const eye = reelEye(owner, inside ? this.spots.get(inside) : null);
       cam.position.set(eye.x, eye.y, eye.z);

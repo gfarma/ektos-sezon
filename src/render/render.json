@@ -1,9 +1,9 @@
 {
   "_doc": "Render feel numbers (owner: render workstream). Units: metres, seconds, linear HDR radiance for thresholds, UV fractions of the screen for offsets unless named *Px. Read only through src/render/*.ts. Quality-dependent switches live in src/config/quality.json.",
   "renderer": {
-    "_doc": "toneMapping: 'agx' | 'aces' (done in post, renderer.toneMapping stays NoToneMapping). shadowType: 'pcf' | 'vsm'. msaaSamples: composer multisampling when quality.antialias.",
+    "_doc": "toneMapping: 'agx' | 'aces' (done in post, renderer.toneMapping stays NoToneMapping). shadowType: 'pcf' | 'vsm'. msaaSamples: composer multisampling when quality.antialias. exposure 1.6 goes with lights.fixtureIntensityScale 0.85 (wave-3 look pass): the flashlight beam, the ambient fill and emissive fixtures read 14% brighter, rooms lit by pool lights stay as at 1.4 (1.6 x 0.85 = 1.36). AgX was compared and kept out (flat and grey in lit rooms).",
     "toneMapping": "aces",
-    "exposure": 1.4,
+    "exposure": 1.6,
     "shadowType": "pcf",
     "msaaSamples": 4,
     "clearColor": "#000000"
@@ -159,7 +159,7 @@
   "lights": {
     "assignIntervalS": 0.25,
     "fadePerS": 3.0,
-    "fixtureIntensityScale": 1.0,
+    "fixtureIntensityScale": 0.85,
     "fixtureDecay": 2.0,
     "fixtureDrop": 0.3,
     "occlusion": {
@@ -187,6 +187,8 @@
     "shadowNormalBias": 0.035,
     "shadowRadius": 2.5,
     "remoteShadowMap": 512,
+    "_gear": "Flashlight.setGear({ intensityMult, rangeMult }) (unlocks.json flashIntensityMult / flashRangeMult): intensity x intensityMult (light + volumetric cone), distance x rangeMult (light cut-off, shadow far plane, cone length); angle and cookie unchanged (the Sim's beam angle does not change with gear). Each multiplier is clamped to gearRange.",
+    "gearRange": [0.5, 2.0],
     "batteryDim": 0.55,
     "batteryWarm": [1.0, 0.78, 0.52],
     "flicker": { "rateHz": 11.0, "dropChance": 0.55, "minLevel": 0.04, "burstS": 0.9, "pBurst": 0.5, "burstGain": 1.5, "dropDepth": 0.6 },
@@ -271,8 +273,8 @@
   "water": {
     "_doc": "Pool basin water (render/water.ts). Ripple normals: one tileable map (normalPx, `waves` integer-frequency sines up to maxFreq cycles per tile, slope = height-to-normal gain) sampled twice: layer scale = UV multiplier, dir x speed = UV drift per second. UV = world metres / tileM. Fresnel (Schlick f0, power): diffuse x mix(1, grazingDark, F), opacity = mix(opacityNear, 1, F): see into the water looking down, a dark mirror toward grazing. roughness: low = sharp flashlight glints.",
     "color": "#0d2226",
-    "roughness": 0.16,
-    "normalScale": 1.0,
+    "roughness": 0.18,
+    "normalScale": 0.55,
     "normalPx": 256,
     "seed": 1978,
     "waves": 18,

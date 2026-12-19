@@ -1,6 +1,6 @@
 // Every floor (?floor=) and every monster kind (?monster=) boots a solo round: zero console errors, the level the
-// round asked for is the one built, the frame is not black (the flashlight on the floor ahead), both objective lines
-// are resolved Greek strings shown in the DOM, and the monster bodies are the kind asked for (count from
+// round asked for is the one built, the frame is not black (the flashlight on the floor ahead), the objective lines
+// (exit, and the shot unless the floor asks for none: the finale) are resolved Greek strings shown in the DOM, and the monster bodies are the kind asked for (count from
 // monsters.json). Numbers are printed per case. Floors the level workstream has not built yet fall back to another
 // floor's layout: that is reported (layout floor vs asked) and fails, it is not hidden.
 import { expect, test, type Page } from '@playwright/test';
@@ -8,6 +8,9 @@ import { collect, es, meanLuma, shot, sleep, waitReady } from './helpers';
 import { readFileSync } from 'node:fs';
 
 const monsters = JSON.parse(readFileSync('src/config/monsters.json', 'utf8')) as Record<string, { count: number }>;
+const objectives = JSON.parse(readFileSync('src/config/objectives.json', 'utf8')) as { floors: Record<string, { shots: Record<string, number> }> };
+/** a floor whose objectives.json pool weighs no shot kind asks for no shot (the finale, DECISIONS 16): one HUD line */
+const hasShot = (floor: string) => Object.values(objectives.floors[floor]?.shots ?? { any: 1 }).some((w) => w > 0);
 
 const FLOORS = ['lobby', 'rooms', 'basement', 'pool', 'penthouse', 'finale'] as const;
 const KINDS = ['clerk', 'mannequins', 'pool_lady', 'guest214'] as const;
@@ -37,7 +40,7 @@ for (const c of CASES) {
 
     const st = await es(page, 'ES.state()');
     note('objective', JSON.stringify(st.objectiveText));
-    expect(st.objectiveText.length).toBe(2);
+    expect(st.objectiveText.length, 'the exit line, and the shot line when the floor asks for a shot').toBe(hasShot(c.floor) ? 2 : 1);
     for (const line of st.objectiveText as string[]) {
       expect(line).not.toMatch(/^[a-z_]+(\.[a-z_]+)+/); // a raw string key means a missing string
       await expect(page.getByText(line, { exact: false }).first()).toBeVisible();

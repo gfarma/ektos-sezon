@@ -186,6 +186,8 @@ describe('session: host + 3 clients over the in-memory transport', () => {
   it('host vanishes without a word → heartbeat closes every client within pingTimeoutS, not before', async () => {
     const { hub, host, clients } = await room(4);
     host.hostStart();
+    await flush(100);
+    host.sendIntent(intent(1, 2)); // the host's own game has loaded the round (wave 3: until then the host may be silent longer)
     const recs = clients.map(record);
     // 20 s of normal play first: heartbeats must keep everyone connected (a timeout that always fires is caught here)
     await flush(20000);

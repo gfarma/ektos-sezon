@@ -91,7 +91,7 @@ export class MimicBrain extends HunterBrain {
     const head = [withY(this.pos, this.cfg.height * AI.eyeHeightFrac)];
     for (const s of survivors) {
       const filming = s.camcorder && (s.life === 'alive' || s.life === 'downed');
-      const seen = filming && camViewAny({ eye: s.eye, yaw: s.yaw, pitch: s.pitch }, head, w.collision, MIMIC.faceRangeM).inView;
+      const seen = filming && camViewAny({ eye: s.eye, yaw: s.yaw, pitch: s.pitch, hide: s.hide }, head, w.collision, MIMIC.faceRangeM).inView;
       this.faceT[s.id] = seen ? (this.faceT[s.id] ?? 0) + dt : 0;
       if (this.faceT[s.id] >= MIMIC.faceRevealS && s.life === 'alive') return { pid: s.id, why: 'face' };
     }

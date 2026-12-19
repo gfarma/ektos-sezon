@@ -11,7 +11,7 @@ import type {
   SimHost, Snapshot, Vec3,
 } from './types';
 import {
-  CAMCORDER, DIRECTOR, DOWNED_EYE_Y, HUNT, OBJECTIVES, RULES, SCORING, STATUE, TUNING, gearMultipliers, huntAbilities, monsterConfig,
+  CAMCORDER, DIRECTOR, DOWNED_EYE_Y, HIDE_VIEW, HUNT, OBJECTIVES, RULES, SCORING, STATUE, TUNING, gearMultipliers, huntAbilities, monsterConfig,
   noiseRadius,
 } from './params';
 import { clamp, copy, dist2, pathLength, withY, wrap } from './geom';
@@ -20,8 +20,9 @@ import {
   type SimLevel,
 } from './state';
 import { propagate, type HearResult } from './noise';
-import { camView, camViewAny, losSlack, type CamPose } from './camview';
-import { chooseObjective, findShotTargets, type ObjectiveRuntime, type ShotTarget } from './objective';
+import { camView, camViewAny, losSlack, type CamPose, type HideFrame, type OverlayMask } from './camview';
+import { localBoxToWorld, propBoxes } from '../level/catalog';
+import { chooseObjective, findShotTargets, hasShot, type ObjectiveRuntime, type ShotTarget } from './objective';
 import { ClipRecorder, clipPoints, topClips } from './clips';
 import { createBrain, spawnBodies, type MimicBrain } from './ai/brains';
 import type { AIWorld, HeardNoise, MonsterBrain, MonsterDebug, SurvivorView } from './ai/world';
@@ -147,6 +148,8 @@ export class SimCore {
   private downsCaused = 0;
   private lastProgressStep = 0;
   private svCache: { tick: number; list: DirectorSurvivor[] } = { tick: -1, list: [] };
+  /** hide spot id -> its furniture's collision boxes (camcorder line of sight from inside it) */
+  private readonly hideFrames = new Map<EntityId, HideFrame>();
   private readonly playerList: PlayerState[] = []; // survivors in roster order (never removed: leavers become spectators)
   private readonly monsterIds = new Set<EntityId>();
   private readonly aiWorld: AIWorld;
@@ -531,15 +534,18 @@ export class SimCore {
     const surv = this.survivorList();
     const escaped = surv.filter((p) => p.life === 'escaped').length;
     const shotDone = this.objective.state.shot.done;
+    // a round that asks for no shot (the finale) never counts as 'without the shot'
+    const shotMet = shotDone || !hasShot(this.objective.state);
     let outcome: RoundOutcome;
     if (this.finaleDone) outcome = 'finale_complete';
     else if (escaped === 0) outcome = 'none_escaped';
-    else if (!shotDone) outcome = 'escaped_no_shot';
+    else if (!shotMet) outcome = 'escaped_no_shot';
     else if (escaped === surv.length) outcome = 'all_escaped';
     else if (escaped === 1) outcome = 'one_escaped';
     else outcome = 'some_escaped';
     const all = this.clips.finish();
-    const top = topClips(all);
+    // every clip in the result carries its points (ClipRef.points): the debrief shows them, never recomputes them
+    const top = topClips(all).map((c) => ({ ...c, points: round3(clipPoints(c)) }));
     const S = TUNING.scoring;
     const team = SCORING.teamShare;
     const ex = this.objective.state.exit;
@@ -556,7 +562,7 @@ export class SimCore {
       if (ex.required > 0) b.objectiveOwn = S.objective * (1 - team) * Math.min(1, p.stats.itemsDelivered / ex.required);
       // shot: a team share for everyone, the rest to whoever filmed it
       if (shotDone) { b.shotTeam = S.shot * team; if (this.objective.state.shot.by === p.id) b.shotOwn = S.shot * (1 - team); }
-      if (p.stats.escaped) b.escape = S.escape * (shotDone ? 1 : S.noShotEscapeFactor);
+      if (p.stats.escaped) b.escape = S.escape * (shotMet ? 1 : S.noShotEscapeFactor);
       if (outcome === 'all_escaped' && surv.length > 1) b.allEscaped = S.allEscapedBonus;
       b.revives = p.stats.revives * S.revive;
       b.clips = topMine.reduce((a, c) => a + clipPoints(c), 0);
@@ -1341,7 +1347,18 @@ export class SimCore {
     if (radius <= 0) return;
     const rec: NoiseRec = { id: ++this.noiseSeq, t: round3(this.time), pos: withY(pos, 0), radius, kind, src };
     this.noiseQueue.push(rec);
-    if (this.start.mode === 'hunt') this.emit({ e: 'noise', pos: rec.pos, radius, kind, src }, 'hunter');
+    if (this.start.mode === 'hunt' && this.hunterHears(rec)) this.emit({ e: 'noise', pos: rec.pos, radius, kind, src }, 'hunter');
+  }
+
+  /** DECISIONS 13: the monster player is shown only the noises the AI monster would hear where its body stands (the same
+   *  propagate() and hearing), plus everything within hunt.json noiseToHunter.alwaysWithinM of the body. */
+  private hunterHears(n: NoiseRec): boolean {
+    const F = HUNT.noiseToHunter;
+    if (!F.audibleOnly) return true;
+    const body = this.hunterBody();
+    if (!body) return false;
+    if (dist2(n.pos, body.pos) <= F.alwaysWithinM) return true;
+    return propagate(n, body.pos, body.hearingMult(this.aiWorld), { collision: this.collision, nav: this.nav, doors: this.doors }).heard;
   }
 
   private updateMonsters(dt: number): void {
@@ -1384,12 +1401,14 @@ export class SimCore {
     const list: DirectorSurvivor[] = [];
     for (const p of this.survivorList()) {
       const eye = this.eye(p);
+      const h = p.hiddenIn ? this.hideById.get(p.hiddenIn) : undefined;
       const v: SurvivorView & { flashBattery: number } = {
         id: p.id, pos: copy(p.pos), eye, chest: this.chest(p), head: withY(eye, eye.y + RULES.headOffsetM),
         yaw: p.yaw, pitch: p.pitch, life: p.life, hiddenIn: p.hiddenIn, stance: p.stance, gait: this.effectiveGait(p),
         moving: p.moving, flashlight: p.flashlight, camcorder: p.camcorder, lit: p.lit, graceT: p.graceT, draggedBy: p.draggedBy,
         flashRangeM: TUNING.equipment.flashlight.distance * gearMult(p, 'equipment.flashlight.distance'),
         yawRate: p.yawRate,
+        hide: h ? this.hideFrame(h) : undefined,
         flashBattery: p.flashBattery,
       };
       list.push(v);
@@ -1414,14 +1433,31 @@ export class SimCore {
 
   // ───────────────────────────── objective shot & clips ─────────────────────────────
 
+  /** The camcorder's pose: what the client renders. Hidden: the hide spot's eye (layout) and the look the client sends
+   *  (Intent yaw/pitch, clamped there around the spot's view yaw), seen through the hiding furniture as the client
+   *  draws it (camview CamPose.hide: the overlay, the furniture's openings; objectives.json hideView). */
   private camPose(p: PlayerState): CamPose {
     const eye = this.eye(p);
     const h = p.hiddenIn ? this.hideById.get(p.hiddenIn) : undefined;
     if (!h) return { eye, yaw: p.yaw, pitch: p.pitch };
-    // Filming out of a hide spot: line of sight from the spot's opening (between the eye and the exit), at eye height.
-    const f = RULES.hideViewPortFrac;
-    const losFrom = { x: eye.x + (h.def.exit.x - eye.x) * f, y: eye.y, z: eye.z + (h.def.exit.z - eye.z) * f };
-    return { eye, yaw: p.yaw, pitch: p.pitch, losFrom };
+    return { eye, yaw: p.yaw, pitch: p.pitch, hide: this.hideFrame(h) };
+  }
+
+  /** The furniture of a hide spot (cached per spot): its collision boxes (level/catalog propBoxes), its openings
+   *  (hideView.props, placed like the prop) and the client's overlay for the spot's kind (hideView.overlays). */
+  private hideFrame(h: HideRuntime): HideFrame {
+    let f = this.hideFrames.get(h.def.id);
+    if (!f) {
+      const prop = this.layout.props.find((q) => q.id === h.def.propId);
+      const ov = HIDE_VIEW.overlays as Record<string, OverlayMask>;
+      f = {
+        own: prop ? propBoxes(prop) : [],
+        open: prop ? (HIDE_VIEW.props[prop.kind] ?? []).map((b) => localBoxToWorld(prop, b, 'prop', prop.id)) : [],
+        overlay: ov[h.def.kind] ?? ov[HIDE_VIEW.defaultOverlay] ?? null,
+      };
+      this.hideFrames.set(h.def.id, f);
+    }
+    return f;
   }
 
   private monsterPoints(m: MonsterBrain): Vec3[] {
@@ -1434,7 +1470,8 @@ export class SimCore {
 
   private evalShot(dt: number): void {
     const o = this.objective;
-    if (o.state.shot.done || this.phase === 'arrival') return; // the shot counts from the play phase on (no free arrival shot)
+    // the shot counts from the play phase on (no free arrival shot); a round without a shot (the finale) has none
+    if (o.state.shot.done || this.phase === 'arrival' || o.target.kind === 'none') return;
     const E = OBJECTIVES.shotEval;
     this.shotAcc += dt;
     const h = 1 / E.hz;

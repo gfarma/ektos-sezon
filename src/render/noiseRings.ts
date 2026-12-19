@@ -23,6 +23,9 @@ import { SlotUploads } from './uploads';
 
 const R = RCFG.noiseRings;
 
+/** Seconds a noise ring lives (render.json noiseRings.lifeS): the single owner, for anyone who draws the same noises. */
+export const NOISE_RING_LIFE_S: number = R.lifeS;
+
 const vert = /* glsl */ `
 attribute vec3 aCenter;   // noise position (floor height)
 attribute vec4 aParams;   // birth time, ring radius (m), strength 0..1, part (0 = floor ring, 1 = marker)
@@ -90,14 +93,14 @@ void main() {
 export interface NoiseRingsOptions {
   /** Noises kept at once (default render.json noiseRings.max). The oldest is overwritten when full. */
   capacity?: number;
-  /** Seconds a ring lives (default render.json noiseRings.lifeS; the client may pass its client.json value). */
-  lifeS?: number;
+  // No lifetime option: render.json noiseRings.lifeS is the one owner of the number (NOISE_RING_LIFE_S).
 }
 
 export class NoiseRings {
   /** Add this to the round scene once (before PostChain.prewarm). */
   readonly mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.ShaderMaterial>;
   readonly capacity: number;
+  /** Seconds a ring lives: render.json noiseRings.lifeS, the one owner of the number (no override). */
   readonly lifeS: number;
   private readonly center: THREE.InstancedBufferAttribute;
   private readonly params: THREE.InstancedBufferAttribute;
@@ -115,7 +118,7 @@ export class NoiseRings {
 
   constructor(opts: NoiseRingsOptions = {}) {
     this.capacity = Math.max(1, Math.floor(opts.capacity ?? R.max));
-    this.lifeS = opts.lifeS ?? R.lifeS;
+    this.lifeS = NOISE_RING_LIFE_S;
     const n = this.capacity * 2;
     const geo = new THREE.InstancedBufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3));

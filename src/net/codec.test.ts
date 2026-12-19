@@ -128,7 +128,8 @@ describe('codec', () => {
       { t: 'welcome', yourId: 'p3', lobby, version: PROTOCOL_VERSION, inRound: true, k: 4 },
       { t: 'lobby', lobby, inRound: false },
       { t: 'ev', k: 2, events },
-      { t: 'pong', c: 1234.56, s: 12.3456, k: 2 },
+      { t: 'pong', c: 1234.56, s: 12.3456, k: 2, l: false },
+      { t: 'pong', c: 99.5, s: 0.5, k: 3, l: true },
       { t: 'reject', code: 'room_full' },
       { t: 'bye' },
     ];
@@ -143,6 +144,7 @@ describe('codec', () => {
       JSON.stringify([...good.slice(0, 5), 99, ...good.slice(6)]), // phase index out of range
       JSON.stringify([...good.slice(0, 3), 'x', ...good.slice(4)]), // tick not a number
       JSON.stringify(['po', 1, 2]), // short pong
+      JSON.stringify(['po', 1, 2, 3]), // wave-2 pong (no loading flag)
       '{"t":"x","c":"not_a_code"}',
     ];
     for (const s of bad) expect(decodeHost(s)).toBeNull();
@@ -176,6 +178,7 @@ describe('codec: wave-2 monster fields', () => {
       monster({ id: 'm4', kind: 'guest214', disguise: null }),
       monster({ id: 'm5', kind: 'guest214', disguise: { outfit: 'raincoat', name: '\u039c\u03b1\u03c1\u03af\u03b1' } }),
       monster({ id: 'm6', kind: 'guest214', variant: 1, disguise: { outfit: 'coat', name: 'Nikos' } }),
+      monster({ id: 'm7', kind: 'guest214', disguise: { outfit: 'hoodie', name: 'Eleni', of: 'p4' } }),
     ];
     const d = rt(snapWith(cases));
     expect(d?.t).toBe('snap');
@@ -189,7 +192,10 @@ describe('codec: wave-2 monster fields', () => {
     });
     expect(rt(d.snap)).toEqual(d); // fixed point
     const wire = JSON.parse(encodeHost({ t: 'snap', n: 1, k: 1, snap: snapWith(cases) })) as unknown[];
-    expect((wire[9] as unknown[][]).map((m) => m.length)).toEqual([13, 14, 14, 15, 15, 15]);
+    expect((wire[9] as unknown[][]).map((m) => m.length)).toEqual([13, 14, 14, 15, 15, 15, 15]);
+    // MonsterSnap.disguise.of (whose look it wears) travels as the third disguise field, a player id as a number
+    expect((wire[9] as unknown[][])[6][14]).toEqual(['hoodie', 'Eleni', 4]);
+    expect((wire[9] as unknown[][])[4][14]).toHaveLength(2);
   });
 
   it('malformed optional monster fields are rejected (planted: each one fails the snapshot)', () => {
@@ -202,6 +208,8 @@ describe('codec: wave-2 monster fields', () => {
       [...m.slice(0, 14), ['a']], // disguise of 1 field
       [...m.slice(0, 14), [1, 'b']], // outfit not a string
       [...m.slice(0, 14), 1], // disguise neither 0 nor a pair
+      [...m.slice(0, 14), ['a', 'b', 0]], // disguise.of null
+      [...m.slice(0, 14), ['a', 'b', 2, 3]], // disguise of 4 fields
     ];
     for (const b of bad) expect(decodeHost(JSON.stringify([...good.slice(0, 9), [b]]))).toBeNull();
   });
@@ -220,10 +228,13 @@ describe('codec: wave-2 monster fields', () => {
 });
 
 describe('codec: lobby inRound', () => {
-  it('LobbyState.inRound round-trips; a non-boolean is rejected', () => {
-    const lobby: LobbyState = { code: 'KMB-482', players: [], mode: 'coop', floor: 'pool', monster: 'pool_lady', monsterPlayer: 'random', hostId: 'p1', inRound: true };
+  it('LobbyState.inRound and players[i].inRound round-trip; a non-boolean is rejected', () => {
+    const pl = (id: string, inRound: boolean) => ({ id, name: id, outfit: 'default', gear: [], role: 'survivor' as const, ready: false, connected: true, inRound });
+    const lobby: LobbyState = { code: 'KMB-482', players: [pl('p1', true), pl('p2', false)], mode: 'coop', floor: 'pool', monster: 'pool_lady', monsterPlayer: 'random', hostId: 'p1', inRound: true };
     expect(decodeHost(encodeHost({ t: 'lobby', lobby, inRound: true }))).toEqual({ t: 'lobby', lobby, inRound: true });
     expect(decodeHost(JSON.stringify({ t: 'l', l: { ...lobby, inRound: 'yes' }, ir: 1 }))).toBeNull();
+    expect(decodeHost(JSON.stringify({ t: 'l', l: { ...lobby, players: [{ ...pl('p1', true), inRound: 1 }] }, ir: 1 }))).toBeNull();
+    expect(decodeHost(JSON.stringify({ t: 'l', l: { ...lobby, players: [null] }, ir: 1 }))).toBeNull();
   });
 });
 

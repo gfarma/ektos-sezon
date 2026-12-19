@@ -14,9 +14,17 @@
 // the loop; a game handler that throws is logged and counted, and the other handlers and events still run.
 // Pause (setPaused): solo, or a host with no other player connected: the Sim stops stepping and the host clock stops;
 // no snapshots go out; on resume the clock continues where it stopped (no catch-up burst, nothing dropped).
+// Events: whatever the Sim raises goes out right after the call that raised it: a step, a player's intent or action
+// (a hunter's grab, opening an occupied hide spot, the last survivor at the exit can end the round BETWEEN steps), a
+// player leaving. Every tick drains too, even one that steps nothing (paused, ended), so no event is ever stranded.
+// After the round ends the host clock runs on in wall time (so RoundResult.reelStartAt, stamped on the roundEnd, is
+// reached on every machine at the same moment).
+// Silence: a peer is dropped after tuning.net.pingTimeoutS of silence, except (net.json) the time this page itself
+// was not running (stallCreditS: a level build, a GC) and a peer that is loading its round (loadSilenceS).
 
 import { TUNING } from '../core/config';
 import { Emitter } from '../core/events';
+import HUNT_JSON from '../config/hunt.json';
 import { Rng, freshSeed } from '../core/rng';
 import type {
   Action, AIMemory, FloorId, FullState, GameEvent, GameMode, Intent, LobbyState, MonsterKind, PlayerId, Role,
@@ -89,6 +97,14 @@ export interface NetStats {
   /** session handlers ('lobby'/'event'/'snapshot'/...) that threw; each was logged with console.error */
   handlerErrors: number;
   joinMs: number | null;
+  /** this page's heartbeat came back net.json stallCreditS or more late this many times (each gap was not counted as
+   *  the host's silence), and the longest gap (ms) */
+  stalls: number;
+  stallMsMax: number;
+  /** client: the host said its own game is still loading the round (host silence tolerated up to loadSilenceS) */
+  hostLoading: boolean;
+  /** client: times the clock sync restarted because the host clock jumped (net.json clockJumpMs) */
+  clockJumps: number;
   unordered: boolean;
   link: Record<string, unknown> | null;
   host: HostStats | null;
@@ -110,6 +126,16 @@ export interface HostStats {
   evCharsMax: number;
   /** 'ev' messages that came out over maxRelChars(): each went out without its RoundResult.reel (console.error) */
   oversizeEv: number;
+  /** Sim events that went out between two steps (raised by a player's intent or action, or a player leaving) */
+  eventsBetweenSteps: number;
+  /** a player's intent or action the Sim threw on (logged; the round goes on) */
+  inputErrors: number;
+  /** times this page's loop came back net.json stallCreditS or more late (that gap was not counted as anybody's
+   *  silence), and the longest such gap (ms) */
+  stalls: number;
+  stallMsMax: number;
+  /** hostStart refusals: a hunt round with fewer connected players than hunt.json minPlayers */
+  huntRefused: number;
   players: number;
   simTime: number;
   malformed: number;
@@ -178,6 +204,12 @@ const DT = 1 / TUNING.sim.hz;
 const SNAP_RATIO = TUNING.net.snapshotHz / TUNING.sim.hz;
 const TIMEOUT_MS = TUNING.net.pingTimeoutS * 1000;
 const CHECK_MS = NET.heartbeatCheckS * 1000;
+/** silence that drops a peer (detection lands in [pingTimeoutS - heartbeatCheckS, pingTimeoutS]) */
+const SILENCE_MS = TIMEOUT_MS - CHECK_MS;
+/** ...from a peer that is loading its round */
+const LOAD_SILENCE_MS = NET.loadSilenceS * 1000;
+/** a heartbeat of this page this late: the page was not running, the gap is nobody's silence */
+const STALL_MS = NET.stallCreditS * 1000;
 
 // ───────────────────────────── lazy dependencies (written by other workstreams) ─────────────────────────────
 
@@ -223,6 +255,8 @@ interface Slot {
   role: Role;
   connected: boolean;
   inRound: boolean;
+  /** in this round and no intent from it yet: its game is still loading the round (silence up to LOAD_SILENCE_MS) */
+  loading: boolean;
   lastHeard: number;
 }
 
@@ -241,6 +275,10 @@ class HostCore {
   private snapRate = new RateDivider(SNAP_RATIO);
   private snapSerial = 0;
   private lastNow = performance.now();
+  /** the last tick (stall detection: a tick this much later than the previous one = this page did not run) */
+  private lastBeat = performance.now();
+  /** the round has ended: the host clock then and the page clock (ms) at that moment (endClockNow) */
+  private endClock: { s: number; at: number } | null = null;
   private readonly t0 = performance.now();
   private ticker: Ticker;
   private closed = false;
@@ -250,7 +288,10 @@ class HostCore {
   /** a hostStart that came before the Sim module had loaded (its options) */
   private startQueued: HostStartOptions | null = null;
   private pausedFlag = false;
-  readonly stats = { steps: 0, droppedSteps: 0, maxCatchUp: 0, snapshotsSent: 0, snapBytesLast: 0, snapBytesMax: 0, eventsSent: 0, simErrors: 0, malformed: 0, evCharsMax: 0, oversizeEv: 0 };
+  readonly stats = {
+    steps: 0, droppedSteps: 0, maxCatchUp: 0, snapshotsSent: 0, snapBytesLast: 0, snapBytesMax: 0, eventsSent: 0, simErrors: 0, malformed: 0,
+    evCharsMax: 0, oversizeEv: 0, eventsBetweenSteps: 0, inputErrors: 0, stalls: 0, stallMsMax: 0, huntRefused: 0,
+  };
   onError: (code: NetErrorCode, detail?: string) => void = () => {};
   onNotice: (code: NetNoticeCode, detail?: string) => void = () => {};
   /** host's own session: the lobby right after every change (its loopback copy and 'lobby' event follow a microtask later) */
@@ -287,17 +328,18 @@ class HostCore {
   get simTime(): number { return this.steps * DT; }
 
   // ── clock ──
-  /** Host clock (s): continuous sim time during a round, wall time since creation in the lobby. */
+  /** Host clock (s): continuous sim time during a round, wall time since creation in the lobby. After the round has
+   *  ended (the debrief) it runs on in wall time from where it was, so RoundResult.reelStartAt is reached. */
   clockS(now = performance.now()): number {
     if (!this.sim) return (now - this.t0) / 1000;
-    if (this.simEnded) return this.steps * DT;
+    if (this.simEnded && this.endClock) return this.endClock.s + Math.max(0, now - this.endClock.at) / 1000;
     if (this.pausedFlag) return this.steps * DT + Math.min(this.acc, DT * NET.maxCatchUpSteps);
     return this.steps * DT + Math.min(this.acc + (now - this.lastNow) / 1000, DT * NET.maxCatchUpSteps);
   }
 
   // ── links ──
   addLocal(link: Link, profile: Profile): void {
-    const s: Slot = { id: 'p1', link, local: true, profile: sanitizeProfile(profile), ready: false, role: 'survivor', connected: true, inRound: false, lastHeard: performance.now() };
+    const s: Slot = { id: 'p1', link, local: true, profile: sanitizeProfile(profile), ready: false, role: 'survivor', connected: true, inRound: false, loading: false, lastHeard: performance.now() };
     this.slots.push(s);
     this.bySlotLink.set(link, s);
     link.attach((_ch, d) => this.onMessage(link, d), () => {});
@@ -328,11 +370,20 @@ class HostCore {
     if (!slot) { if (msg.t === 'hello' && this.pending.has(link)) this.onHello(link, msg); return; }
     slot.lastHeard = now;
     switch (msg.t) {
-      case 'intent': if (this.sim && slot.inRound && !this.simEnded) this.sim.applyIntent(slot.id, msg.intent); break;
-      case 'action': if (this.sim && slot.inRound && !this.simEnded) this.sim.applyAction(slot.id, msg.action); break;
+      case 'intent': {
+        slot.loading = false; // its game runs the round: loaded
+        const sim = this.sim;
+        if (sim && slot.inRound && !this.simEnded) this.input(() => sim.applyIntent(slot.id, msg.intent));
+        break;
+      }
+      case 'action': {
+        const sim = this.sim;
+        if (sim && slot.inRound && !this.simEnded) this.input(() => sim.applyAction(slot.id, msg.action));
+        break;
+      }
       case 'ready': slot.ready = msg.ready; this.broadcastLobby(); break;
       case 'profile': slot.profile = sanitizeProfile(msg.profile); this.broadcastLobby(); break;
-      case 'ping': this.send(link, { t: 'pong', c: msg.c, s: this.clockS(now), k: this.epoch }); break;
+      case 'ping': this.send(link, { t: 'pong', c: msg.c, s: this.clockS(now), k: this.epoch, l: this.hostLoading }); break;
       case 'leave': this.dropSlot(slot); break;
       case 'hello': break;
     }
@@ -343,7 +394,7 @@ class HostCore {
     if (msg.version !== PROTOCOL_VERSION) { this.reject(link, 'version_mismatch'); return; }
     const id = this.freeSlotId();
     if (!id) { this.reject(link, 'room_full'); return; }
-    const s: Slot = { id, link, local: false, profile: sanitizeProfile(msg.profile), ready: false, role: 'survivor', connected: true, inRound: false, lastHeard: performance.now() };
+    const s: Slot = { id, link, local: false, profile: sanitizeProfile(msg.profile), ready: false, role: 'survivor', connected: true, inRound: false, loading: false, lastHeard: performance.now() };
     this.slots.push(s);
     this.slots.sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }));
     this.bySlotLink.set(link, s);
@@ -377,7 +428,11 @@ class HostCore {
     const link = slot.link;
     slot.link = null;
     if (link) { this.bySlotLink.delete(link); link.close(); }
-    if (this.sim && slot.inRound) { if (!this.simEnded) this.sim.playerLeft(slot.id); } else this.slots = this.slots.filter((s) => s !== slot);
+    const sim = this.sim;
+    if (sim && slot.inRound) {
+      // the Sim may answer at once ('spectator', or the round ends when the last survivor left): out now
+      if (!this.simEnded) this.input(() => sim.playerLeft(slot.id));
+    } else this.slots = this.slots.filter((s) => s !== slot);
     this.broadcastLobby();
   }
 
@@ -385,7 +440,8 @@ class HostCore {
   lobbyState(): LobbyState {
     return {
       code: this.code?.display ?? '',
-      players: this.slots.map((s) => ({ id: s.id, name: s.profile.name, outfit: s.profile.outfit, gear: [...s.profile.gear], role: s.role, ready: s.ready, connected: s.connected })),
+      // inRound: playing the running round (false: joined after it started, waits in the lobby; always false between rounds)
+      players: this.slots.map((s) => ({ id: s.id, name: s.profile.name, outfit: s.profile.outfit, gear: [...s.profile.gear], role: s.role, ready: s.ready, connected: s.connected, inRound: this.sim !== null && s.inRound })),
       ...this.setupState,
       hostId: 'p1',
       inRound: this.sim !== null,
@@ -412,6 +468,14 @@ class HostCore {
   start(opts: HostStartOptions = {}): void {
     if (this.closed) return;
     if (this.sim && !this.simEnded) { console.warn('[net] hostStart ignored: a round is running'); return; }
+    // DECISIONS 14: one player drives the monster, somebody has to survive
+    const connected = this.slots.filter((s) => s.connected).length;
+    if (this.setupState.mode === 'hunt' && connected < HUNT_JSON.minPlayers) {
+      this.stats.huntRefused++;
+      console.warn(`[net] hostStart refused: a hunt round needs ${HUNT_JSON.minPlayers} players, ${connected} connected`);
+      this.onError('hunt_needs_players', `a hunt round needs ${HUNT_JSON.minPlayers} players (hunt.json minPlayers), ${connected} connected`);
+      return;
+    }
     if (!this.depsReady) { this.startQueued = { ...opts }; return; }
     if (!this.simFactory || !this.simHost) { this.simFailed('no Sim implementation: src/sim/sim.ts (export class Sim) is missing or failed to load', null); return; }
 
@@ -447,13 +511,14 @@ class HostCore {
 
     this.sim = sim;
     this.simEnded = false;
+    this.endClock = null;
     this.pausedFlag = false;
     this.epoch++;
     this.steps = 0;
     this.acc = 0;
     this.snapRate.reset();
     this.lastNow = performance.now();
-    for (const s of this.slots) { s.inRound = s.connected; s.role = s.id === monsterId ? 'monster' : 'survivor'; }
+    for (const s of this.slots) { s.inRound = s.connected; s.loading = s.connected; s.role = s.id === monsterId ? 'monster' : 'survivor'; }
     this.broadcastLobby();
 
     const batches = new Map<Slot, GameEvent[]>();
@@ -499,10 +564,11 @@ class HostCore {
   private resetToLobby(announce: boolean): void {
     this.sim = null;
     this.simEnded = false;
+    this.endClock = null;
     this.pausedFlag = false;
     this.epoch++;
     this.slots = this.slots.filter((s) => s.connected);
-    for (const s of this.slots) { s.ready = false; s.inRound = false; s.role = 'survivor'; }
+    for (const s of this.slots) { s.ready = false; s.inRound = false; s.loading = false; s.role = 'survivor'; }
     if (announce) {
       const ev = encodeHost({ t: 'ev', k: this.epoch, events: [{ e: 'phase', phase: 'lobby' }] });
       for (const s of this.slots) s.link?.send('rel', ev);
@@ -510,14 +576,63 @@ class HostCore {
     this.broadcastLobby();
   }
 
+  /** The host's own game is still loading the running round (no intent from the local player yet): its main thread may
+   *  stall for seconds, so the pongs tell the players to bear with a silent host (net.json loadSilenceS). */
+  get hostLoading(): boolean {
+    if (!this.sim || this.simEnded) return false;
+    const me = this.slots.find((s) => s.local);
+    return !!me && me.inRound && me.loading;
+  }
+
+  /** A player's intent / action / leaving into the Sim, then whatever the Sim raised goes out at once. A Sim that
+   *  throws on one input is logged and counted (stats.inputErrors); the round goes on. */
+  private input(fn: () => void): void {
+    try { fn(); } catch (e) { this.stats.inputErrors++; console.error('[net] the Sim threw on a player input', e); }
+    this.pump();
+  }
+
+  /** Every event the Sim holds goes out now (counted in stats.eventsBetweenSteps: none of them came from a step), and
+   *  a round the Sim has ended is closed here (last snapshot, lobby). Safe to call at any time. */
+  private pump(): void {
+    const sim = this.sim;
+    if (!sim) return;
+    const batches = new Map<Slot, GameEvent[]>();
+    try {
+      const drained = sim.drainEvents();
+      if (drained.length === 0 && (this.simEnded || !sim.ended)) return;
+      this.stats.eventsBetweenSteps += drained.length;
+      const ending = sim.ended && !this.simEnded;
+      this.collect(drained, batches);
+      this.flush(batches);
+      if (ending) { this.sendSnapshot(); this.markEnded(); }
+    } catch (e) {
+      try { this.flush(batches); } catch { /* a Sim event the codec cannot encode */ }
+      this.simFailed('the Sim failed between steps', e);
+    }
+  }
+
+  /** This page did not run for gapMs (a level build, a GC, a stalled tab): nobody was silent meanwhile, whatever they
+   *  sent is queued and is handled right after this tick. */
+  private creditStall(gapMs: number, now: number): void {
+    this.stats.stalls++;
+    if (gapMs > this.stats.stallMsMax) this.stats.stallMsMax = Math.round(gapMs);
+    for (const s of this.slots) s.lastHeard = Math.min(now, s.lastHeard + gapMs);
+    for (const [link, since] of this.pending) this.pending.set(link, Math.min(now, since + gapMs));
+  }
+
   private tick(): void {
     if (this.closed) return;
     const now = performance.now();
+    const gap = now - this.lastBeat;
+    this.lastBeat = now;
+    if (gap >= STALL_MS) this.creditStall(gap, now);
     const elapsed = Math.max(0, (now - this.lastNow) / 1000);
     this.lastNow = now;
     this.checkTimeouts(now);
     const sim = this.sim;
-    if (!sim || this.simEnded || this.pausedFlag) return; // paused: lastNow keeps moving, so no time piles up
+    if (!sim) return;
+    // nothing steps (ended, or paused: lastNow keeps moving, so no time piles up), but nothing raised is left behind
+    if (this.simEnded || this.pausedFlag) { this.pump(); return; }
     this.acc += elapsed;
     let n = 0;
     let snapDue = false;
@@ -534,8 +649,11 @@ class HostCore {
         if (sim.ended) break;
       }
       // Events raised BETWEEN steps (an action that ends the round: a hunter's grab, opening an occupied hide
-      // spot, the last survivor leaving) must go out too, even on a tick that ran no step.
-      this.collect(sim.drainEvents(), batches);
+      // spot, the last survivor leaving) must go out too, even on a tick that ran no step. input() already sends
+      // them at once; this is the backstop for anything else that raises one outside step().
+      const late = sim.drainEvents();
+      this.stats.eventsBetweenSteps += late.length;
+      this.collect(late, batches);
       if (this.acc >= DT) { const drop = Math.floor(this.acc / DT); this.stats.droppedSteps += drop; this.acc -= drop * DT; }
       if (n > this.stats.maxCatchUp) this.stats.maxCatchUp = n;
       this.flush(batches);
@@ -547,7 +665,22 @@ class HostCore {
       this.simFailed(`Sim threw at step ${this.steps + 1}`, e);
       return;
     }
-    if (sim.ended) { this.simEnded = true; this.broadcastLobby(); }
+    if (sim.ended) this.markEnded();
+  }
+
+  /** The round is over: the host clock goes on in wall time from where it is (see endClockNow), the lobby says so. */
+  private markEnded(): void {
+    this.endClockNow();
+    this.simEnded = true;
+    this.broadcastLobby();
+  }
+
+  /** The host clock at the moment the round ends, taken once (by the roundEnd's reelStartAt, or markEnded) while the
+   *  clock still runs as sim time: from then on it continues in wall time from that value, with no jump, so the
+   *  players' ping/pong clocks stay right and everyone reaches reelStartAt at the same moment. */
+  private endClockNow(): number {
+    if (!this.endClock) { const now = performance.now(); this.endClock = { s: this.clockS(now), at: now }; }
+    return this.endClock.s;
   }
 
   private recipients(to: 'all' | 'hunter' | PlayerId): Slot[] {
@@ -556,9 +689,19 @@ class HostCore {
     return this.slots.filter((s) => s.id === to && s.inRound && s.connected);
   }
 
+  /** When every player starts the highlight reel (RoundResult.reelStartAt, host clock): the round's end (the
+   *  host clock then, which goes on in wall time from there) + the client's end-screen delay + the time the
+   *  roundEnd needs to reach everyone (net.json reelStartMarginS; solo: none). */
+  private reelStartAt(): number {
+    return this.endClockNow() + TUNING.round.endScreenDelayS + (this.solo ? 0 : NET.reelStartMarginS);
+  }
+
   private collect(drained: Array<{ to: 'all' | 'hunter' | PlayerId; ev: GameEvent }>, batches: Map<Slot, GameEvent[]>): void {
-    for (const { to, ev } of drained) {
+    for (const item of drained) {
+      const to = item.to;
+      let ev = item.ev;
       if (ev.e === 'roundStart') continue; // the session sends roundStart itself, first, to everyone
+      if (ev.e === 'roundEnd') ev = { ...ev, result: { ...ev.result, reelStartAt: this.reelStartAt() } };
       for (const s of this.recipients(to)) {
         let b = batches.get(s);
         if (!b) { b = []; batches.set(s, b); }
@@ -609,7 +752,9 @@ class HostCore {
       if (now - since > NET.helloTimeoutS * 1000) { this.pending.delete(link); link.close(); }
     }
     for (const s of this.slots) {
-      if (!s.local && s.connected && now - s.lastHeard > TIMEOUT_MS - CHECK_MS) this.dropSlot(s);
+      // a player still loading this round may be silent longer (its main thread builds the level)
+      const limit = s.loading && this.sim ? LOAD_SILENCE_MS : SILENCE_MS;
+      if (!s.local && s.connected && now - s.lastHeard > limit) this.dropSlot(s);
     }
   }
 
@@ -644,9 +789,14 @@ class ClientSession implements Session {
   private resultSeen = false;
   private epoch = 0;
   private em = new Emitter<SessionEvents>();
-  private clock = new ClockSync(NET.clockSamples);
+  private clock = new ClockSync(NET.clockSamples, NET.clockRttSlackMs, NET.clockJumpMs);
   private lastHeard = performance.now();
   private lastPing = -Infinity;
+  /** this page's last heartbeat (a late one = this page did not run: that gap is not the host's silence) */
+  private lastBeat = performance.now();
+  /** the host's own game is loading the round (from roundStart until a pong says it has loaded): its main thread may
+   *  be busy for seconds, silence is tolerated up to net.json loadSilenceS */
+  private hostLoading = false;
   private timer: ReturnType<typeof setInterval>;
   private closedFlag = false;
   private welcomed = false;
@@ -654,7 +804,7 @@ class ClientSession implements Session {
   private latest: { time: number; recvMs: number } | null = null;
   private joinWaiter: { resolve: () => void; reject: (e: Error) => void } | null = null;
   private readonly onPageHide = () => this.closeNow(true);
-  private readonly st = { snapshots: 0, snapFirst: -1, snapLast: -1, stale: 0, events: 0, malformed: 0, handlerErrors: 0, joinMs: null as number | null };
+  private readonly st = { snapshots: 0, snapFirst: -1, snapLast: -1, stale: 0, events: 0, malformed: 0, handlerErrors: 0, joinMs: null as number | null, stalls: 0, stallMsMax: 0 };
 
   constructor(
     readonly role: 'solo' | 'host' | 'client',
@@ -727,7 +877,7 @@ class ClientSession implements Session {
         if (m.k !== this.epoch) { this.epoch = m.k; this.lastTick = -1; this.latest = null; this.roundOver = false; this.resultSeen = false; }
         for (const ev of m.events) {
           this.st.events++;
-          if (ev.e === 'roundStart') { this.roundActive = true; this.ping(now); } else if (ev.e === 'phase' && ev.phase === 'lobby') this.roundActive = false;
+          if (ev.e === 'roundStart') { this.roundActive = true; this.hostLoading = true; this.ping(now); } else if (ev.e === 'phase' && ev.phase === 'lobby') { this.roundActive = false; this.hostLoading = false; }
           else if (ev.e === 'phase' && ev.phase === 'ended') this.roundOver = true;
           else if (ev.e === 'roundEnd') { this.roundOver = true; this.resultSeen = true; }
           this.em.emit('event', ev);
@@ -746,6 +896,7 @@ class ClientSession implements Session {
         return;
       case 'pong':
         this.clock.add(m.c, now, m.s, m.k);
+        if (m.k >= this.epoch) this.hostLoading = m.l; // an older epoch's pong says nothing about this round
         return;
       case 'reject':
         if (this.joinWaiter) this.failJoin(new NetError(m.code));
@@ -765,7 +916,16 @@ class ClientSession implements Session {
   private heartbeat(): void {
     if (this.closedFlag) return;
     const now = performance.now();
-    if (this.role === 'client' && now - this.lastHeard > TIMEOUT_MS - CHECK_MS) {
+    const gap = now - this.lastBeat;
+    this.lastBeat = now;
+    if (gap >= STALL_MS) {
+      // this page was not running (a level build, a GC): what the host sent meanwhile is still queued and is handled
+      // right after this beat; only the time this page was awake counts as the host's silence
+      this.st.stalls++;
+      if (gap > this.st.stallMsMax) this.st.stallMsMax = Math.round(gap);
+      this.lastHeard = Math.min(now, this.lastHeard + gap);
+    }
+    if (this.role === 'client' && now - this.lastHeard > (this.hostLoading && this.roundActive ? LOAD_SILENCE_MS : SILENCE_MS)) {
       if (this.joinWaiter) this.failJoin(new NetError('timeout', 'host silent'));
       else this.hostGone('host_left');
       return;
@@ -882,6 +1042,10 @@ class ClientSession implements Session {
       malformed: st.malformed,
       handlerErrors: st.handlerErrors,
       joinMs: st.joinMs,
+      stalls: st.stalls,
+      stallMsMax: st.stallMsMax,
+      hostLoading: this.hostLoading,
+      clockJumps: this.clock.jumps,
       unordered: this.link.unordered,
       link: this.link.describe?.() ?? null,
       host: core ? { ticker: core.tickerKind, ...core.stats, paused: core.paused, players: core.playerCount, simTime: core.simTime } : null,

@@ -25,7 +25,7 @@ import {
   isBasinZone, lightAnchorWorld, localBoxToWorld, localToWorld, opposite, openingWidth, parseColor, portraitFaceWorld, propBoxes, propLocalBounds,
   resolveFloor, rotXZ, round3, rv, sideFromDir, sideYaw, cameraYaw, stampGates, wrap,
   type BandSpec, type FixtureDef, type FloorParams, type LightRule, type PanelSpec, type PropRule, type ResolvedFloor, type SignRule, type SolidBox,
-  type TemplateDef, type ZoneDef,
+  type SkeletonKind, type TemplateDef, type ZoneDef,
 } from './catalog';
 
 const NOTES = notesJson as unknown as { notes: Array<{ id: string; floor: string }> };
@@ -74,6 +74,22 @@ interface Run {
   cells: number[];
 }
 
+/** The wing of an 'L' / 'T' skeleton (building cells): x0 = first column, w = width (2 bands + 2 arms + court),
+ *  court = courtyard columns between the arms, len = rows of the arms (from the far corridor to the ring's north
+ *  corridor, exclusive; the last bandDepth of them are the ring's north band rows). */
+interface Wing { x0: number; w: number; court: number; len: number }
+/** Template choice of the plan being drawn (Generator.leastUsed / noteTpl) for the free band functions. */
+interface Dealer { deal(list: readonly string[], rng: Rng): string; note(tpl: string): void }
+/** A band of rooms facing a corridor: dir = the side of the corridor the rooms are on; line = the world row (north /
+ *  south) or column (west / east) of the rooms' front cells. */
+interface BandLine { dir: 'north' | 'south' | 'west' | 'east'; line: number }
+
+/** North band segments of a winged plan, in the order multiBand fills them: the ring's north band west and east of
+ *  the wing, the wing's far band, the wing's west and east bands above the junction rooms. */
+function wingSegments(W: number, nb: number, g: Wing): number[] {
+  return [g.x0, W - g.x0 - g.w, g.w, g.len - nb, g.len - nb];
+}
+
 interface SpotCand { pos: Vec3; stand: Vec3; room: Room; zone: string; surface: boolean; propId?: string }
 
 /**
@@ -83,23 +99,51 @@ interface SpotCand { pos: Vec3; stand: Vec3; room: Room; zone: string; surface: 
  */
 export function generateLevel(floor: FloorId, seed: number, opts: GenOptions = {}): LevelLayout {
   const rf = resolveFloor(floor);
-  const tries = Math.max(1, rf.def.params.generatorAttempts ?? 1);
-  let last: LevelLayout | null = null;
+  const tries = Math.max(0, opts.maxAttempts ?? rf.def.params.generatorAttempts ?? 1);
+  let out: LevelLayout | null = null;
+  let skeleton: SkeletonKind = 'ring';
   const fails: string[] = [];
+  const log: typeof lastGenStats.attempts = [];
   for (let attempt = 0; attempt < tries; attempt++) {
-    const g = new HotelGen(rf, seed >>> 0, attempt);
-    last = g.run();
-    if (!g.selfCheck.length) break;
-    fails.push(`#${attempt}: ${g.selfCheck.join(', ')}`);
+    const g = new HotelGen(rf, seed >>> 0, attempt, opts.skeleton ?? null);
+    const L = g.run();
+    skeleton = g.skeleton;
+    log.push({ skeleton: g.skeleton, selfCheck: g.selfCheck, skipped: lastGenStats.skipped, relaxed: lastGenStats.relaxed, exit: { ...lastGenStats.exit } });
+    if (!g.selfCheck.length) { out = L; break; }
+    fails.push(`#${attempt} ${g.skeleton}: ${g.selfCheck.join(', ')}`);
+  }
+  lastGenStats.fallback = !out;
+  if (!out) {
+    // every attempt missed its own fairness check: never hand out a failing layout. The floor's fallback plan
+    // (params.fallback: a seed and skeleton whose first attempt passes, kept so by the generator test) under the
+    // requested seed: still a pure function of (floor, seed), so every peer builds the same.
+    const fb = fallbackLevel(floor);
+    out = { ...fb.layout, seed: seed >>> 0 };
+    skeleton = fb.skeleton;
+    if (fb.selfCheck.length) fails.push(`fallback: ${fb.selfCheck.join(', ')}`);
   }
   lastGenStats.attemptFailures = fails;
-  return opts.monster ? withoutDressing(last!, opts.monster) : last!;
+  lastGenStats.attempts = log;
+  lastGenStats.skeleton = skeleton;
+  return opts.monster ? withoutDressing(out, opts.monster) : out;
+}
+
+/** The floor's fallback layout (params.fallback seed + skeleton, first attempt) and its self-check misses (none
+ *  expected: the generator test fails otherwise). */
+export function fallbackLevel(floor: FloorId): { layout: LevelLayout; skeleton: SkeletonKind; selfCheck: string[] } {
+  const rf = resolveFloor(floor);
+  const fb = rf.def.params.fallback ?? { seed: 0, skeleton: 'ring' as SkeletonKind };
+  const g = new HotelGen(rf, fb.seed >>> 0, 0, fb.skeleton);
+  const layout = g.run();
+  return { layout, skeleton: g.skeleton, selfCheck: g.selfCheck };
 }
 
 /** generateLevel options. monster: the round's monster; dressing that would double it (the boutique mannequins when
  *  the monster is the Mannequins) is left out. Everything else is identical for every monster, so host and clients
- *  only need to agree on the monster (it travels in RoundStart). */
-export interface GenOptions { monster?: MonsterKind }
+ *  only need to agree on the monster (it travels in RoundStart). skeleton: force a corridor skeleton (tests, the map
+ *  sandbox); maxAttempts: override params.generatorAttempts (tests: 0 goes straight to the fallback). The game passes
+ *  only monster. */
+export interface GenOptions { monster?: MonsterKind; skeleton?: SkeletonKind; maxAttempts?: number }
 
 /** The layout without the props of rules marked unlessMonster = monster (their ids are listed in
  *  layout.shotTargets kind 'dressing:<monster>'). Pure; the input is not changed. */
@@ -110,8 +154,11 @@ export function withoutDressing(L: LevelLayout, monster: MonsterKind): LevelLayo
 }
 
 /** Debug side-channel of the last generation (placement failures), for tests and the debug PNG tool. */
-export const lastGenStats: { skipped: string[]; relaxed: string[]; reasons: Record<string, number>; attemptFailures: string[] } =
-  { skipped: [], relaxed: [], reasons: {}, attemptFailures: [] };
+export const lastGenStats: { skipped: string[]; relaxed: string[]; reasons: Record<string, number>; attemptFailures: string[]; skeleton: SkeletonKind; fallback: boolean;
+  attempts: Array<{ skeleton: SkeletonKind; selfCheck: string[]; skipped: string[]; relaxed: string[]; exit: { planM: number; rasterM: number } }>;
+  /** the last attempt's exit walk: the plan's estimate and the self-check's raster measurement (m) */
+  exit: { planM: number; rasterM: number } } =
+  { skipped: [], relaxed: [], reasons: {}, attemptFailures: [], skeleton: 'ring', fallback: false, attempts: [], exit: { planM: 0, rasterM: 0 } };
 const REASONS: Record<string, number> = {};
 function why(r: string): null { REASONS[r] = (REASONS[r] ?? 0) + 1; return null; }
 
@@ -158,11 +205,13 @@ class HotelGen {
   private spawnYaw = 0;
   private panel: LevelLayout['panel'] | null = null;
   private stats = { skipped: [] as string[], relaxed: [] as string[] };
+  /** the corridor skeleton this attempt built */
+  skeleton: SkeletonKind = 'ring';
 
   /** fairness checks this attempt missed (empty = accepted) */
   selfCheck: string[] = [];
 
-  constructor(private readonly rf: ResolvedFloor, private readonly seed: number, attempt = 0) {
+  constructor(private readonly rf: ResolvedFloor, private readonly seed: number, attempt = 0, private readonly forceSkeleton: SkeletonKind | null = null) {
     this.P = rf.def.params;
     this.Z = rf.def.zones;
     this.T = rf.def.templates;
@@ -179,7 +228,9 @@ class HotelGen {
     const rSigns = this.root.fork('signs');
     const rItems = this.root.fork('items');
     const rAnoms = this.root.fork('anomalies');
-    this.plan(rPlan);
+    // the skeleton follows the seed alone (every attempt of a seed builds the same skeleton)
+    const rSkel = new Rng((this.seed ^ 0x5ce1e7a) >>> 0);
+    this.plan(rPlan, rSkel);
     this.connect(rDoors);
     this.buildEdges(rEdges);
     this.buildRaster();
@@ -216,10 +267,28 @@ class HotelGen {
     const inside = { x: L.exit.pos.x + dsin(L.exit.yaw) * 0.8, y: 0, z: L.exit.pos.z + dcos(L.exit.yaw) * 0.8 };
     const de = dSpawn[this.raster.at(inside.x, inside.z)];
     if (!(de >= P.minExitDistance * SC.exitFactor + SC.exitSlackM)) out.push(`exit ${de.toFixed(1)}m`);
+    lastGenStats.exit = { planM: this.planExitM, rasterM: de };
     const kinds = objectiveKinds(P);
     const nObj = L.items.filter((i) => kinds.some((k) => k.item === i.kind)).length;
     const want = kinds.reduce((a, k) => a + k.count, 0);
     if (nObj !== want) out.push(`objective items ${nObj}/${want}`);
+    // every objective item can be picked up: a free raster cell reachable from the spawn without keys within
+    // selfCheck.itemReachM of it (an item on a nightstand boxed in by a bed and a turned armchair was not)
+    {
+      const r = this.raster, reachM = SC.itemReachM ?? Infinity;
+      const R0 = Math.ceil(reachM / r.res);
+      for (const it of L.items.filter((i) => kinds.some((k) => k.item === i.kind))) {
+        const ix0 = Math.floor(it.pos.x / r.res), iz0 = Math.floor(it.pos.z / r.res);
+        let ok = false;
+        for (let dz = -R0; dz <= R0 && !ok; dz++) for (let dx = -R0; dx <= R0 && !ok; dx++) {
+          const ix = ix0 + dx, iz = iz0 + dz;
+          if (ix < 0 || iz < 0 || ix >= r.nx || iz >= r.nz) continue;
+          const i = iz * r.nx + ix, c = r.centre(i);
+          if (dhypot(c.x - it.pos.x, c.z - it.pos.z) <= reachM && r.isFree(i) && Number.isFinite(dSpawn[i])) ok = true;
+        }
+        if (!ok) out.push(`item ${it.id} out of reach`);
+      }
+    }
     const req = this.stats.skipped.filter((x) => x.includes('REQUIRED'));
     if (req.length) out.push(`required ${req.join('/')}`);
     // every free raster cell reachable from the spawn (doors as passages, locked or not)
@@ -242,15 +311,31 @@ class HotelGen {
 
   /** Raster distance to the 2nd-nearest distinct hide spot exit (hide spots of unlocked rooms) for every cell.
    *  Dijkstra with two labels per cell (the two nearest distinct sources so far): a source is only pushed into a cell
-   *  when it improves one of them, so each source floods only its own 2nd-order region. */
+   *  when it improves one of them, so each source floods only its own 2nd-order region. The labels are kept, so a
+   *  hide spot added later floods in incrementally (addHideSource). */
   private hideField2(): Float64Array {
     const r = this.raster;
+    const n = r.nx * r.nz;
+    const F = {
+      t1d: new Float64Array(n).fill(Infinity), t2d: new Float64Array(n).fill(Infinity),
+      t1s: new Int32Array(n).fill(-1), t2s: new Int32Array(n).fill(-1), passA: new Uint8Array(n), sources: 0,
+    };
+    for (let i = 0; i < n; i++) F.passA[i] = r.voids[i] === 0 && r.block[i] === 0 && (r.gate[i] < 0 || !this.doors[r.gate[i]].lockedAtStart) ? 1 : 0;
+    this.hf2 = F;
     const src = this.hide.filter((h) => !this.rooms.find((x) => x.id === h.room)?.locked).map((h) => h.exit);
-    const n = r.nx * r.nz, ns = Math.max(1, src.length);
-    const t1d = new Float64Array(n).fill(Infinity), t2d = new Float64Array(n).fill(Infinity);
-    const t1s = new Int32Array(n).fill(-1), t2s = new Int32Array(n).fill(-1);
-    const passA = new Uint8Array(n);
-    for (let i = 0; i < n; i++) passA[i] = r.voids[i] === 0 && r.block[i] === 0 && (r.gate[i] < 0 || !this.doors[r.gate[i]].lockedAtStart) ? 1 : 0;
+    this.floodHide2(src);
+    return F.t2d;
+  }
+
+  /** The kept 2-label field of hideField2(); null until it ran. */
+  private hf2: { t1d: Float64Array; t2d: Float64Array; t1s: Int32Array; t2s: Int32Array; passA: Uint8Array; sources: number } | null = null;
+
+  /** Flood new hide exits into the kept 2-label field (new obstacles since hideField2 are not seen: the self-check
+   *  recomputes from scratch). */
+  private floodHide2(src: Vec3[]): void {
+    const r = this.raster, F = this.hf2!;
+    const { t1d, t2d, t1s, t2s, passA } = F;
+    const NS = 1 << 16; // heap code = cell * NS + source
     const heap = new MinHeap();
     /** offer distance d from source k to cell j; true if it became one of the cell's two labels */
     const relax = (j: number, k: number, d: number): boolean => {
@@ -264,11 +349,11 @@ class HotelGen {
       if (d < t2d[j]) { t2s[j] = k; t2d[j] = d; return true; }
       return false;
     };
-    src.forEach((p, k) => { const i = r.at(p.x, p.z); if (i >= 0 && relax(i, k, 0)) heap.push(i * ns + k, 0); });
+    for (const p of src) { const k = F.sources++; const i = r.at(p.x, p.z); if (i >= 0 && relax(i, k, 0)) heap.push(i * NS + k, 0); }
     const D = r.res * Math.SQRT2, O = r.res;
     while (heap.size) {
       const code = heap.pop(), d = heap.key;
-      const i = Math.floor(code / ns), k = code - i * ns;
+      const i = Math.floor(code / NS), k = code - i * NS;
       if (!((t1s[i] === k && t1d[i] === d) || (t2s[i] === k && t2d[i] === d))) continue; // stale
       const ix = i % r.nx, iz = Math.floor(i / r.nx);
       for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
@@ -279,16 +364,16 @@ class HotelGen {
         if (!passA[j]) continue;
         if (dx && dz && (!passA[iz * r.nx + jx] || !passA[jz * r.nx + ix])) continue;
         const nd = d + (dx && dz ? D : O);
-        if (relax(j, k, nd)) heap.push(j * ns + k, nd);
+        if (relax(j, k, nd)) heap.push(j * NS + k, nd);
       }
     }
-    return t2d;
   }
 
-  /** Worst 2nd-nearest hide distance over free raster cells reachable from the spawn (dSpawn finite). */
-  private worstHide2(dSpawn: Float64Array): { d: number; i: number } {
+  /** Worst 2nd-nearest hide distance over free raster cells reachable from the spawn (dSpawn finite). fresh = false
+   *  reads the kept field (after incremental floods) instead of recomputing it. */
+  private worstHide2(dSpawn: Float64Array, fresh = true): { d: number; i: number } {
     const r = this.raster;
-    const d2 = this.hideField2();
+    const d2 = fresh || !this.hf2 ? this.hideField2() : this.hf2.t2d;
     let wd = 0, wi = -1;
     for (let i = 0; i < d2.length; i++) {
       if (!r.isFree(i) || !Number.isFinite(dSpawn[i]) || r.gate[i] >= 0) continue;
@@ -328,9 +413,22 @@ class HotelGen {
     }
   }
 
-  private plan(rng: Rng): void {
-    if (this.rf.def.generator === 'bands') this.planBands(rng);
-    else this.planRing(rng);
+  private plan(rng: Rng, rSkel: Rng): void {
+    // the skeleton is the seed's; the plan is re-drawn (same rng, next draws) while the walk from the start hall to
+    // the exit along the corridors is clearly too short for the self-check (selfCheck.planTries, planExitMarginM)
+    const kind = this.skeletonKind(rSkel);
+    const SC = this.P.selfCheck;
+    const tries = Math.max(1, SC.planTries ?? 1);
+    const skipped0 = this.stats.skipped.length;
+    for (let t = 0; t < tries; t++) {
+      this.rooms = [];
+      this.tplUsed = {};
+      this.stats.skipped.length = skipped0;
+      if (this.rf.def.generator === 'bands') this.planBands(rng, kind);
+      else this.planRing(rng, kind);
+      this.planExitM = this.planExitEstimate();
+      if (this.planExitM >= this.P.minExitDistance * SC.exitFactor + SC.exitSlackM + (SC.planExitMarginM ?? 0)) break;
+    }
     // cells array
     this.cells = [];
     for (let cz = 0; cz < this.h; cz++) {
@@ -347,24 +445,36 @@ class HotelGen {
     }
   }
 
-  private planRing(rng: Rng): void {
+  private planRing(rng: Rng, kind: SkeletonKind): void {
     const P = this.P;
     const nb = P.bandDepth, cd = P.coreDepth, m = P.margin;
-    // (width, south blocks) pairs whose guest-room count is inside params.guestRooms:
-    // north band W/2 + west and east bands cd + south band (W - office - hall - lounge) / 2
-    const plans: Array<{ W: number; combo: number[] }> = [];
-    for (let hw = Math.ceil(P.buildingWidth[0] / 2); hw <= Math.floor(P.buildingWidth[1] / 2); hw++) {
-      for (const combo of P.southBlocks) {
-        const rest = 2 * hw - (combo[0] + combo[1] + combo[2]);
-        if (rest < 0 || rest % 2) continue;
-        const guests = hw + cd + rest / 2;
-        if (guests >= P.guestRooms[0] && guests <= P.guestRooms[1]) plans.push({ W: 2 * hw, combo });
+    // (width, south blocks, wing) whose guest-room count is inside params.guestRooms:
+    // north band segments / 2 + west and east bands cd + south band (W - office - hall - lounge) / 2
+    const build = (k: SkeletonKind): Array<{ W: number; combo: number[]; wing: Wing | null }> => {
+      const out: Array<{ W: number; combo: number[]; wing: Wing | null }> = [];
+      for (let hw = Math.ceil(P.buildingWidth[0] / 2); hw <= Math.floor(P.buildingWidth[1] / 2); hw++) {
+        for (const combo of P.southBlocks) {
+          const rest = 2 * hw - (combo[0] + combo[1] + combo[2]);
+          if (rest < 0 || rest % 2) continue;
+          for (const wing of this.wingOptions(k, 2 * hw, nb)) {
+            const segs = wing ? wingSegments(2 * hw, nb, wing) : [2 * hw];
+            if (segs.some((s) => s % 2)) continue;
+            const guests = segs.reduce((a, s) => a + s / 2, 0) + cd + rest / 2;
+            if (guests >= P.guestRooms[0] && guests <= P.guestRooms[1]) out.push({ W: 2 * hw, combo, wing });
+          }
+        }
       }
-    }
+      return out;
+    };
+    let plans = build(kind);
+    if (!plans.length) plans = build('ring');
     if (!plans.length) throw new Error(`floors.json: no buildingWidth x southBlocks gives guestRooms ${P.guestRooms.join('..')}`);
-    const { W, combo } = rng.pick(plans);
+    const { W, combo, wing } = rng.pick(plans);
+    this.skeleton = wing ? kind : 'ring';
     const prot = rng.int(P.receptionProtrude[0], P.receptionProtrude[1]);
-    const zNC = nb, zC0 = nb + 1, zSC = nb + cd + 1, zS0 = nb + cd + 2, zP0 = zS0 + nb, zVest = zP0 + prot;
+    // a wing adds rows north of the ring: its far band and corridor, then its arms down to the north corridor
+    const off = wing ? wing.len + 1 : 0;
+    const zNC = off + nb, zC0 = zNC + 1, zSC = zNC + cd + 1, zS0 = zSC + 1, zP0 = zS0 + nb, zVest = zP0 + prot;
     const xWC = nb, xC0 = nb + 1, xEC = W - nb - 1;
     this.w = W + 2 * m;
     this.h = zVest + 1 + 2 * m;
@@ -378,25 +488,26 @@ class HotelGen {
     for (let bz = zC0; bz < zC0 + cd; bz++) { this.assign(corr, X(xWC), Zc(bz)); this.assign(corr, X(xEC), Zc(bz)); }
 
     const guest: Room[] = [];
-    const guestRoom = (fr: Frame, pairIdx: number): void => {
+    const guestRoom = (fr: Frame): void => {
       // bath at u = 1; the frame is mirrored by the caller so neighbours share bathroom walls
-      void pairIdx;
       const r = this.newRoom(`room:?${guest.length}`, 'guest_room', fr);
       this.fillFrame(r, 2, nb, (u, v) => (v === 0 ? (u === 0 ? 'entry' : 'bath') : 'bed'));
       guest.push(r);
     };
-    // north band: front = +Z (corridor south of the rooms), back = -Z
-    for (let k = 0; k < W / 2; k++) {
-      const bx0 = 2 * k;
-      const even = k % 2 === 0;
-      guestRoom({ ox: X(even ? bx0 : bx0 + 1), oz: Zc(nb - 1), du: [even ? 1 : -1, 0], dv: [0, -1] }, k);
-    }
+    /** guest rooms in pairs along a band line from a0 (world cell), len cells */
+    const guestRun = (bl: BandLine, a0: number, len: number): void => {
+      for (let k = 0; k < len / 2; k++) guestRoom(this.bandFrame(bl, a0 + 2 * k, true, k % 2 === 0));
+    };
+    // north band: front = +Z (corridor south of the rooms), back = -Z; split around the wing
+    const north: BandLine = { dir: 'north', line: Zc(zNC - 1) };
+    if (!wing) guestRun(north, X(0), W);
+    else { guestRun(north, X(0), wing.x0); guestRun(north, X(wing.x0 + wing.w), W - wing.x0 - wing.w); }
     // west / east bands: front faces the arm
     for (let j = 0; j < cd / 2; j++) {
-      const z0 = zC0 + 2 * j;
+      const z0 = Zc(zC0 + 2 * j);
       const even = j % 2 === 0;
-      guestRoom({ ox: X(nb - 1), oz: Zc(even ? z0 : z0 + 1), du: [0, even ? 1 : -1], dv: [-1, 0] }, j);
-      guestRoom({ ox: X(W - nb), oz: Zc(even ? z0 : z0 + 1), du: [0, even ? 1 : -1], dv: [1, 0] }, j);
+      guestRoom(this.bandFrame({ dir: 'west', line: X(nb - 1) }, z0, true, even));
+      guestRoom(this.bandFrame({ dir: 'east', line: X(W - nb) }, z0, true, even));
     }
     // south band
     const [ow, rw, lw] = combo;
@@ -408,14 +519,9 @@ class HotelGen {
     const xOffice = officeWest ? xb : xb + lw + rw;
     const xRec = officeWest ? xb + ow : xb + lw;
     const xLounge = officeWest ? xb + ow + rw : xb;
-    let slot = 0;
-    const southGuest = (bx0: number): void => {
-      const even = slot++ % 2 === 0;
-      guestRoom({ ox: X(even ? bx0 : bx0 + 1), oz: Zc(zS0), du: [even ? 1 : -1, 0], dv: [0, 1] }, slot);
-    };
-    for (let bx = 0; bx < left; bx += 2) southGuest(bx);
-    slot = 0;
-    for (let bx = left + ow + rw + lw; bx < W; bx += 2) southGuest(bx);
+    const south: BandLine = { dir: 'south', line: Zc(zS0) };
+    guestRun(south, X(0), left);
+    guestRun(south, X(left + ow + rw + lw), W - (left + ow + rw + lw));
 
     // office: front faces the reception (its door is in the shared wall)
     const office = this.newRoom('office', 'office', officeWest
@@ -479,12 +585,15 @@ class HotelGen {
       r.tplId = tplId;
       r.tpl = this.T[tplId];
       r.zone = r.tpl.zone;
+      this.noteTpl(tplId);
     };
     const jitter = (): number => rng.next() * 3;
     const elev = take(southRooms, (r) => -Math.abs(centreX(r) - recDoorX) + jitter());
     setTpl(elev, 'elevator_lobby');
-    const elecPick = take(northRooms, (r) => Math.abs(centreX(r) - recDoorX) + jitter());
-    setTpl(elecPick, 'electrical');
+    // the core room far from the reception (the lobby's electrical room; params.ringFar, null = a filler)
+    const far = P.ringFar === undefined ? 'electrical' : P.ringFar;
+    const farPick = take(northRooms, (r) => Math.abs(centreX(r) - recDoorX) + jitter());
+    if (far) setTpl(farPick, far);
     // the boutique (floors with that template): a shop front on the south corridor, near the reception
     if (this.T.boutique) setTpl(take(southRooms, (r) => -Math.abs(centreX(r) - recDoorX) + jitter()) ?? take(northRooms, () => rng.next()), 'boutique');
     const elevBlockNorth = elev ? northRooms[southRooms.indexOf(elev)] : null;
@@ -493,6 +602,15 @@ class HotelGen {
     const fillers = ['storage', 'staff'];
     let fi = rng.int(0, 1);
     for (const r of [...northRooms, ...southRooms]) if (r.id === '?') setTpl(r, fillers[fi++ % fillers.length]);
+
+    // the wing: its far band of guest rooms, its arms (guest rooms outside, the courtyard between), and a service room
+    // on each side where it meets the ring
+    if (wing) {
+      const wb = this.buildWing(wing, nb, zNC, X, Zc, rng, this.P.skeletons!.junction);
+      guestRun(wb.top, X(wing.x0), wing.w);
+      guestRun(wb.west, Zc(nb + 1), wing.len - nb);
+      guestRun(wb.east, Zc(nb + 1), wing.len - nb);
+    }
     // unique ids for repeated templates
     const seen = new Map<string, number>();
     for (const r of this.rooms) {
@@ -502,12 +620,14 @@ class HotelGen {
       if (n > 1) r.id = `${r.id}:${n}`;
     }
 
-    // exterior porches: emergency exit at the far end of the north corridor, entrance vestibule below the hall
-    const exitWest = this.pickExitSide(rec, X(0), X(W - 1), Zc(zNC), rng);
-    const pcx = exitWest ? X(-1) : X(W);
-    const porch = this.newRoom('exit_porch', 'porch', { ox: pcx, oz: Zc(zNC), du: [0, 1], dv: [exitWest ? -1 : 1, 0] });
-    this.assign(porch, pcx, Zc(zNC));
-    const exitCell = this.idx(exitWest ? X(0) : X(W - 1), Zc(zNC));
+    // exterior porches: emergency exit at the far end of the north corridor (of the wing's corridor when there is a
+    // wing), entrance vestibule below the hall
+    const ex = wing ? { x0: wing.x0, x1: wing.x0 + wing.w - 1, z: nb } : { x0: 0, x1: W - 1, z: zNC };
+    const exitWest = this.pickExitSide(rec, X(ex.x0), X(ex.x1), Zc(ex.z), rng);
+    const pcx = exitWest ? X(ex.x0 - 1) : X(ex.x1 + 1);
+    const porch = this.newRoom('exit_porch', 'porch', { ox: pcx, oz: Zc(ex.z), du: [0, 1], dv: [exitWest ? -1 : 1, 0] });
+    this.assign(porch, pcx, Zc(ex.z));
+    const exitCell = this.idx(exitWest ? X(ex.x0) : X(ex.x1), Zc(ex.z));
     const exitSide: Side = exitWest ? 3 : 1;
     const vcx = X(xRec + Math.floor(rw / 2));
     const vest = this.newRoom('entrance_porch', 'porch', { ox: vcx, oz: Zc(zVest), du: [1, 0], dv: [0, 1] });
@@ -518,30 +638,173 @@ class HotelGen {
     this.exitInfo = { porch, cell: exitCell, side: exitSide, door: null as unknown as DoorDef };
   }
 
+  /** Walk from the players' spawn to the exit door as the plan stands (before doors and props), on the cell grid,
+   *  8-connected (a diagonal step only between two open cells): from the start hall's back row through the hall,
+   *  the corridors and the rooms that can be walked through (through rooms, alcoves, a room with an arch to the
+   *  hall) to the exit cell. A coarse stand-in for the self-check's raster walk (that one is measured later). */
+  private planExitEstimate(): number {
+    const hall = this.start;
+    const nu = this.extentU(hall), nv = this.extentV(hall);
+    const open = new Uint8Array(this.w * this.h);
+    for (const r of this.rooms) {
+      if (r === this.corridor || r === hall || r.tpl.shape === 'through' || r.tpl.shape === 'alcove' || r.tpl.archToStart) for (const i of r.cells) open[i] = 1;
+    }
+    const to = this.exitInfo.cell;
+    const dist = new Float64Array(this.w * this.h).fill(Infinity);
+    const heap = new MinHeap();
+    for (let u = 0; u < nu; u++) { const i = this.idx(...this.frameCell(hall, u, nv - 1)); dist[i] = 0; heap.push(i, 0); }
+    while (heap.size) {
+      const i = heap.pop(), d = heap.key;
+      if (d > dist[i]) continue;
+      if (i === to) break;
+      const cx = i % this.w, cz = Math.floor(i / this.w);
+      for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dz) continue;
+        const nx = cx + dx, nz = cz + dz;
+        if (nx < 0 || nz < 0 || nx >= this.w || nz >= this.h) continue;
+        const j = this.idx(nx, nz);
+        if (!open[j]) continue;
+        if (dx && dz && (!open[this.idx(cx + dx, cz)] || !open[this.idx(cx, cz + dz)])) continue;
+        const nd = d + (dx && dz ? Math.SQRT2 : 1);
+        if (nd < dist[j]) { dist[j] = nd; heap.push(j, nd); }
+      }
+    }
+    return Number.isFinite(dist[to]) ? CELL * (dist[to] + 0.5) - this.P.spawn.fromEntranceM : Infinity;
+  }
+  /** planExitEstimate() of the plan that was kept */
+  private planExitM = 0;
+  /** Rooms of each template in the plan being drawn (every template decision so far: band blocks when their band is
+   *  dealt, core and junction rooms when set). Fillers go to the least-used template of their list (ties by seed), so
+   *  a floor with a wing does not repeat one service room while its lists have others. */
+  private tplUsed: Record<string, number> = {};
+  private noteTpl(t: string): void { this.tplUsed[t] = (this.tplUsed[t] ?? 0) + 1; }
+  /** The least-used template of `list` so far (ties: a seeded order). Not counted: the caller notes what it sets. */
+  private leastUsed(list: readonly string[], rng: Rng): string {
+    let best = list[0], bc = Infinity;
+    for (const t of rng.shuffle([...list])) { const c = this.tplUsed[t] ?? 0; if (c < bc) { bc = c; best = t; } }
+    return best;
+  }
+  private readonly dealer: Dealer = { deal: (list, rng) => { const t = this.leastUsed(list, rng); this.noteTpl(t); return t; }, note: (t) => this.noteTpl(t) };
+
+  /** The skeleton of this generation: params.skeletons weights (GenOptions.skeleton forces one). */
+  private skeletonKind(rng: Rng): SkeletonKind {
+    if (this.forceSkeleton) return this.forceSkeleton;
+    const S = this.P.skeletons;
+    return S ? pickWeighted(rng, S.weights) as SkeletonKind : 'ring';
+  }
+
+  /** Every placement of the wing of a skeleton on a building W cells wide (null alone: the plain ring). */
+  private wingOptions(kind: SkeletonKind, W: number, nb: number): Array<Wing | null> {
+    if (kind === 'ring' || !this.P.skeletons) return [null];
+    const S = this.P.skeletons.wing;
+    const out: Wing[] = [];
+    for (let court = S.court[0]; court <= S.court[1]; court++) {
+      const w = 2 * nb + 2 + court;
+      for (let len = S.len[0]; len <= S.len[1]; len++) {
+        if (len <= nb || w > W) continue;
+        if (kind === 'L') {
+          // at either end: the wing's outer arm continues the ring's arm
+          out.push({ x0: 0, w, court, len });
+          if (W > w) out.push({ x0: W - w, w, court, len });
+          continue;
+        }
+        // 'T': near the middle, with a north band segment of at least minSide cells on each side
+        const mid = (W - w) / 2;
+        for (let x0 = Math.ceil(mid - S.tShift); x0 <= Math.floor(mid + S.tShift); x0++) {
+          if (x0 >= S.minSide && W - w - x0 >= S.minSide) out.push({ x0, w, court, len });
+        }
+      }
+    }
+    return out;
+  }
+
+  /** The wing's corridors (far corridor + two arms down to the ring's north corridor), its courtyard (void cells) and
+   *  the two junction rooms (rows of the ring's north band, beside the arms). Returns the band lines of the wing's
+   *  guest/fill bands: the far band (north of the far corridor) and the arms' outer bands above the junctions. */
+  private buildWing(wing: Wing, nb: number, zNC: number, X: (b: number) => number, Zc: (b: number) => number, rng: Rng,
+    junction: string[]): { top: BandLine; west: BandLine; east: BandLine } {
+    const corr = this.corridor;
+    const armW = wing.x0 + nb, armE = wing.x0 + wing.w - nb - 1;
+    for (let bx = wing.x0; bx < wing.x0 + wing.w; bx++) this.assign(corr, X(bx), Zc(nb));
+    for (let bz = nb + 1; bz < zNC; bz++) { this.assign(corr, X(armW), Zc(bz)); this.assign(corr, X(armE), Zc(bz)); }
+    const zJ = zNC - nb; // first row of the ring's north band
+    // two different service rooms when the list allows; with skeletons.stair, one of them (side by seed) is the wing's
+    // own stairwell
+    const stair = this.P.skeletons?.stair;
+    const stairSide = stair && this.T[stair] ? (rng.chance(0.5) ? 'W' : 'E') : null;
+    const tplW0 = this.leastUsed(junction, rng);
+    this.noteTpl(tplW0);
+    const restJ = junction.filter((t) => t !== tplW0);
+    const tplE0 = stairSide ? stair! : this.leastUsed(restJ.length ? restJ : junction, rng);
+    this.noteTpl(tplE0);
+    const tplW = stairSide === 'W' ? tplE0 : tplW0;
+    const tplE = stairSide === 'W' ? tplW0 : tplE0;
+    const jw = this.newRoom(tplW, tplW, { ox: X(armW - 1), oz: Zc(zJ), du: [0, 1], dv: [-1, 0] });
+    this.fillFrame(jw, nb, nb);
+    const je = this.newRoom(tplE, tplE, { ox: X(armE + 1), oz: Zc(zJ), du: [0, 1], dv: [1, 0] });
+    this.fillFrame(je, nb, nb);
+    return { top: { dir: 'north', line: Zc(nb - 1) }, west: { dir: 'west', line: X(armW - 1) }, east: { dir: 'east', line: X(armE + 1) } };
+  }
+
+  /** Frame of a band block starting at a0 (world cell along the band). Guest rooms are mirrored pairwise (even/odd)
+   *  so neighbours share their bathroom wall. */
+  private bandFrame(bl: BandLine, a0: number, guest: boolean, even: boolean): Frame {
+    const a = guest && !even ? a0 + 1 : a0;
+    const s = guest && !even ? -1 : 1;
+    switch (bl.dir) {
+      case 'north': return { ox: a, oz: bl.line, du: [s, 0], dv: [0, -1] };
+      case 'south': return { ox: a, oz: bl.line, du: [s, 0], dv: [0, 1] };
+      case 'west': return { ox: bl.line, oz: a, du: [0, s], dv: [-1, 0] };
+      default: return { ox: bl.line, oz: a, du: [0, s], dv: [1, 0] };
+    }
+  }
+
   /** 'bands' floors: the ring of corridors of the lobby plan; every band and the core filled from params.plan. */
-  private planBands(rng: Rng): void {
+  private planBands(rng: Rng, kind: SkeletonKind): void {
     const PL = this.P.plan;
     if (!PL) throw new Error(`floors.json: floor ${this.rf.source} has generator 'bands' but no params.plan`);
     const nb = PL.bandDepth, cd = PL.coreDepth, m = PL.margin;
     const hallSpec = PL.south.hall;
     const southSpec: BandSpec = { blocks: [{ tpl: hallSpec.tpl, w: hallSpec.w }, ...(PL.south.blocks ?? [])], fill: PL.south.fill };
-    // (width, core) combinations every band can be filled with; the core needs enough split rooms for core.blocks
-    const plans: Array<{ W: number; through: number[] }> = [];
-    for (let W = PL.width[0]; W <= PL.width[1]; W++) {
-      if (W % 2) continue;
-      if (!bandSequence(PL.north, W, null, this.T) || !bandSequence(southSpec, W, null, this.T)) continue;
-      if (!bandSequence(PL.west, cd, null, this.T) || !bandSequence(PL.east, cd, null, this.T)) continue;
-      const cw = W - 2 * nb - 2;
-      for (const tw of widthCombos(PL.core.through.map((t) => t.w))) {
-        const rest = cw - tw.reduce((a, b) => a + b, 0);
-        if (rest < PL.core.minSplitWidth || 2 * Math.ceil(rest / 3) < PL.core.blocks.length) continue;
-        plans.push({ W, through: tw });
+    // the wing's own bands (segments 2..4 of wingSegments) take plan.wingFill when the floor has one
+    const wingFills = [undefined, undefined, PL.wingFill, PL.wingFill, PL.wingFill];
+    // (width, core, wing) combinations every band can be filled with; the core needs enough split rooms for core.blocks
+    const build = (k: SkeletonKind): Array<{ W: number; through: number[]; wing: Wing | null }> => {
+      const out: Array<{ W: number; through: number[]; wing: Wing | null }> = [];
+      for (let W = PL.width[0]; W <= PL.width[1]; W++) {
+        if (W % 2) continue;
+        if (!bandSequence(southSpec, W, null, this.T)) continue;
+        if (!bandSequence(PL.west, cd, null, this.T) || !bandSequence(PL.east, cd, null, this.T)) continue;
+        const cw = W - 2 * nb - 2;
+        for (const wing of this.wingOptions(k, W, nb)) {
+          const segs = wing ? wingSegments(W, nb, wing) : [W];
+          if (!multiBand(PL.north, segs, null, this.T, wingFills)) continue;
+          // a floor of guest rooms keeps params.guestRooms (when the plan fixes the count: 2-wide guest fillers)
+          const northG = wing && PL.wingFill
+            ? sumGuests(bandGuests(PL.north, segs[0] + segs[1], this.T), bandGuests({ fill: PL.wingFill }, segs[2] + segs[3] + segs[4], this.T))
+            : bandGuests(PL.north, segs.reduce((a, b) => a + b, 0), this.T);
+          const g = [northG, bandGuests(PL.west, cd, this.T), bandGuests(PL.east, cd, this.T), bandGuests(southSpec, W, this.T)];
+          if (g.every((x) => x) && g.some((x) => x![1] > 0)) {
+            const lo = g.reduce((a, x) => a + x![0], 0), hi = g.reduce((a, x) => a + x![1], 0);
+            if (hi < this.P.guestRooms[0] || lo > this.P.guestRooms[1]) continue;
+          }
+          for (const tw of widthCombos(PL.core.through.map((t) => t.w))) {
+            const rest = cw - tw.reduce((a, b) => a + b, 0);
+            if (rest < PL.core.minSplitWidth || 2 * Math.ceil(rest / 3) < PL.core.blocks.length) continue;
+            out.push({ W, through: tw, wing });
+          }
+        }
       }
-    }
+      return out;
+    };
+    let plans = build(kind);
+    if (!plans.length) plans = build('ring');
     if (!plans.length) throw new Error(`floors.json: floor ${this.rf.source}: no width in ${PL.width.join('..')} fits every band and the core`);
-    const { W, through } = rng.pick(plans);
+    const { W, through, wing } = rng.pick(plans);
+    this.skeleton = wing ? kind : 'ring';
     const prot = rng.int(hallSpec.protrude[0], hallSpec.protrude[1]);
-    const zNC = nb, zC0 = nb + 1, zSC = nb + cd + 1, zS0 = nb + cd + 2, zP0 = zS0 + nb, zVest = zP0 + prot;
+    const off = wing ? wing.len + 1 : 0;
+    const zNC = off + nb, zC0 = zNC + 1, zSC = zNC + cd + 1, zS0 = zSC + 1, zP0 = zS0 + nb, zVest = zP0 + prot;
     const xWC = nb, xC0 = nb + 1, xEC = W - nb - 1;
     const hallTpl = this.T[hallSpec.tpl];
     const vestRow = (hallTpl?.entrance?.kind ?? 'double') !== 'elevator' ? 1 : 0; // a porch cell behind the entrance door
@@ -559,50 +822,53 @@ class HotelGen {
     let hall: Room | null = null;
     let hallX = 0, hallW = 0;
     /** One band block: rooms face their corridor (front); guest rooms are 2 wide and mirrored pairwise (k). */
-    const block = (band: 'north' | 'south' | 'west' | 'east', a0: number, w: number, tplId: string, k: number): void => {
+    const block = (bl: BandLine, a0: number, w: number, tplId: string, k: number): void => {
       const tpl = this.T[tplId];
       if (tpl.shape === 'guest') {
-        const even = k % 2 === 0;
-        const fr: Frame = band === 'north' ? { ox: X(even ? a0 : a0 + 1), oz: Zc(nb - 1), du: [even ? 1 : -1, 0], dv: [0, -1] }
-          : band === 'south' ? { ox: X(even ? a0 : a0 + 1), oz: Zc(zS0), du: [even ? 1 : -1, 0], dv: [0, 1] }
-            : band === 'west' ? { ox: X(nb - 1), oz: Zc(even ? a0 : a0 + 1), du: [0, even ? 1 : -1], dv: [-1, 0] }
-              : { ox: X(W - nb), oz: Zc(even ? a0 : a0 + 1), du: [0, even ? 1 : -1], dv: [1, 0] };
-        const r = this.newRoom(`room:?${guest.length}`, tplId, fr);
+        const r = this.newRoom(`room:?${guest.length}`, tplId, this.bandFrame(bl, a0, true, k % 2 === 0));
         this.fillFrame(r, 2, nb, (u, v) => (v === 0 ? (u === 0 ? 'entry' : 'bath') : 'bed'));
         guest.push(r);
         return;
       }
-      const fr: Frame = band === 'north' ? { ox: X(a0), oz: Zc(nb - 1), du: [1, 0], dv: [0, -1] }
-        : band === 'south' ? { ox: X(a0), oz: Zc(zS0), du: [1, 0], dv: [0, 1] }
-          : band === 'west' ? { ox: X(nb - 1), oz: Zc(a0), du: [0, 1], dv: [-1, 0] }
-            : { ox: X(W - nb), oz: Zc(a0), du: [0, 1], dv: [1, 0] };
-      const r = this.newRoom(tplId, tplId, fr);
-      const isHall = band === 'south' && tplId === hallSpec.tpl && !hall;
+      const r = this.newRoom(tplId, tplId, this.bandFrame(bl, a0, false, true));
+      const isHall = bl.dir === 'south' && tplId === hallSpec.tpl && !hall;
       this.fillFrame(r, w, isHall ? nb + prot : nb);
-      if (isHall) { hall = r; hallX = a0; hallW = w; }
+      if (isHall) { hall = r; hallX = a0 - X(0); hallW = w; }
     };
-    const fillBand = (band: 'north' | 'south' | 'west' | 'east', spec: BandSpec, a0: number, len: number): void => {
-      const seq = bandSequence(spec, len, rng, this.T)!;
-      if (band === 'south') {
-        // the start hall's door must open onto the corridor ring between the two arms (not onto a dead-end spur),
-        // so the players always start on a loop
-        const doorX = (): number => { let a = 0; for (const b of seq) { if (b.tpl === hallSpec.tpl) return a + Math.floor(b.w / 2); a += b.w; } return -1; };
-        for (let t = 0; t < 40 && !(doorX() > nb && doorX() < W - nb - 1); t++) rng.shuffle(seq);
-      }
+    const fillSeq = (bl: BandLine, seq: Array<{ tpl: string; w: number }>, a0: number): void => {
       let a = a0, k = 0, lastGuest = false;
       for (const b of seq) {
         const g = this.T[b.tpl].shape === 'guest';
         if (g && !lastGuest) k = 0;
-        block(band, a, b.w, b.tpl, k);
+        block(bl, a, b.w, b.tpl, k);
         if (g) k++;
         lastGuest = g;
         a += b.w;
       }
     };
-    fillBand('north', PL.north, 0, W);
-    fillBand('west', PL.west, zC0, cd);
-    fillBand('east', PL.east, zC0, cd);
-    fillBand('south', southSpec, 0, W);
+    const fillBand = (bl: BandLine, spec: BandSpec, a0: number, len: number): void => {
+      const seq = bandSequence(spec, len, rng, this.T, this.dealer)!;
+      if (bl.dir === 'south') {
+        // the start hall's door must open onto the corridor ring between the two arms (not onto a dead-end spur),
+        // so the players always start on a loop
+        const doorX = (): number => { let a = 0; for (const b of seq) { if (b.tpl === hallSpec.tpl) return a + Math.floor(b.w / 2); a += b.w; } return -1; };
+        for (let t = 0; t < 40 && !(doorX() > nb && doorX() < W - nb - 1); t++) rng.shuffle(seq);
+      }
+      fillSeq(bl, seq, a0);
+    };
+    fillBand({ dir: 'west', line: X(nb - 1) }, PL.west, Zc(zC0), cd);
+    fillBand({ dir: 'east', line: X(W - nb) }, PL.east, Zc(zC0), cd);
+    fillBand({ dir: 'south', line: Zc(zS0) }, southSpec, X(0), W);
+    // north band last of the four (with a wing: its two segments and the wing's own bands share the north spec), so
+    // the wing's fillers see what the other bands already hold
+    const north: BandLine = { dir: 'north', line: Zc(zNC - 1) };
+    let wingSeqs: Array<Array<{ tpl: string; w: number }>> | null = null;
+    if (!wing) fillBand(north, PL.north, X(0), W);
+    else {
+      wingSeqs = multiBand(PL.north, wingSegments(W, nb, wing), rng, this.T, wingFills, this.dealer)!;
+      fillSeq(north, wingSeqs[0], X(0));
+      fillSeq(north, wingSeqs[1], X(wing.x0 + wing.w));
+    }
     if (!hall) throw new Error(`generator: no start hall ${hallSpec.tpl}`);
     const start: Room = hall;
     this.start = start;
@@ -633,7 +899,7 @@ class HotelGen {
       }
       bx += b.w;
     }
-    const setTpl = (r: Room, tplId: string): void => { r.id = tplId; r.tplId = tplId; r.tpl = this.T[tplId]; r.zone = r.tpl.zone; };
+    const setTpl = (r: Room, tplId: string): void => { r.id = tplId; r.tplId = tplId; r.tpl = this.T[tplId]; r.zone = r.tpl.zone; this.noteTpl(tplId); };
     // an alcove (open to the corridor) never faces the start door: the loop through the start would short-cut through it
     const doorBx = hallX + Math.floor(hallW / 2);
     const facesStart = (r: Room): boolean => r.cells.some((i) => {
@@ -646,8 +912,14 @@ class HotelGen {
       const ok = this.T[tplId]?.shape === 'alcove' ? free.filter((r) => !facesStart(r)) : free;
       setTpl(rng.pick(ok.length ? ok : free), tplId);
     }
-    let fi = rng.int(0, PL.core.fill.length - 1);
-    for (const r of splitRooms) if (r.id === '?') setTpl(r, PL.core.fill[fi++ % PL.core.fill.length]);
+    for (const r of splitRooms) if (r.id === '?') setTpl(r, this.leastUsed(PL.core.fill, rng));
+    // the wing (see planRing): its bands take the north spec's segments 2..4
+    if (wing && wingSeqs) {
+      const wb = this.buildWing(wing, nb, zNC, X, Zc, rng, PL.junction ?? PL.core.fill);
+      fillSeq(wb.top, wingSeqs[2], X(wing.x0));
+      fillSeq(wb.west, wingSeqs[3], Zc(nb + 1));
+      fillSeq(wb.east, wingSeqs[4], Zc(nb + 1));
+    }
     // unique ids for repeated templates
     const seen = new Map<string, number>();
     for (const r of this.rooms) {
@@ -657,12 +929,14 @@ class HotelGen {
       if (n > 1) r.id = `${r.id}:${n}`;
     }
 
-    // exit porch at the far end of the north corridor; a porch behind the arrival door (not behind elevators)
-    const exitWest = this.pickExitSide(start, X(0), X(W - 1), Zc(zNC), rng);
-    const pcx = exitWest ? X(-1) : X(W);
-    const porch = this.newRoom('exit_porch', PL.exitPorch, { ox: pcx, oz: Zc(zNC), du: [0, 1], dv: [exitWest ? -1 : 1, 0] });
-    this.assign(porch, pcx, Zc(zNC));
-    const exitCell = this.idx(exitWest ? X(0) : X(W - 1), Zc(zNC));
+    // exit porch at the far end of the north corridor (of the wing's far corridor when there is a wing); a porch behind
+    // the arrival door (not behind elevators)
+    const ex = wing ? { x0: wing.x0, x1: wing.x0 + wing.w - 1, z: nb } : { x0: 0, x1: W - 1, z: zNC };
+    const exitWest = this.pickExitSide(start, X(ex.x0), X(ex.x1), Zc(ex.z), rng);
+    const pcx = exitWest ? X(ex.x0 - 1) : X(ex.x1 + 1);
+    const porch = this.newRoom('exit_porch', PL.exitPorch, { ox: pcx, oz: Zc(ex.z), du: [0, 1], dv: [exitWest ? -1 : 1, 0] });
+    this.assign(porch, pcx, Zc(ex.z));
+    const exitCell = this.idx(exitWest ? X(ex.x0) : X(ex.x1), Zc(ex.z));
     const exitSide: Side = exitWest ? 3 : 1;
     const doorX = X(hallX + Math.floor(hallW / 2));
     if (vestRow) {
@@ -1095,25 +1369,60 @@ class HotelGen {
     const rd = this.start.mainDoor!;
     const dReach = this.distField({ x: rd.pos.x, y: 0, z: rd.pos.z });
     const cover = P.coverKinds ?? { corridor: ['linen_cart', 'locker'], room: ['wardrobe', 'locker'] };
-    for (let iter = 0; iter < 6; iter++) {
-      const { d: wd, i: worst } = this.worstHide2(dReach);
+    const SC = P.selfCheck;
+    let fresh = true;
+    for (let iter = 0; iter < (SC.coverIters ?? 6); iter++) {
+      // the field is computed once, then each added hide spot floods in incrementally; the incremental field does not
+      // see the new props as obstacles, so "covered" is confirmed on a fresh field before stopping
+      let { d: wd, i: worst } = this.worstHide2(dReach, fresh);
+      if ((worst < 0 || wd <= target) && !fresh) ({ d: wd, i: worst } = this.worstHide2(dReach, true));
+      fresh = false;
       if (worst < 0 || wd <= target) return;
-      const ci = r.cellOf[worst];
-      const room = this.rooms[this.cellRoom[ci]];
-      const [cx, cz] = this.cellXZ(ci);
-      const near = new Set<number>();
-      for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
-        const j = this.idx(cx + dx, cz + dz);
-        if (cx + dx >= 0 && cx + dx < this.w && this.cellRoom[j] === room.idx) near.add(j);
-      }
-      const kinds = room === this.corridor ? cover.corridor : cover.room;
+      // the worst cell's own neighbourhood first; when nothing fits there (a pool deck, a glass sunroom), the cells
+      // nearest to it by walking (rooms open to the players), up to coverCells cells within coverRadiusM
       let ok = false;
-      for (const kind of kinds) {
-        const rule: PropRule = { kind, at: 'wall', side: 'any', along: [0, 1], gap: kind === 'linen_cart' ? 0.08 : undefined, clear: 1.0 };
-        if (this.placeOne(room, rule, rng, [], near)) { ok = true; this.stats.relaxed.push(`cover:${room.id}:${kind}`); break; }
+      for (const ci of this.coverCandidates(worst, SC.coverCells ?? 1, SC.coverRadiusM ?? 0)) {
+        const room = this.rooms[this.cellRoom[ci]];
+        if (!room || room.locked || room.tpl.shape === 'porch') continue;
+        const [cx, cz] = this.cellXZ(ci);
+        const near = new Set<number>();
+        for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+          const j = this.idx(cx + dx, cz + dz);
+          if (cx + dx >= 0 && cx + dx < this.w && this.cellRoom[j] === room.idx) near.add(j);
+        }
+        const kinds = room === this.corridor ? cover.corridor : cover.room;
+        for (const kind of kinds) {
+          const rule: PropRule = { kind, at: 'wall', side: 'any', along: [0, 1], gap: kind === 'linen_cart' ? 0.08 : undefined, clear: 1.0 };
+          const nHide = this.hide.length;
+          if (this.placeOne(room, rule, rng, [], near)) {
+            ok = true;
+            this.stats.relaxed.push(`cover:${room.id}:${kind}`);
+            this.floodHide2(this.hide.slice(nHide).map((h) => h.exit));
+            break;
+          }
+        }
+        if (ok) break;
       }
-      if (!ok) { this.stats.skipped.push(`cover:${room.id}@${wd.toFixed(1)}m`); return; }
+      if (!ok) { this.stats.skipped.push(`cover:${this.rooms[this.cellRoom[r.cellOf[worst]]].id}@${wd.toFixed(1)}m`); return; }
     }
+  }
+
+  /** Grid cells to try a coverage hide prop in, for the raster cell `worst`: its own cell first, then the cells
+   *  nearest to it by walking (raster distance to the nearest free point of the cell), at most n, within radiusM. */
+  private coverCandidates(worst: number, n: number, radiusM: number): number[] {
+    const r = this.raster;
+    const own = r.cellOf[worst];
+    if (n <= 1 || radiusM <= 0) return [own];
+    const d = this.distField({ ...r.centre(worst), y: 0 }, radiusM);
+    const best = new Map<number, number>();
+    for (let i = 0; i < d.length; i++) {
+      if (!(d[i] <= radiusM)) continue;
+      const c = r.cellOf[i];
+      if (c === own || this.cellRoom[c] < 0) continue;
+      if (d[i] < (best.get(c) ?? Infinity)) best.set(c, d[i]);
+    }
+    const order = [...best.entries()].sort((a, b) => a[1] - b[1] || a[0] - b[0]).map(([c]) => c);
+    return [own, ...order.slice(0, n - 1)];
   }
 
   private applyPropRule(room: Room, rule: PropRule, rng: Rng): void {
@@ -1945,6 +2254,21 @@ class HotelGen {
     return true;
   }
 
+  /** Move a sign facing yaw (its front normal) off the wall behind it until it stands proud in front of the wall face
+   *  (in place). No wall behind it (an open edge): unchanged. */
+  private offWall(p: Vec3, yaw: number, proud: number): void {
+    const cx = Math.floor(p.x / CELL), cz = Math.floor(p.z / CELL);
+    const c = this.cells[this.idx(cx, cz)];
+    if (!c) return;
+    const back = sideFromYaw(yaw);
+    // the wall behind (above an opening too: the hotel name hangs over the office door); an open edge has none
+    if (c.edges[back] === 'open') return;
+    const f = edgeFrame(cx, cz, back);
+    // distance of p from the wall's room face along its normal (the face is WALL_T into the cell from the edge line)
+    const d = (p.x - f.ax) * f.nx + (p.z - f.az) * f.nz - WALL_T;
+    if (d < proud) { p.x = round4(p.x + f.nx * (proud - d)); p.z = round4(p.z + f.nz * (proud - d)); }
+  }
+
   private pushSign(rule: SignRule, room: Room, pos: Vec3, yaw: number): void {
     const key = rule.key === 'number' ? `raw:${room.number ?? ''}` : (this.P.signKeys?.[rule.key] ?? rule.key);
     this.signs.push({ id: `sign:${this.signs.length + 1}`, textKey: key, style: rule.style, pos: rv(pos), yaw: round4(wrap(yaw)), width: rule.size[0], height: rule.size[1] });
@@ -1966,7 +2290,8 @@ class HotelGen {
       const k = this.cells[this.idx(oc[0], oc[1])].edges[os];
       const ow = openingWidth(k, d);
       const yaw = sideYaw(os);
-      const base = { x: mid.x + f.nx * (WALL_T + 0.006), z: mid.z + f.nz * (WALL_T + 0.006) };
+      const pr = signProud(rule.at, y, sh);
+      const base = { x: mid.x + f.nx * (WALL_T + pr), z: mid.z + f.nz * (WALL_T + pr) };
       if (rule.at === 'door_above_out') {
         if (y - sh / 2 < DOOR_H + 0.02 || y + sh / 2 > WALL_H - 0.02) return false;
         return this.trySign(rule, room, { x: base.x, y, z: base.z }, yaw);
@@ -1987,6 +2312,7 @@ class HotelGen {
       if (!parent) return false;
       const o = rule.offset ?? [0, y, 0];
       const p = localToWorld({ pos: { ...parent.def.pos, y: 0 }, yaw: parent.def.yaw }, o);
+      this.offWall(p, parent.def.yaw, signProud(rule.at, p.y, sh));
       this.pushSign(rule, room, p, parent.def.yaw);
       return true;
     }
@@ -1995,10 +2321,11 @@ class HotelGen {
       if (!e) return false;
       const f = edgeFrame(e.cx, e.cz, e.side);
       const mid = { x: f.ax + f.tx * CELL / 2, z: f.az + f.tz * CELL / 2 };
-      const base = { x: mid.x + f.nx * (WALL_T + 0.006), z: mid.z + f.nz * (WALL_T + 0.006) };
+      const pr = signProud(rule.at, y, sh);
+      const base = { x: mid.x + f.nx * (WALL_T + pr), z: mid.z + f.nz * (WALL_T + pr) };
       if (rule.at === 'elevator_above') {
         const two = room.elevators[1];
-        if (two) { const f2 = edgeFrame(two.cx, two.cz, two.side); base.x = (base.x + f2.ax + f2.tx * CELL / 2 + f2.nx * (WALL_T + 0.006)) / 2; base.z = (base.z + f2.az + f2.tz * CELL / 2 + f2.nz * (WALL_T + 0.006)) / 2; }
+        if (two) { const f2 = edgeFrame(two.cx, two.cz, two.side); base.x = (base.x + f2.ax + f2.tx * CELL / 2 + f2.nx * (WALL_T + pr)) / 2; base.z = (base.z + f2.az + f2.tz * CELL / 2 + f2.nz * (WALL_T + pr)) / 2; }
         return this.trySign(rule, room, { x: base.x, y, z: base.z }, sideYaw(e.side));
       }
       const first = rng.chance(0.5) ? 1 : -1;
@@ -2022,7 +2349,8 @@ class HotelGen {
         const f = edgeFrame(...this.cellXZ(run.cells[0]), run.side);
         const along = run.side === 0 || run.side === 2;
         const px = along ? a : run.line, pz = along ? run.line : a;
-        const pos = { x: px + f.nx * (WALL_T + 0.006), y, z: pz + f.nz * (WALL_T + 0.006) };
+        const pr = signProud(rule.at, y, sh);
+        const pos = { x: px + f.nx * (WALL_T + pr), y, z: pz + f.nz * (WALL_T + pr) };
         if (this.trySign(rule, room, pos, sideYaw(run.side))) return true;
       }
     }
@@ -2156,7 +2484,7 @@ class HotelGen {
       this.stats.skipped.push(`panel:${spec.prop} (REQUIRED)`);
       ip = { ...this.spawnPts[0] };
     }
-    this.panel = { id: 'panel:main', pos: rv(ip), yaw: pyaw, kind: spec.kind as LevelLayout['panel']['kind'] };
+    this.panel = { id: spec.useProp && panelProp ? panelProp.def.id : 'panel:main', pos: rv(ip), yaw: pyaw, kind: spec.kind as LevelLayout['panel']['kind'] };
     const panelStand = this.nearestFree(ip.x + dsin(pyaw) * 0.6, ip.z + dcos(pyaw) * 0.6);
     const distPanel = this.distField(panelStand, P.fuses.minFromPanelM + 1);
 
@@ -2459,6 +2787,16 @@ const DOOR_SIGNS: ReadonlySet<string> = new Set(['door_out', 'door_above_out', '
 /** Half depth of a sign's reserved wall box (from the wall face into the room). */
 const SIGN_HZ = FLOORS.signDefaults.reserveHalfDepth;
 
+/** How far a sign stands in front of the wall face (floors.json signDefaults): clear of every kit trim band its
+ *  height crosses, and of the casing head / elevator surround when it hangs over an opening. */
+export function signProud(at: string, y: number, h: number): number {
+  const D = FLOORS.signDefaults;
+  let p = D.proudM;
+  for (const t of D.trims) if (y - h / 2 < t.y[1] && y + h / 2 > t.y[0]) p = Math.max(p, t.proudM + D.clearM);
+  if ((at === 'door_above_out' || at === 'elevator_above') && y - h / 2 < DOOR_H + D.casingHeadM) p = Math.max(p, D.overOpeningProudM + D.clearM);
+  return p;
+}
+
 /** Hinge end of a door along its edge tangent (-1 = edge start, +1 = edge end). DoorDef.hinge is seen from inside
  *  the owner cell looking out through the doorway; right(out) = (n_z, -n_x) in the owner's edge frame. */
 export function hingeEndOf(d: Pick<DoorDef, 'cx' | 'cz' | 'side' | 'hinge'>): 1 | -1 {
@@ -2524,7 +2862,7 @@ function partitionable(len: number, a: number, b: number): boolean {
 
 /** A band's blocks in order: the fixed blocks (widths from their ranges) and filler blocks for the rest, shuffled.
  *  With rng null only says whether the band can be filled at all. */
-function bandSequence(spec: BandSpec, len: number, rng: Rng | null, T: Record<string, TemplateDef>): Array<{ tpl: string; w: number }> | null {
+function bandSequence(spec: BandSpec, len: number, rng: Rng | null, T: Record<string, TemplateDef>, dealer?: Dealer): Array<{ tpl: string; w: number }> | null {
   const fixed = spec.blocks ?? [];
   for (const b of fixed) if (!T[b.tpl]) throw new Error(`floors.json: missing template ${b.tpl}`);
   for (const t of spec.fill.tpl) if (!T[t]) throw new Error(`floors.json: missing template ${t}`);
@@ -2545,15 +2883,75 @@ function bandSequence(spec: BandSpec, len: number, rng: Rng | null, T: Record<st
     fill.push(w);
     rest -= w;
   }
-  // filler templates are dealt from a shuffled deck of the list (reshuffled when it runs out): every listed kind
+  // filler templates: with a dealer, the least-used kind of the list on the floor so far (fixed blocks counted too);
+  // without one, dealt from a shuffled deck of the list (reshuffled when it runs out). Either way every listed kind
   // comes up before any repeats, so a band does not fill with one kind by chance
   let deck: string[] = [];
   const deal = (): string => {
+    if (dealer) return dealer.deal(spec.fill.tpl, rng);
     if (!deck.length) deck = rng.shuffle([...spec.fill.tpl]);
     return deck.pop()!;
   };
+  if (dealer) for (const b of fixed) dealer.note(b.tpl);
   const seq = [...fixed.map((b, i) => ({ tpl: b.tpl, w: ws[i] })), ...fill.map((w) => ({ tpl: deal(), w }))];
   return rng.shuffle(seq);
+}
+
+/** Bands of one spec spread over several segments (the north band split by a wing, the wing's own bands): every fixed
+ *  block goes to one segment, each segment is filled like a band (with fills[s] when given, else spec.fill). With rng
+ *  null only says whether it can be done. */
+function multiBand(spec: BandSpec, lens: number[], rng: Rng | null, T: Record<string, TemplateDef>, fills?: Array<BandSpec['fill'] | undefined>, dealer?: Dealer): Array<Array<{ tpl: string; w: number }>> | null {
+  const fixed = spec.blocks ?? [];
+  const n = lens.length;
+  const sub = (a: number[], s: number): BandSpec => ({ blocks: fixed.filter((_, i) => a[i] === s), fill: fills?.[s] ?? spec.fill });
+  const ok: number[][] = [];
+  let combos = 1;
+  for (let i = 0; i < fixed.length; i++) combos *= n;
+  for (let code = 0; code < combos; code++) {
+    const a: number[] = [];
+    for (let i = 0, c = code; i < fixed.length; i++, c = Math.floor(c / n)) a.push(c % n);
+    let good = true;
+    for (let s = 0; s < n && good; s++) if (!bandSequence(sub(a, s), lens[s], null, T)) good = false;
+    if (!good) continue;
+    if (!rng) return [];
+    ok.push(a);
+  }
+  if (!ok.length) return null;
+  if (!rng) return [];
+  const a = rng.pick(ok);
+  return lens.map((len, s) => bandSequence(sub(a, s), len, rng, T, dealer)!);
+}
+
+/** Guest rooms a band of `len` cells filled from spec holds, [min, max] over its feasible fixed-block widths, when the
+ *  plan alone fixes it (fillers all 2-wide guest rooms, or no guest filler); null otherwise. */
+function bandGuests(spec: BandSpec, len: number, T: Record<string, TemplateDef>): [number, number] | null {
+  const fixed = spec.blocks ?? [];
+  const fixedGuests = fixed.filter((b) => T[b.tpl]?.shape === 'guest').length;
+  const guestFill = spec.fill.tpl.map((t) => T[t]?.shape === 'guest');
+  if (guestFill.every((g) => !g)) return [fixedGuests, fixedGuests];
+  if (!guestFill.every((g) => g) || spec.fill.w[0] !== 2 || spec.fill.w[1] !== 2) return null;
+  let lo = Infinity, hi = -Infinity;
+  for (const ws of widthCombos(fixed.map((b) => b.w))) {
+    const rest = len - ws.reduce((a, b) => a + b, 0);
+    if (rest < 0 || rest % 2) continue;
+    lo = Math.min(lo, fixedGuests + rest / 2);
+    hi = Math.max(hi, fixedGuests + rest / 2);
+  }
+  return Number.isFinite(lo) ? [lo, hi] : null;
+}
+
+/** Sum of two bandGuests ranges (null when either is not fixed by the plan). */
+function sumGuests(a: [number, number] | null, b: [number, number] | null): [number, number] | null {
+  return a && b ? [a[0] + b[0], a[1] + b[1]] : null;
+}
+
+/** Weighted pick over the keys of a weight table (keys in sorted order: deterministic). */
+function pickWeighted(rng: Rng, weights: Record<string, number>): string {
+  const keys = Object.keys(weights).filter((k) => !k.startsWith('_') && weights[k] > 0).sort();
+  const total = keys.reduce((a, k) => a + weights[k], 0);
+  let x = rng.next() * total;
+  for (const k of keys) { x -= weights[k]; if (x < 0) return k; }
+  return keys[keys.length - 1];
 }
 
 /** Partition a width into parts of 2 or 3. */

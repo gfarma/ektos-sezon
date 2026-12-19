@@ -1,5 +1,5 @@
 {
-  "_doc": "UI presentation numbers (owner: ui). Seconds, 0..1 fractions, px only where noted. Balance numbers live in tuning.json; the player limit comes from net.json maxPlayers. hud.downedRingRadius is in the ring's 100-unit SVG viewBox, hud.abilityRingRadius in the ability ring's 40-unit viewBox; hud.strikeInS/strikeS/strikeFadeS = a survivor's 'an ability hit you' line: fade-in, how long it stays, fade-out (the CSS animations read the same numbers). pingWheel.gapDeg is the gap between wheel segments in degrees, wrapAboveChars = labels longer than this split over two lines. hunt.hints: reminder lines for the monster player derived from monsters.json fields; hunt.maxPips caps the survivors-left pips; hunt.hitReach: see hunt._doc. note.armS = input ignored this long after a note opens (the key that picked it up); note.closeKeys = actions whose keys close it (plus any click). reel.minSegmentFrac = the shortest clip's segment as a fraction of an equal share; reel.progressQuantum = progress steps that touch the DOM. ending: seconds of the true-ending sequence (first line after firstDelayS; each line fades in fadeInS, holds holdBaseS + holdPerCharS per character, fades out fadeOutS, then gapS; title card titleHoldS; the skip hint after hintAfterS; a click skips a line only after minShownS; a skipped line fades out in skipFadeFrac x fadeOutS, at least skipFadeMinS).",
+  "_doc": "UI presentation numbers (owner: ui). Seconds, 0..1 fractions, px only where noted. Balance numbers live in tuning.json; the player limit comes from net.json maxPlayers, the Hunt minimum from hunt.json minPlayers (what net enforces). hud.downedRingRadius is in the ring's 100-unit SVG viewBox, hud.abilityRingRadius in the ability ring's 40-unit viewBox; hud.strikeInS/strikeS/strikeFadeS = a survivor's 'an ability hit you' line: fade-in, how long it stays, fade-out (the CSS animations read the same numbers). hud.fade: the non-critical in-round lines (objective, closing timer, flashlight cells, carried items) stay up holdS seconds after their last change (the objective, the most text to read, objectiveHoldS; the timer's change is the minute), then fade out in outS; a change brings them back in inS; the scoreboard (Tab) brings back the cells and the carried items (it shows the objective and the time itself); the timer stays up in the last timerWarnBelowS seconds and while the hotel closes, the cells while the battery flickers; the objective is always in the camcorder OSD and on Tab. pingWheel.gapDeg is the gap between wheel segments in degrees, wrapAboveChars = labels longer than this split over two lines. hunt.hints: reminder lines for the monster player derived from monsters.json fields; hunt.maxPips caps the survivors-left pips; hunt.hitReach: see hunt._doc. note.armS = input ignored this long after a note opens (the key that picked it up); note.closeKeys = actions whose keys close it (plus any click). reel.minSegmentFrac = the shortest clip's segment as a fraction of an equal share; reel.progressQuantum = progress steps that touch the DOM. ending: seconds of the true-ending sequence (first line after firstDelayS; each line fades in fadeInS, holds holdBaseS + holdPerCharS per character, fades out fadeOutS, then gapS; title card titleHoldS; the skip hint after hintAfterS; a click skips a line only after minShownS; a skipped line fades out in skipFadeFrac x fadeOutS, at least skipFadeMinS).",
   "toast": { "seconds": 3.2, "fadeS": 0.5, "max": 4 },
   "menu": { "deadLetter": 8 },
   "loading": { "flavourEveryS": 5.5 },
@@ -14,13 +14,15 @@
     "abilityRingRadius": 17,
     "strikeInS": 0.7,
     "strikeS": 4.5,
-    "strikeFadeS": 0.8
+    "strikeFadeS": 0.8,
+    "fade": { "holdS": 6, "objectiveHoldS": 10, "inS": 0.3, "outS": 1.6 }
   },
   "hunt": {
-    "_doc": "hints: reminder lines for the monster player, derived from monsters.json fields (no per-monster code): when <field> equals <equals>, show strings <key>. hitReach: which survivors get the line ui.hunt.hit.<id> (UI.abilityHit). everyone=true: all of them (the bell rings through the whole hotel). Otherwise only a survivor within the number at config path 'from' (hunt.<...> = hunt.json, tuning.<...> = tuning.json) plus plusM metres of the event position, on the floor plane (x/z); without both positions no line. cut_lights: the lights go out within radiusM of the aim point, plus 2 m because a fixture at the edge of the dark is seen from just outside it. slam_door: within the door_slam noise radius (it is heard). An ability without an entry never shows a line.",
+    "_doc": "hints: reminder lines for the monster player (HUD and lobby briefing), derived from monsters.json fields (no per-monster code): when <field> equals <equals>, show strings <key>; an entry without a field shows for every monster; keyAction fills the line's {key} with the key bound to that controls.json action. hitReach: which survivors get the line ui.hunt.hit.<id> (UI.abilityHit). everyone=true: all of them (the bell rings through the whole hotel). Otherwise only a survivor within the number at config path 'from' (hunt.<...> = hunt.json, tuning.<...> = tuning.json) plus plusM metres of the event position, on the floor plane (x/z); without both positions no line. cut_lights: the lights go out within radiusM of the aim point, plus 2 m because a fixture at the edge of the dark is seen from just outside it. slam_door: within the door_slam noise radius (it is heard). An ability without an entry never shows a line.",
     "hints": [
       { "field": "visibleTo", "equals": "camcorder", "key": "ui.hunt.hint.camcorder" },
-      { "field": "behaviour.observedFreeze", "equals": true, "key": "ui.hunt.hint.observed_freeze" }
+      { "field": "behaviour.observedFreeze", "equals": true, "key": "ui.hunt.hint.observed_freeze" },
+      { "key": "ui.hunt.hint.use", "keyAction": "use" }
     ],
     "maxPips": 8,
     "hitReach": {
@@ -34,7 +36,7 @@
   "ending": { "firstDelayS": 1.6, "fadeInS": 2.4, "holdBaseS": 2.6, "holdPerCharS": 0.045, "fadeOutS": 2.0, "gapS": 0.9, "titleHoldS": 4.5, "hintAfterS": 4, "minShownS": 1.2, "skipFadeFrac": 0.35, "skipFadeMinS": 0.15 },
   "cam": { "lowBatteryBelow": 0.15, "batteryBars": 4, "dateYear": 1998, "clockStart": [23, 41] },
   "brightness": { "symbolLevel": 0.035 },
-  "lobby": { "huntMinPlayers": 2, "copiedS": 2.2 },
+  "lobby": { "copiedS": 2.2 },
   "pingWheel": { "innerFrac": 0.42, "gapDeg": 1.4, "wrapAboveChars": 10 },
   "bindTailMs": 600,
   "controlGroups": [

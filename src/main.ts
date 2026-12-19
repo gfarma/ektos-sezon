@@ -4,6 +4,7 @@ import { QUALITY, TUNING, type QualityId } from './core/config';
 import { hasString, t } from './core/strings';
 import { createRenderContext, detectQuality, rendererName, type RenderContext } from './render/renderer';
 import { AudioEngine } from './audio/audio';
+import { playEndingMusic, type EndingMusic } from './audio/ambience';
 import { UI } from './ui/ui';
 import type { LobbyModel } from './ui/models';
 import {
@@ -53,6 +54,13 @@ export class App {
   reel: ReelPlayer | null = null;
   /** why no reel plays this debrief (tests / debug): null when one plays */
   reelNote: string | null = null;
+  /** the reel waiting for the group's start (RoundResult.reelStartAt on the host clock) */
+  reelPending: { stage: RoundStage; at: number; deadline: number; openedWallMs: number; openedAt: number; make: (seekS: number) => ReelPlayer } | null = null;
+  /** when this page's reel started (tests: the start spread across players): the host time it was due, the host clock
+   *  then, the seconds skipped to catch up, the wall clock (ms, comparable between pages on one machine) */
+  reelSync: { at: number; serverNow: number; seekS: number; wallMs: number; openedWallMs: number; resultAt: number; openedAt: number } | null = null;
+  /** the host clock when this page got the round's result (tests: the reel's timeline) */
+  resultAt = 0;
   readonly frames = new FrameStatsLog();
   fps: FpsCounter | null = null;
   overlay: DebugOverlay | null = null;
@@ -62,9 +70,13 @@ export class App {
   private uiRoot: HTMLElement;
   private roundStartedAt = 0;
   private autoStarted = false;
+  /** ?autostart=join: still to ready up (held while the lobby is in a round) */
+  private autoReady = false;
   private assetsReady = false;
   private reelModule: typeof import('./replay/reel') | null = null;
   private pendingStage: RoundStage | null = null;
+  /** the true ending's music (audio playEndingMusic), while the ending and the credits play */
+  endingMusic: EndingMusic | null = null;
 
   constructor() {
     this.params = parseParams(location.search, location.hash);
@@ -158,7 +170,9 @@ export class App {
   }
 
   netProfile(): Profile {
-    return { name: this.profile.name || this.params.name || 'P', outfit: this.profile.outfit, gear: [...this.profile.gear] };
+    // ?gear= (autostart tests) takes gear into the round without owning it; the saved profile is untouched
+    const gear = this.params.autostart && this.params.gear ? this.params.gear : this.profile.gear;
+    return { name: this.profile.name || this.params.name || 'P', outfit: this.profile.outfit, gear: [...gear] };
   }
 
   /** The round code (Sim, level, renderer glue) loads on demand: the menus come up without it. */
@@ -345,6 +359,7 @@ export class App {
 
   private onLobby(): void {
     if (this.screen === 'lobby') this.showLobby();
+    this.maybeAutoReady();
     this.maybeAutoStart();
   }
 
@@ -376,6 +391,7 @@ export class App {
 
   private onRoundEnd(result: RoundResult): void {
     this.lastResult = result;
+    this.resultAt = this.session?.serverTime() ?? 0;
     const delay = TUNING.round.endScreenDelayS * 1000; // the catch cam / last moments play out first
     window.setTimeout(() => this.showDebrief(result), delay);
   }
@@ -394,10 +410,13 @@ export class App {
     const award = addRoundResult(me?.points ?? 0, notes);
     this.pendingStage = stage; // held through the ending sequence; disposeReel() frees it if the debrief never opens
     const open = (): void => { this.pendingStage = null; this.openDebrief(result, roster, mode, award, stage); };
-    // the true ending (M6): the ending sequence and the credits come first, then the round's debrief
+    // the true ending (M6): the ending sequence and the credits come first (ui.ending chains them), under the music
+    // box (audio playEndingMusic: it starts on its own beat and fades in; stop() fades it out), then the debrief
     if (result.outcome === 'finale_complete' || result.finale) {
       this.screen = 'other';
-      this.ui.ending({ done: open });
+      this.stopEndingMusic();
+      this.endingMusic = playEndingMusic(this.audio);
+      this.ui.ending({ done: () => { this.stopEndingMusic(); open(); } });
     } else open();
   }
 
@@ -407,7 +426,6 @@ export class App {
     this.disposeReel();
     this.screen = 'debrief';
     const hostish = s.role !== 'client';
-    let reel: ReelPlayer | null = null;
     const el = this.ui.debrief({
       outcome: result.outcome,
       mode,
@@ -422,39 +440,82 @@ export class App {
       newNotes: award.newNotes,
       progress: loadProgress(),
     }, {
-      skip: () => reel?.skip(),
+      skip: () => this.reel?.skip(),
       again: hostish ? () => s.hostStart(this.startOpts()) : undefined,
       lobby: hostish ? () => s.hostReturnToLobby() : undefined,
       menu: () => this.menu(),
     });
-    reel = this.startReel(result, stage, el);
-    this.reel = reel;
     // clips listed but nothing to replay them from: the strip must not wait for a tape that never comes
-    if (!reel && result.clips.length) this.ui.debriefReelDone();
+    if (!this.startReel(result, stage, el) && result.clips.length) this.ui.debriefReelDone();
   }
 
-  /** The highlight reel: RoundResult.reel from the host, else this client's own replay log of the round. */
-  private startReel(result: RoundResult, stage: RoundStage | null, el: HTMLElement): ReelPlayer | null {
+  /**
+   * The highlight reel: RoundResult.reel from the host, else this client's own replay log of the round. It starts when
+   * the host clock reaches RoundResult.reelStartAt (DECISIONS 15: the group watches together; without it, at once).
+   * Returns false when there is nothing to play.
+   */
+  private startReel(result: RoundResult, stage: RoundStage | null, el: HTMLElement): boolean {
     const clips = result.clips;
-    if (!stage) { this.reelNote = 'no round stage'; return null; }
-    if (!clips.length) { this.reelNote = 'no clips'; stage.dispose(); return null; }
+    const s = this.session;
+    if (!stage || !s) { this.reelNote = 'no round stage'; stage?.dispose(); return false; }
+    if (!clips.length) { this.reelNote = 'no clips'; stage.dispose(); return false; }
     const mod = this.reelModule;
-    if (!mod) { this.reelNote = 'reel module not loaded'; stage.dispose(); return null; }
+    if (!mod) { this.reelNote = 'reel module not loaded'; stage.dispose(); return false; }
     const own = stage.recorder.extract(clips, { seed: stage.start.seed, floor: stage.start.floor, roster: stage.start.roster }, CLIENT.reel.padS);
     const host = result.reel;
     const useHost = !!host && host.seed === stage.start.seed && host.floor === stage.start.floor && mod.reelClips(clips, host).length > 0;
     const data = useHost ? host! : own;
-    if (!mod.reelClips(clips, data).length) { this.reelNote = 'no frames for the clips'; stage.dispose(); return null; }
+    if (!mod.reelClips(clips, data).length) { this.reelNote = 'no frames for the clips'; stage.dispose(); return false; }
     this.reelNote = null;
     // the caption and the clip index count only the clips the reel really plays (clips without frames are skipped)
     this.ui.debriefPlaylist(mod.reelClips(clips, data).map((c) => c.index));
-    return new mod.ReelPlayer(stage, data, clips, el, {
-      onClip: (i, p) => this.ui.debriefClip(i, p),
-      onDone: () => this.ui.debriefReelDone(),
-    }, useHost ? 'host' : 'client');
+    const now = s.serverTime();
+    const at = result.reelStartAt ?? now;
+    // the local deadline stands in for a host clock that stops moving (or a page that cannot hear it any more)
+    const wait = Math.min(CLIENT.reel.syncMaxWaitS, Math.max(0, at - now));
+    this.reelPending = {
+      stage, at, deadline: performance.now() + wait * 1000, openedWallMs: performance.timeOrigin + performance.now(), openedAt: now,
+      make: (seekS) => {
+        const p = new mod.ReelPlayer(stage, data, clips, el, {
+          onClip: (i, pr) => this.ui.debriefClip(i, pr),
+          onDone: () => this.ui.debriefReelDone(),
+        }, useHost ? 'host' : 'client');
+        p.seek(seekS);
+        return p;
+      },
+    };
+    this.maybeStartReel();
+    return true;
+  }
+
+  /**
+   * The waiting reel starts once the host clock says so (or the local deadline passes). A page that opens its debrief
+   * after the group's start catches up by the lateness (at most reel.syncMaxLateS: later than that, e.g. after the
+   * true ending's credits, nobody is watching together any more and it plays from the top).
+   */
+  private maybeStartReel(): void {
+    const p = this.reelPending;
+    const s = this.session;
+    if (!p || !s) return;
+    const now = s.serverTime();
+    if (now < p.at && performance.now() < p.deadline) return;
+    this.reelPending = null;
+    const late = now - p.at;
+    const seek = late > 0 && late <= CLIENT.reel.syncMaxLateS ? late : 0;
+    this.reel = p.make(seek);
+    this.reelSync = { at: p.at, serverNow: now, seekS: seek, wallMs: performance.timeOrigin + performance.now(), openedWallMs: p.openedWallMs, resultAt: this.resultAt, openedAt: p.openedAt };
+  }
+
+  /** The ending's music box fades out (the ending is over, or left: lobby, menu, error, a new round). */
+  private stopEndingMusic(): void {
+    this.endingMusic?.stop();
+    this.endingMusic = null;
   }
 
   disposeReel(): void {
+    this.stopEndingMusic();
+    this.reelPending?.stage.dispose();
+    this.reelPending = null;
     this.reel?.dispose();
     this.reel = null;
     this.pendingStage?.dispose();
@@ -531,8 +592,19 @@ export class App {
     }
     if (p.autostart === 'join' && p.code) {
       const s = await this.startJoin(p.code);
-      s?.setReady(true);
+      // ready as soon as the lobby allows it: a player who joins while a round runs waits for it to end (net refuses
+      // to ready a late joiner and the lobby says so); onLobby retries once the round is over
+      this.autoReady = !!s;
+      this.maybeAutoReady();
     }
+  }
+
+  /** ?autostart=join: ready up once, the first time the lobby is not in a round. */
+  private maybeAutoReady(): void {
+    const s = this.session;
+    if (!this.autoReady || !s || s.role !== 'client' || s.lobby().inRound) return;
+    this.autoReady = false;
+    s.setReady(true);
   }
 
   /** ?floor= / ?monster= / ?mode= / ?hunter= (tests): the lobby choices a host would make, through the same call. */
@@ -572,6 +644,7 @@ export class App {
       this.frames.push({ t: now, ms: dt * 1000, cpuMs, calls: info.render.calls, triangles: info.render.triangles, programs: info.programs?.length ?? 0 });
     }
     else if (this.reel) this.reel.update(dt);
+    else if (this.reelPending) this.maybeStartReel();
     this.fps?.tick(dt, g?.active ? `${this.rc.renderer.info.render.calls} dc` : '');
   }
 

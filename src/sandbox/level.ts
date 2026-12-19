@@ -1,19 +1,24 @@
 // Level viewer sandbox: sandbox/level.html?seed=N[&floor=lobby|rooms|basement|pool|penthouse|finale][&monster=<kind>]
 //   [&q=low|medium|high][&cam=spawn|x,y,z,yaw,pitch][&fly=1][&pool=4][&shadows=0|1][&precompile=0|1][&fog=game|<density>]
+//   [&skeleton=ring|L|T] (force the corridor skeleton; default: the seed's own)
 //   [&map=1]  (a top-down 2D map of the layout instead of the 3D view: rooms, walls, doors, props, hide spots, items)
 // Builds generateLevel + CollisionWorld + buildLevelView, a temporary flashlight with shadow, and a tiny fixed light
 // pool on the nearest working fixtures (stand-in for render/lights.ts). Walk mode collides like the player.
-// Playwright hooks on window.__LV (ready flag, setCamera, info, scare, scares, minY, walkBench, hideView, hideOpen).
-// The level's fixed ambient (view.ambient()) is one AmbientLight, as render/lights adds it in the game.
+// Playwright hooks on window.__LV (ready flag, setCamera, info, scare, scares, minY, walkBench, hideView, hideOpen,
+// renderCulledFrom, remoteLight, cullShadowLights).
+// The level's ambient fill (view.ambient(), eye adaptation by the camera's room) is one AmbientLight set after every
+// update, as render/lights LightPool.setAmbient does in the game.
 import * as THREE from 'three';
 import { PROPS, QUALITY, TUNING, type QualityId } from '../core/config';
 import { HideOverlay } from '../client/player/hiding';
 import { CollisionWorld } from '../level/collision';
-import { generateLevel } from '../level/generator';
+import { generateLevel, lastGenStats } from '../level/generator';
+import type { SkeletonKind } from '../level/catalog';
 import { NavGrid } from '../level/navgrid';
 import type { FloorId, MonsterKind, Vec3 } from '../sim/types';
 import { buildLevelView, type FixtureInfo, type LevelView } from '../level/view';
 import type { LevelLayout } from '../level/layout';
+import FLOORS from '../config/floors.json';
 
 const params = new URLSearchParams(location.search);
 const seed = Number(params.get('seed') ?? 1) >>> 0;
@@ -23,6 +28,7 @@ const poolN = Number(params.get('pool') ?? 4);
 const floor = (params.get('floor') ?? 'lobby') as FloorId;
 const monster = (params.get('monster') ?? undefined) as MonsterKind | undefined;
 const mapMode = params.get('map') === '1';
+const skeleton = (params.get('skeleton') ?? undefined) as SkeletonKind | undefined;
 
 const app = document.getElementById('app')!;
 const hud = document.getElementById('hud')!;
@@ -54,9 +60,24 @@ flash.position.set(0.15, -0.18, 0.1);
 camera.add(flash, flash.target);
 flash.target.position.set(0, -0.1, -1);
 
-// the level's fixed ambient (render/lights LightPool.setAmbient in the game)
+// a teammate's flashlight (High: quality.remoteShadows): a shadow-casting spot light anywhere in the scene, off until
+// LV.remoteLight() (the view's cull must keep the casters between it and what the camera sees)
+const remote = new THREE.SpotLight(0xfff1d6, 0, F.distance, THREE.MathUtils.degToRad(F.angleDeg), F.penumbra, F.decay);
+remote.castShadow = true;
+remote.shadow.mapSize.set(quality.shadowMap, quality.shadowMap);
+remote.shadow.camera.near = 0.1;
+scene.add(remote, remote.target);
+
+// the level's ambient fill (render/lights LightPool.setAmbient in the game): view.ambient() after every update (it
+// eases toward the factor of the camera's room)
 const ambient = new THREE.AmbientLight(0xffffff, 0);
 scene.add(ambient);
+function applyAmbient(): void {
+  if (!view) return;
+  const amb = view.ambient();
+  ambient.color.setHex(amb.color);
+  ambient.intensity = amb.intensity;
+}
 // the hide-spot overlay the game draws in front of a hidden player's eyes (client/player/hiding.ts)
 const overlay = new HideOverlay(0);
 camera.add(overlay.mesh);
@@ -82,7 +103,8 @@ const feet = new THREE.Vector3();
 
 async function load(s: number): Promise<void> {
   const t0 = performance.now();
-  layout = generateLevel(floor, s, { monster });
+  layout = generateLevel(floor, s, { monster, skeleton });
+  LV.skeleton = lastGenStats.skeleton;
   const t1 = performance.now();
   if (mapMode) { drawLayoutMap(layout, app); LV.genMs = t1 - t0; LV.ready = true; return; }
   collision = CollisionWorld.fromLayout(layout);
@@ -90,9 +112,7 @@ async function load(s: number): Promise<void> {
   if (view) { view.dispose(); }
   view = await buildLevelView(layout, { renderer, quality, onProgress: (f) => { hud.textContent = `loading ${(f * 100).toFixed(0)}%`; } });
   scene.add(view.root);
-  const amb = view.ambient();
-  ambient.color.setHex(amb.color);
-  ambient.intensity = amb.intensity;
+  applyAmbient();
   fixtures = view.fixtures();
   if (params.get('precompile') !== '0') view.compile(renderer, camera, scene);
   const t2 = performance.now();
@@ -178,6 +198,7 @@ function frame(now: number): void {
   const time = now / 1000;
   if (bench) benchStep(dt);
   view.update(dt, time, camera);
+  applyAmbient();
   renderer.render(scene, camera);
   frames++;
   fpsT += dt;
@@ -196,6 +217,7 @@ const LV = {
   ready: false,
   seed,
   genMs: 0,
+  skeleton: "ring" as string,
   buildMs: 0,
   get layout(): LevelLayout { return layout; },
   get view(): LevelView { return view; },
@@ -208,6 +230,16 @@ const LV = {
   },
   setMode(m: 'eye' | 'camcorder'): void { camMode = m; applyLayers(); },
   flashlight(on: boolean): void { flash.visible = on; },
+  /** The teammate's flashlight: on at `from` aimed at `to` (remote intensity of tuning), or off (intensity 0). */
+  remoteLight(on: boolean, from?: Vec3, to?: Vec3): void {
+    remote.intensity = on ? F.remoteIntensity ?? F.intensity : 0;
+    if (from) remote.position.set(from.x, from.y, from.z);
+    if (to) remote.target.position.set(to.x, to.y, to.z);
+    remote.updateMatrixWorld();
+    remote.target.updateMatrixWorld();
+  },
+  /** floors.json view.cull.shadowLights (tests plant the camera-only cull with false) */
+  cullShadowLights(on: boolean): void { (FLOORS.view.cull as { shadowLights: boolean }).shadowLights = on; },
   scare(kind: string, id?: string): void { view.playScare(kind, id); },
   door(id: string, open: boolean): void { view.setDoor({ id, open, locked: false, by: null }); },
   info(): Record<string, unknown> {
@@ -234,7 +266,18 @@ const LV = {
     fly = true;
     return new Promise((resolve) => { bench = { route, seg: 0, along: 0, speed, t: 0, warm, until: warm + seconds, ms: [], calls: [], tris: [], yaw, resolve }; });
   },
-  renderOnce(): void { assignPool(); view.update(0, performance.now() / 1000, camera); camera.rotation.set(pitch, yaw, 0); renderer.render(scene, camera); },
+  renderOnce(): void { assignPool(); camera.rotation.set(pitch, yaw, 0); view.update(0, performance.now() / 1000, camera); renderer.render(scene, camera); },
+  /** Render one frame with the view's instance culling computed for the camera turned by cullYawOffset (0 = the
+   *  real view; tests plant a stale cull this way) at time t (fixed: no flicker between frames). */
+  renderCulledFrom(cullYawOffset: number, t = 1): void {
+    assignPool();
+    camera.rotation.set(pitch, yaw + cullYawOffset, 0);
+    camera.updateMatrixWorld();
+    view.update(0, t, camera);
+    camera.rotation.set(pitch, yaw, 0);
+    camera.updateMatrixWorld();
+    renderer.render(scene, camera);
+  },
   /** Put the camera at a hide spot's eye looking along its view yaw (+ the game's overlay for its kind, or none). */
   hideView(id: string, withOverlay = true, dYaw = 0, dPitch = 0): { kind: string; eye: Vec3; yaw: number; prop: string } | null {
     const h = layout.hideSpots.find((x) => x.id === id);

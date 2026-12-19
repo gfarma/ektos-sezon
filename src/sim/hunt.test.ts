@@ -353,7 +353,7 @@ describe('hunt mode: every ability of every monster kind fires, makes its events
 });
 
 describe('hunt mode: rounds', () => {
-  it('noise events go to the hunter only (every one of them); co-op rounds send none', () => {
+  it('noise events go to the hunter only (those it may hear: see the noiseToHunter block); co-op rounds send none', () => {
     const s = huntSim('clerk', { players: 3, seed: 8, flags: { directorDisabled: false } });
     const bots: Record<PlayerId, Bot> = { [H]: new HunterBot({ lunge: true }) };
     for (let i = 1; i <= 3; i++) bots[`p${i}`] = new RandomBot(new Rng(800 + i));
@@ -418,7 +418,7 @@ describe('hunt mode: rounds', () => {
     log(`hunter bot vs random bots, 20 rounds: monster won ${won}/20, outcomes ${JSON.stringify(outcomes)}, downs/round ${(rows.reduce((a, r) => a + r.downs, 0) / 20).toFixed(2)}; rounds ended by a grab ${endedByGrab}, events after roundEnd ${afterEnd}`);
     for (const r of rows) expect(r.monsterWon).toBe(r.outcome === 'none_escaped');
     expect(afterEnd).toBe(0);
-  }, 180_000);
+  }, 900_000); // 20 rounds: about 90 s alone, over 180 s on a loaded machine
 });
 
 describe('hunt mode: review fixes (r3)', () => {
@@ -566,5 +566,116 @@ describe('hunt mode: review fixes (r3)', () => {
     log(`aim y -3 / +4: ${ys.length} positions (ability events, wet prints, pings), y values ${[...new Set(ys)].join(',')}`);
     expect(ys.length).toBeGreaterThanOrEqual(6);
     expect(ys.every((y) => y === 0)).toBe(true);
+  });
+});
+
+describe('hunt mode: noise to the hunter (DECISIONS 13, hunt.json noiseToHunter)', () => {
+  /** p1's noise at pos: was it sent to the hunter? And did the AI monster of a co-op twin of the round (same level, a
+   *  body at the same place, its own updateMonsters propagate) hear it? */
+  function setup() {
+    const s = huntSim('clerk', { players: 2, seed: 13 });
+    toPlay(s);
+    const body = s.hunterBody()!;
+    const B = { ...body.pos };
+    const twin = new SimCore({ start: makeStart({ seed: 13, players: 2, monster: 'clerk' }), host: memoryHost(), level: fixtureLevel(), flags: { directorDisabled: true, monsterDisabled: true, monsterSpawn: B } });
+    toPlay(twin);
+    return { s, twin, B };
+  }
+  const sentToHunter = (s: SimCore, kind: 'step_walk', pos: Vec3): boolean => {
+    s.drainEvents();
+    s.noise(kind, pos, 'p1');
+    return s.drainEvents().some((e) => e.ev.e === 'noise' && e.to === 'hunter');
+  };
+  const aiHears = (twin: SimCore, kind: string, pos: Vec3): boolean => {
+    twin.noise(kind as 'step_walk', pos, 'p1');
+    twin.step(dt);
+    twin.drainEvents();
+    const ns = twin.debug().noises;
+    const last = ns[ns.length - 1];
+    return !!last.heard.m1?.heard;
+  };
+
+  it('only the noises the AI monster would hear where the hunter body stands (+ everything within alwaysWithinM); planted audibleOnly false: every noise; planted alwaysWithinM 0: the quiet noises next to the body are gone', () => {
+    const { s, twin, B } = setup();
+    expect(dist2(twin.monsters[0].pos, B)).toBeLessThan(1e-6);
+    const kinds = ['step_sneak', 'step_walk', 'step_run', 'door', 'breath'] as const;
+    const samples: Array<{ kind: string; pos: Vec3 }> = [];
+    const L = s.layout;
+    for (const c of L.cells) {
+      if (c.zone === 'void') continue;
+      for (const [fx, fz] of [[0.25, 0.25], [0.75, 0.7]]) {
+        const pos = { x: (c.cx + fx) * 2.5, y: 0, z: (c.cz + fz) * 2.5 };
+        if (!s.nav.isWalkable(pos) || dist2(pos, B) > 26) continue;
+        samples.push({ kind: kinds[samples.length % kinds.length], pos });
+      }
+    }
+    // a few right next to the body (inside alwaysWithinM): quiet steps the AI cannot hear from there
+    for (const a of [0, 1.6, 3.2, 4.8]) samples.push({ kind: 'step_sneak', pos: s.nav.nearestWalkable({ x: B.x + Math.cos(a) * 1.5, y: 0, z: B.z + Math.sin(a) * 1.5 }) });
+    const F = HUNT.noiseToHunter;
+    let sent = 0, heard = 0, nearOnly = 0, wrong = 0, blocked = 0;
+    const rows: Array<{ sent: boolean; heard: boolean; near: boolean }> = [];
+    for (const n of samples) {
+      const isSent = sentToHunter(s, n.kind as 'step_walk', n.pos);
+      const isHeard = aiHears(twin, n.kind, n.pos);
+      const near = dist2(n.pos, B) <= F.alwaysWithinM;
+      rows.push({ sent: isSent, heard: isHeard, near });
+      if (isSent) sent++;
+      if (isHeard) heard++;
+      if (near && !isHeard) nearOnly++;
+      if (isSent !== (isHeard || near)) wrong++;
+      // within the noise's radius in a straight line, yet not heard: walls / closed doors in the way
+      if (!isSent && dist2(n.pos, B) <= TUNING.noise[n.kind as 'step_walk'] * monsterConfig('clerk').senses.hearing) blocked++;
+    }
+    // planted: every noise to the hunter (the wave-2 behaviour)
+    const keep = { ...F };
+    let plantedAll = 0, plantedNear = 0;
+    try {
+      (F as { audibleOnly: boolean }).audibleOnly = false;
+      for (const n of samples) if (sentToHunter(s, n.kind as 'step_walk', n.pos)) plantedAll++;
+      (F as { audibleOnly: boolean }).audibleOnly = true;
+      (F as { alwaysWithinM: number }).alwaysWithinM = 0;
+      rows.forEach((r, i) => { if (r.near && !r.heard && sentToHunter(s, samples[i].kind as 'step_walk', samples[i].pos)) plantedNear++; });
+    } finally { Object.assign(F, keep); }
+    log(`noise to the hunter: ${samples.length} noises around the body (${kinds.join('/')}, up to 26 m): sent ${sent}, the AI twin heard ${heard}, near-only (within ${F.alwaysWithinM} m, not heard) ${nearOnly}, not sent although within the straight radius (walls/doors) ${blocked}, rule mismatches ${wrong} | planted audibleOnly false: ${plantedAll}/${samples.length} sent | planted alwaysWithinM 0: ${plantedNear}/${nearOnly} near-only sent`);
+    expect(samples.length).toBeGreaterThan(60);
+    expect(wrong).toBe(0);
+    expect(heard).toBeGreaterThan(5);
+    expect(sent).toBeLessThan(samples.length); // something was filtered
+    expect(blocked).toBeGreaterThan(0);
+    expect(nearOnly).toBeGreaterThan(0);
+    expect(plantedAll).toBe(samples.length);
+    expect(plantedNear).toBe(0);
+  });
+
+  it('a hidden survivor next to the hunter: holding breath = no noise at all; breathing = breath rings (within alwaysWithinM)', () => {
+    const s = huntSim('clerk', { players: 2, seed: 14 });
+    toPlay(s);
+    const spot = s.hides.find((h) => h.def.kind === 'wardrobe')!;
+    const p1 = s.players.get('p1')!;
+    p1.pos = { ...spot.def.exit };
+    s.applyAction('p1', { a: 'use', id: spot.def.id });
+    s.step(dt);
+    expect(p1.hiddenIn).toBe(spot.def.id);
+    const body = s.hunterBody()!;
+    const at = s.nav.nearestWalkable({ x: spot.def.eye.x + (spot.def.exit.x - spot.def.eye.x) * 1.3, y: 0, z: spot.def.eye.z + (spot.def.exit.z - spot.def.eye.z) * 1.3 });
+    body.pos = { ...at };
+    const near = dist2(at, spot.def.eye);
+    s.drainEvents();
+    const run = (sec: number, holdBreath: boolean) => {
+      const out: OutEvent[] = [];
+      for (let i = 0; i < Math.round(sec / dt); i++) {
+        s.applyIntent('p1', intent({ ...p1.pos }, { gait: 'idle', holdBreath }));
+        s.applyIntent(H, intent({ ...at }, { gait: 'idle' }));
+        s.step(dt);
+        out.push(...s.drainEvents());
+      }
+      return out.filter((e) => e.ev.e === 'noise' && (e.ev as { src: string }).src === 'p1');
+    };
+    const held = run(4, true);
+    const breathing = run(7, false);
+    log(`hidden p1 ${near.toFixed(2)} m from the hunter body: holding breath 4 s -> ${held.length} noise events; breathing 7 s -> ${breathing.length} (${[...new Set(breathing.map((e) => (e.ev as { kind: string }).kind))].join(',')}), all to the hunter: ${breathing.every((e) => e.to === 'hunter')}`);
+    expect(near).toBeLessThanOrEqual(HUNT.noiseToHunter.alwaysWithinM);
+    expect(held.length).toBe(0);
+    expect(breathing.length).toBeGreaterThanOrEqual(2);
   });
 });

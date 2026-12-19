@@ -1,6 +1,6 @@
 // Wave 2 (M3-M6) checks against the REAL level (generator + CollisionWorld + NavGrid), loaded dynamically: NOT EXERCISED
 // (skipped with the reason) when the level modules are missing or throw. Long sweeps run with SIM_LONG=1:
-//   objective variety 200 seeds per floor (default 30), bot completion 200 per floor (default 4),
+//   objective variety 200 seeds per floor (default 12: the default suite stays well inside its time limits), bot completion 200 per floor (default 4),
 //   random-bot rounds 100 per monster kind on its floors (default 8).
 import { describe, expect, it } from 'vitest';
 import { Rng } from '../core/rng';
@@ -10,7 +10,7 @@ import { SimCore } from './simcore';
 import { realLevel } from './testing/level';
 import { FuseBot, HunterBot, ObjectiveBot, RandomBot, ScriptBot, makeStart, memoryHost, runRound, type Bot } from './testing/bots';
 import { runBaselineRound, summarize, type RoundStats } from './testing/baseline';
-import { EXIT_CFG, FLOOR_POOLS, chooseObjective, exitEligible, filmPoint, findShotTargets, objectiveText, shotAllowedFor } from './objective';
+import { EXIT_CFG, FLOOR_POOLS, chooseObjective, exitEligible, filmPoint, findShotTargets, floorHasShot, hasShot, objectiveText, shotAllowedFor } from './objective';
 import { StatueBrain } from './ai/statue';
 import { MimicBrain } from './ai/mimic';
 import { dist2 } from './geom';
@@ -28,18 +28,21 @@ const live = probe.level ? describe : describe.skip;
 const FLOORS: FloorId[] = only<FloorId>(['lobby', 'rooms', 'basement', 'pool', 'penthouse', 'finale'], ENV.SIM_FLOORS);
 const ALL_MONSTERS: MonsterKind[] = ['clerk', 'mannequins', 'pool_lady', 'guest214'];
 const MONSTERS: MonsterKind[] = only<MonsterKind>(ALL_MONSTERS, ENV.SIM_MONSTERS);
+/** Mannequins spawn check: levels per floor (penthouse, lobby). */
+const SPAWN_SEEDS = LONG ? 20 : 10;
 /** Where each monster is met (a test choice; monsters.json has no floor field). */
 const MONSTER_FLOORS: Record<MonsterKind, FloorId[]> = { clerk: ['lobby', 'finale'], mannequins: ['penthouse', 'lobby'], pool_lady: ['pool'], guest214: ['rooms'] };
 
-async function lvl(floor: FloorId, seed: number): Promise<SimLevel> {
-  const r = await realLevel(floor, seed);
+/** The real level as the round builds it (sim.ts buildLevel): the round's monster drops the dressing that doubles it. */
+async function lvl(floor: FloorId, seed: number, monster?: MonsterKind): Promise<SimLevel> {
+  const r = await realLevel(floor, seed, monster);
   if (!r.level) throw new Error(r.reason);
   return r.level;
 }
 
 live('real level, wave 2 (M3-M6)', () => {
-  it(`objective variety per floor (${LONG ? 200 : 30} seeds each, every monster): only pool kinds the layout supports and the monster allows; distribution reported`, async () => {
-    const N = LONG ? 200 : 30;
+  it(`objective variety per floor (${LONG ? 200 : 12} seeds each, every monster): only pool kinds the layout supports and the monster allows; distribution reported`, async () => {
+    const N = LONG ? 200 : 12;
     const rows: string[] = [];
     let bad = 0;
     for (const floor of FLOORS) {
@@ -57,7 +60,7 @@ live('real level, wave 2 (M3-M6)', () => {
           (shots[monster] ??= {})[o.state.shot.kind] = (shots[monster][o.state.shot.kind] ?? 0) + 1;
           const poolOk = Object.keys(pool.exits).some((k) => pool.exits[k] > 0 && exitEligible(L.layout, k));
           if ((poolOk && !(pool.exits[o.state.exit.kind] > 0)) || !exitEligible(L.layout, o.state.exit.kind)) bad++;
-          if (!(pool.shots[o.state.shot.kind] > 0) || !shotAllowedFor(o.state.shot.kind, monster)) bad++;
+          if (floorHasShot(floor) ? !hasShot(o.state) || !(pool.shots[o.state.shot.kind] > 0) || !shotAllowedFor(o.state.shot.kind, monster) : hasShot(o.state)) bad++;
           const t = objectiveText(o.state, monster);
           if (typeof (strings as Record<string, string>)[t.exit.key] !== 'string' || typeof (strings as Record<string, string>)[t.shot.key] !== 'string') bad++;
         }
@@ -78,7 +81,7 @@ live('real level, wave 2 (M3-M6)', () => {
       const fails: string[] = [];
       for (let seed = 1; seed <= N; seed++) {
         const monster = ALL_MONSTERS[seed % ALL_MONSTERS.length];
-        const L = await lvl(floor, 7100 + seed);
+        const L = await lvl(floor, 7100 + seed, monster);
         const flags = monster === 'mannequins' ? { noCatch: true, monsterCount: 1 } : { noCatch: true };
         const s = new SimCore({ start: makeStart({ seed: 7100 + seed, players: 1, monster, floor }), host: memoryHost(), level: L, flags });
         runRound(s, { p1: new ObjectiveBot() });
@@ -103,7 +106,7 @@ live('real level, wave 2 (M3-M6)', () => {
       for (let i = 1; i <= N; i++) {
         const floor = MONSTER_FLOORS[monster][i % MONSTER_FLOORS[monster].length];
         const seed = 7300 + i;
-        const L = await lvl(floor, seed);
+        const L = await lvl(floor, seed, monster);
         rows.push(runBaselineRound(seed, ((i - 1) % 4) + 1, () => L, { monster, floor }));
       }
       const sm = summarize(rows) as Record<string, unknown>;
@@ -122,7 +125,7 @@ live('real level, wave 2 (M3-M6)', () => {
     for (const players of [1, 2, 3]) {
       let d = 0;
       for (let seed = 1; seed <= N; seed++) {
-        const L = await lvl('finale', 8000 + seed);
+        const L = await lvl('finale', 8000 + seed, 'clerk');
         const s = new SimCore({ start: makeStart({ seed: 8000 + seed, players, monster: 'clerk', floor: 'finale' }), host: memoryHost(), level: L });
         const bots: Record<PlayerId, Bot> = {};
         for (let i = 1; i <= players; i++) bots[`p${i}`] = new FuseBot({ gait: 'run' });
@@ -143,7 +146,7 @@ live('real level, wave 2 (M3-M6)', () => {
     const rows: string[] = [];
     let inBand = 0, after = 0, hunted = 0, joined = 0;
     for (let seed = 1; seed <= 5; seed++) {
-      const L = await lvl('rooms', 7600 + seed);
+      const L = await lvl('rooms', 7600 + seed, 'guest214');
       const s = new SimCore({ start: makeStart({ seed: 7600 + seed, players: 3, monster: 'guest214', floor: 'rooms', outfits: ['raincoat', 'bomber', 'denim'] }), host: memoryHost(), level: L, flags: { directorDisabled: true } });
       const m = s.monsters[0] as MimicBrain;
       // the three walk the same patrol tour together (seeded order), a step apart
@@ -187,7 +190,7 @@ live('real level, wave 2 (M3-M6)', () => {
       for (let i = 1; i <= N; i++) {
         const floor = MONSTER_FLOORS[monster][i % MONSTER_FLOORS[monster].length];
         const seed = 7700 + i;
-        const L = await lvl(floor, seed);
+        const L = await lvl(floor, seed, monster);
         const players = 1 + (i % 3);
         try {
           const s = new SimCore({ start: makeStart({ seed, players, monster, floor, hunter: 'p9' }), host: memoryHost(), level: L });
@@ -238,21 +241,45 @@ live('real level, wave 2 (M3-M6)', () => {
     expect(bad.length).toBe(0);
   }, 3_600_000);
 
-  it('Mannequins spawn on the real level (20 seeds): 4 distinct bodies, none in line of sight of a player spawn; minimum spacing reported', async () => {
-    let seen = 0, minPair = Infinity, closeSpawn = Infinity;
-    for (let seed = 1; seed <= 20; seed++) {
-      const L = await lvl('penthouse', 7400 + seed);
-      const s = new SimCore({ start: makeStart({ seed, players: 4, monster: 'mannequins', floor: 'penthouse' }), host: memoryHost(), level: L });
-      const eyes = L.layout.spawn.players.map((p) => ({ ...p, y: TUNING.player.eyeStand }));
-      for (const m of s.monsters as StatueBrain[]) if (m.points().some((q) => eyes.some((e) => L.collision.lineOfSight(e, q)))) seen++;
-      for (let i = 0; i < s.monsters.length; i++) for (let j = i + 1; j < s.monsters.length; j++) minPair = Math.min(minPair, dist2(s.monsters[i].pos, s.monsters[j].pos));
-      for (const m of s.monsters) closeSpawn = Math.min(closeSpawn, L.nav.pathDistance(L.layout.spawn.players[0], m.pos));
-      expect(s.monsters.length).toBe(4);
-    }
-    log(`mannequin spawn (20 real seeds): bodies in sight of the spawn ${seen}, min pair distance ${minPair.toFixed(2)} m, nearest walking distance from the spawn ${closeSpawn.toFixed(1)} m`);
-    expect(seen).toBe(0);
-    expect(minPair).toBeGreaterThan(1);
-  }, 600_000);
+  it(`Mannequins spawn on the real level (${SPAWN_SEEDS} seeds each, penthouse + lobby): 4 distinct bodies on the level's spread points (shotTargets monster_spawn), none in line of sight of a player spawn; walking distance and spacing reported; planted (no monster_spawn points): the old patrol/random spawn is nearer`, async () => {
+    const levels = new Map<string, SimLevel>();
+    const get = async (floor: FloorId, seed: number) => { const k = floor + seed; if (!levels.has(k)) levels.set(k, await lvl(floor, seed, 'mannequins')); return levels.get(k)!; };
+    const run = async (strip: boolean) => {
+      let seen = 0, minPair = Infinity, closeSpawn = Infinity, onPoints = 0, bodies = 0, levelPoints = 0;
+      const near: number[] = [];
+      for (const floor of ['penthouse', 'lobby'] as FloorId[]) {
+        for (let seed = 1; seed <= SPAWN_SEEDS; seed++) {
+          const L0 = await get(floor, 7400 + seed);
+          const pts = L0.layout.shotTargets.filter((t) => t.kind === 'monster_spawn');
+          levelPoints += pts.length;
+          const L: SimLevel = strip ? { ...L0, layout: { ...L0.layout, shotTargets: L0.layout.shotTargets.filter((t) => t.kind !== 'monster_spawn') } } : L0;
+          const s = new SimCore({ start: makeStart({ seed, players: 4, monster: 'mannequins', floor }), host: memoryHost(), level: L });
+          const eyes = L.layout.spawn.players.map((p) => ({ ...p, y: TUNING.player.eyeStand }));
+          for (const m of s.monsters as StatueBrain[]) if (m.points().some((q) => eyes.some((e) => L.collision.lineOfSight(e, q)))) seen++;
+          for (let i = 0; i < s.monsters.length; i++) for (let j = i + 1; j < s.monsters.length; j++) minPair = Math.min(minPair, dist2(s.monsters[i].pos, s.monsters[j].pos));
+          let nearest = Infinity;
+          for (const m of s.monsters) {
+            bodies++;
+            if (pts.some((p) => dist2(L.nav.nearestWalkable(p.pos), m.pos) < 1e-6)) onPoints++;
+            nearest = Math.min(nearest, L.nav.pathDistance(L.layout.spawn.players[0], m.pos));
+          }
+          near.push(nearest);
+          closeSpawn = Math.min(closeSpawn, nearest);
+          expect(s.monsters.length).toBe(4);
+        }
+      }
+      near.sort((a, b) => a - b);
+      return { seen, minPair, closeSpawn, onPoints, bodies, levelPoints, medianNearest: near[Math.floor(near.length / 2)] };
+    };
+    const now = await run(false);
+    const old = await run(true);
+    log(`mannequin spawn (${2 * SPAWN_SEEDS} real levels): bodies on the level's monster_spawn points ${now.onPoints}/${now.bodies} (points offered ${now.levelPoints}), in sight of the spawn ${now.seen}, min pair distance ${now.minPair.toFixed(2)} m, nearest body's walk from the spawn min ${now.closeSpawn.toFixed(1)} m median ${now.medianNearest.toFixed(1)} m | planted (points stripped, old patrol/random): on points ${old.onPoints}/${old.bodies}, in sight ${old.seen}, min pair ${old.minPair.toFixed(2)} m, nearest walk min ${old.closeSpawn.toFixed(1)} m median ${old.medianNearest.toFixed(1)} m`);
+    expect(now.seen).toBe(0);
+    expect(now.minPair).toBeGreaterThan(1);
+    expect(now.onPoints).toBeGreaterThanOrEqual(Math.floor(now.bodies * 0.9));
+    expect(old.onPoints).toBeLessThan(old.bodies / 4); // a patrol node may coincide with a point (2/160 measured)
+    expect(now.medianNearest).toBeGreaterThan(old.medianNearest);
+  }, 900_000);
 
   it('reel on the real level: a full 4-player round (no catches), 5 max-length clips -> bytes reported (target < 400 KB with 5 entities)', async () => {
     const L = await lvl('lobby', 7501);

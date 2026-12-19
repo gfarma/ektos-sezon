@@ -10,9 +10,10 @@ import type { SimLevel } from './state';
 export type { SimDebug, SimFlags, SimOptions, OutEvent, EventTarget, NoiseDebug } from './simcore';
 export type { SimLevel } from './state';
 
-/** Build the real level for a round start (deterministic from floor + seed). */
-export function buildLevel(start: Pick<RoundStart, 'floor' | 'seed'>): SimLevel {
-  const layout = generateLevel(start.floor, start.seed);
+/** Build the real level for a round start (deterministic from floor + seed + monster: the round's monster drops the
+ *  dressing that would double it, e.g. the boutique mannequins in a Mannequins round; every client does the same). */
+export function buildLevel(start: Pick<RoundStart, 'floor' | 'seed'> & Partial<Pick<RoundStart, 'monster'>>): SimLevel {
+  const layout = generateLevel(start.floor, start.seed, { monster: start.monster });
   const collision = CollisionWorld.fromLayout(layout);
   const nav = NavGrid.fromLayout(layout, collision);
   return { layout, collision, nav };

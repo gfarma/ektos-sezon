@@ -80,11 +80,13 @@ export class UI {
     this.reader = new NoteReader(() => UI_CFG.note.closeKeys.flatMap((a) => this.bindings[a] ?? []));
     this.reader.keyName = () => this.key('use');
     // while a note is up the use key closes it: the HUD's interaction prompt is hidden (CSS .is-reading)
-    this.reader.onOpenChange = (on) => this.root.classList.toggle('is-reading', on);
+    // and when it is put down, the HUD's faded lines come back for their hold (the player looks at the round again)
+    this.reader.onOpenChange = (on) => { this.root.classList.toggle('is-reading', on); if (!on) this.hudView?.wake(); };
     this.overlayLayer.append(this.reader.el);
     parent.append(this.root);
     addEventListener('keydown', this.onKey, true);
-    this.offSaved = onSaved('settings', (s) => { this.bindings = s.bindings; });
+    // rebound keys: HUD lines that name a key (hunter hints) are rebuilt
+    this.offSaved = onSaved('settings', (s) => { this.bindings = s.bindings; this.hudView?.keysChanged(); });
     // UI sounds by delegation: any enabled button in a screen.
     this.screenLayer.addEventListener('click', (e) => {
       const b = (e.target as HTMLElement).closest?.('button');
@@ -130,10 +132,13 @@ export class UI {
   closeScreen(): void {
     for (const off of this.screenHints) off();
     this.screenHints = [];
+    const covered = !!this.current || !!this.parked;
     if (this.current) this.disposeScreen(this.current);
     this.current = null;
     if (this.parked) this.disposeScreen(this.parked);
     this.parked = null;
+    // a screen was over the round (pause, settings): the HUD's faded lines come back for their hold
+    if (covered) this.hudView?.wake();
   }
 
   /** Close the child screen and show the parked lobby again (no-op when nothing is parked). */
@@ -266,9 +271,12 @@ export class UI {
     if (!this.hudView) {
       this.hudView = new Hud();
       this.hudView.pingKey = () => this.key('ping');
+      this.hudView.keyOf = (action) => this.key(action);
       this.hudView.prompt(this.promptText);
       this.hudLayer.append(this.hudView.el);
     }
+    // a screen over the round (the pause menu a real round opens behind, settings): the fade clocks do not run
+    if (this.current) this.hudView.wake();
     this.hudView.update(model);
   }
 
@@ -294,10 +302,12 @@ export class UI {
     this.wheel.update(model);
   }
 
+  /** While shown (Tab held) the HUD's faded lines come back too; they fade again ui.json hud.fade.holdS after. */
   scoreboard(model: ScoreboardModel | null): void {
     if (!model) { if (this.board) { this.board.el.remove(); this.board = null; } return; }
     if (!this.board) { this.board = new Scoreboard(); this.overlayLayer.append(this.board.el); }
     this.board.update(model);
+    this.hudView?.reveal();
   }
 
   toast(text: string, kind: ToastKind = 'info'): void { this.toasts.add(text, kind); }

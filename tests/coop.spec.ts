@@ -147,7 +147,8 @@ test('4-player co-op over local transport', async ({ context }, info) => {
   await es(p3, `(() => { const e = ES.state().eye; const dx = ${film.at.x} - e.x, dy = 1.4 - e.y, dz = ${film.at.z} - e.z; ES.setLook(Math.atan2(-dx, -dz), Math.atan2(dy, Math.hypot(dx, dz))); })()`);
   await p3.mouse.move(480, 270);
   await p3.mouse.down({ button: 'right' });
-  await sleep(4500);
+  // a clip long enough to still be playing after the reel's shared start has been measured on all four pages
+  await sleep(8000);
   await p3.mouse.up({ button: 'right' });
   await sleep(1500);
 
@@ -170,6 +171,34 @@ test('4-player co-op over local transport', async ({ context }, info) => {
   expect(outcomes.length).toBe(4);
   expect(outcomes, 'a page never got the round result').not.toContain('(none)');
   for (const o of outcomes) expect(o).toBe(outcomes[0]);
+
+  // ── the reel starts at the same moment on every screen (DECISIONS 15): each page waits for RoundResult.reelStartAt
+  //    on the host clock (a page opening its debrief late skips ahead by its lateness). Per page, on its own copy of
+  //    the host clock: the tape's effective start (the clock when it started, less what it skipped) must be the
+  //    result's reelStartAt within syncTolS, and never before it (a page that starts at once, as before DECISIONS 15,
+  //    starts ~1.5 s early and fails here even when all four debriefs open together). Across pages, on one machine's
+  //    wall clock: the spread of the starts.
+  const starts: Array<{ at: number | null; sync: { wallMs: number; seekS: number; openedWallMs: number; at: number; serverNow: number; resultAt: number; openedAt: number } }> = [];
+  for (const p of pages) {
+    await p.waitForFunction(() => !!(window as unknown as { __ES: { reel(): { sync?: unknown } } }).__ES.reel().sync, null, { timeout: 30_000 });
+    starts.push(await es(p, '({ at: ES.result().reelStartAt ?? null, sync: ES.reel().sync })'));
+  }
+  const eff = starts.map((x) => x.sync.wallMs - x.sync.seekS * 1000);
+  const opened = starts.map((x) => x.sync.openedWallMs);
+  const spread = (v: number[]) => Math.max(...v) - Math.min(...v);
+  note('reel starts', starts.map((x, i) => `${ids[i]}: host clock at result ${x.sync.resultAt.toFixed(3)}, debrief ${x.sync.openedAt.toFixed(3)}, due ${x.at?.toFixed(3)}, started ${x.sync.serverNow.toFixed(3)}, skipped ${x.sync.seekS.toFixed(3)} s`).join(' | '));
+  note('reel start spread', `${spread(eff).toFixed(1)} ms over ${eff.length} pages (debriefs opened ${spread(opened).toFixed(1)} ms apart)`);
+  expect(starts.every((x) => typeof x.at === 'number'), 'RoundResult.reelStartAt missing').toBe(true);
+  const syncTolS = 0.1; // a few frames
+  const offBy = starts.map((x) => x.sync.serverNow - x.sync.seekS - (x.at as number));
+  note('reel start vs reelStartAt', offBy.map((d, i) => `${ids[i]} ${(d * 1000).toFixed(1)} ms (due ${((x) => (x.at as number) - x.sync.openedAt)(starts[i]).toFixed(3)} s after its debrief opened)`).join(', '));
+  for (let i = 0; i < offBy.length; i++) {
+    expect(offBy[i], `${ids[i]}: the tape started ${offBy[i].toFixed(3)} s off the shared start`).toBeGreaterThanOrEqual(-0.005);
+    expect(offBy[i], `${ids[i]}: the tape started ${offBy[i].toFixed(3)} s off the shared start`).toBeLessThanOrEqual(syncTolS);
+  }
+  // the pages really had to wait (the debriefs opened before the shared start), so the check above exercised the wait
+  expect(starts.every((x) => x.sync.openedAt < (x.at as number)), 'a debrief opened after reelStartAt: the wait was not exercised').toBe(true);
+  expect(spread(eff)).toBeLessThan(100);
 
   // ── the host leaves during the debrief: the others keep their debrief and its reel, they are only told
   await p3.waitForFunction(() => (window as unknown as { __ES: { screen(): string } }).__ES.screen() === 'debrief', null, { timeout: 20_000 });

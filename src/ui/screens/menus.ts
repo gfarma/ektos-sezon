@@ -15,6 +15,7 @@ import { backButton, button, page, range, screen, type Screen } from './common';
 import UI_CFG from '../ui.json';
 import CREDITS from '../credits.json';
 import NET from '../../net/net.json';
+import { HUNT_MIN_PLAYERS } from './lobby';
 
 // ───────────────────────────── main menu ─────────────────────────────
 
@@ -255,7 +256,8 @@ export function pauseScreen(h: PauseHandlers, m: PauseModel): Screen {
 export function errorScreen(key: string, h: ErrorHandlers, params: Record<string, string | number> = {}): Screen {
   const code = key.startsWith('err.') ? key.slice(4) : key;
   const base = hasString(`err.${code}`) ? `err.${code}` : 'err.unknown';
-  const p = { max: NET.maxPlayers, ...params };
+  // numbers some error texts name come from the config that enforces them (room size, the Hunt minimum)
+  const p = { max: NET.maxPlayers, min: HUNT_MIN_PLAYERS, ...params };
   const back = button(t('err.back'), () => h.back(), 'is-primary');
   const actions = el('div.es-error-actions', null, back,
     h.retry ? button(t('err.retry'), () => h.retry?.()) : null,

@@ -82,8 +82,19 @@ test('finale: checkout at the reception bell ends the hotel, then the ending, th
   const st = await es(page, 'ES.state()');
   note('objective', `${JSON.stringify(st.objectiveText)} exit ${JSON.stringify(st.objective.exit)}`);
   expect(st.objective.exit.kind).toBe('checkout');
+  // the last shift has one goal, the checkout (DECISIONS 16): no shot line
+  expect(st.objectiveText.length, 'objective lines on the finale').toBe(1);
   await expect(page.getByText(st.objectiveText[0], { exact: false }).first()).toBeVisible();
   await page.screenshot({ path: info.outputPath('finale-hud.png') });
+  // the checkout line is ticked once the key is in (that exit never opens: the round ends at the bell). The client's
+  // own objectiveLines() on the round with the key counted in, against the same with the key still out (planted).
+  const tick = await es(page, `(() => { const g = window.__app.game; const r = g.currentRound; const o = r.model.objective;
+    const at = (n) => g.objectiveLines({ ...r, model: { ...r.model, objective: { ...o, exit: { ...o.exit, inserted: n } } } })[0];
+    return { out: at(0), in: at(o.exit.required) }; })()`);
+  note('checkout tick', `key out: ${JSON.stringify(tick.out)}; key in: ${JSON.stringify(tick.in)}`);
+  expect(tick.out.done).toBe(false);
+  expect(tick.in.done).toBe(true);
+  expect(tick.in.text).not.toBe(tick.out.text);
 
   const ex = st.objective.exit as { itemKind: string; required: number; targetId: string };
   const target = await es(page, `(() => { const sim = ES.sim(); const p = sim.layout.props.find((q) => q.id === ${JSON.stringify(ex.targetId)}); return p ? p.pos : (sim.layout.panel.id === ${JSON.stringify(ex.targetId)} ? sim.layout.panel.pos : null); })()`);
@@ -113,6 +124,28 @@ test('finale: checkout at the reception bell ends the hotel, then the ending, th
   const endingText = await page.locator('#ui').innerText();
   note('ending text', JSON.stringify(endingText.slice(0, 120)));
   expect(endingText.trim().length).toBeGreaterThan(0);
+  // the music box under the ending (audio playEndingMusic): playing, and heard: RMS of the music bus input over 1 s
+  // (tapped with an analyser), stopped once the debrief opens
+  const music = await page.evaluate(async () => {
+    const w = window as unknown as { __m: unknown; __app: { endingMusic: { playing: boolean } | null; audio: { context: AudioContext; busInput(b: string): AudioNode } } };
+    w.__m = w.__app.endingMusic;
+    const ctx = w.__app.audio.context;
+    const an = ctx.createAnalyser();
+    an.fftSize = 2048;
+    w.__app.audio.busInput('music').connect(an);
+    const buf = new Float32Array(an.fftSize);
+    let sum = 0, n = 0;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      an.getFloatTimeDomainData(buf);
+      for (const v of buf) { sum += v * v; n++; }
+    }
+    w.__app.audio.busInput('music').disconnect(an);
+    return { playing: w.__app.endingMusic?.playing ?? false, rmsDb: 10 * Math.log10(sum / Math.max(1, n) + 1e-20), state: ctx.state };
+  });
+  note('ending music', JSON.stringify(music));
+  expect(music.playing).toBe(true);
+  expect(music.rmsDb, 'the music box is heard under the ending').toBeGreaterThan(-60);
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => (window as unknown as { __app: { ui: { screen: string | null } } }).__app.ui.screen === 'credits', null, { timeout: 20_000 });
   await page.screenshot({ path: info.outputPath('credits.png') });
@@ -121,6 +154,10 @@ test('finale: checkout at the reception bell ends the hotel, then the ending, th
   await page.waitForFunction(() => (window as unknown as { __ES: { screen(): string } }).__ES.screen() === 'debrief', null, { timeout: 20_000 });
   await page.screenshot({ path: info.outputPath('debrief.png') });
   note('debrief', 'shown');
+  const after = await es(page, '({ exists: !!window.__app.endingMusic, stopped: window.__m ? !window.__m.playing : null })');
+  note('ending music after', JSON.stringify(after));
+  expect(after.exists).toBe(false);
+  expect(after.stopped).toBe(true);
 
   note('console errors', String(log.errors.length));
   for (const e of log.errors) console.log('  ' + e);

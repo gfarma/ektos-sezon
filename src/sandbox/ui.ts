@@ -55,7 +55,8 @@ function lobbyModel(role: LobbyModel['role'], n: number, mode: 'coop' | 'hunt' =
   // &inround=1: a round is running; the local client joined late (not ready), everyone else is in it
   if (q.has('inround')) {
     lobby.inRound = true;
-    for (const p of lobby.players) { p.connected = true; p.ready = role === 'client' ? p.id !== 'p2' : true; }
+    // like net's lobbyState(): every slot says whether it plays the running round (the late joiner p2 does not)
+    for (const p of lobby.players) { p.connected = true; p.ready = role === 'client' ? p.id !== 'p2' : true; p.inRound = role === 'client' ? p.id !== 'p2' : true; }
   }
   if (q.get('floor')) lobby.floor = q.get('floor') as LobbyState['floor'];
   if (q.get('monster')) lobby.monster = q.get('monster') as MonsterKind;
@@ -97,14 +98,17 @@ function scoreModel(): ScoreboardModel {
 function debriefModel(): DebriefModel {
   const stat = (i: number): PlayerRoundStats => ({ shots: [4, 2, 1, 0][i], downs: [0, 1, 2, 1][i], revives: [2, 1, 0, 0][i], timeAlive: [318, 301, 190, 244][i], escaped: i < 2, points: [1250, 880, 310, 160][i], itemsDelivered: [2, 1, 0, 0][i] });
   return {
-    outcome: 'some_escaped', mode: 'coop', monsterWon: false, shotDone: true,
+    outcome: 'some_escaped', mode: 'coop', monsterWon: false,
+    // &shot=missed: the round's shot was not taken; &shot=none: the round asked for none (the finale: shotAsked false)
+    shotDone: q.get('shot') !== 'missed', ...(q.get('shot') === 'none' ? { shotAsked: false } : {}),
     players: players(4).map((p, i) => ({ id: p.id, name: p.name, outfit: p.outfit, role: 'survivor', isLocal: i === 0, stats: stat(i) })),
+    // points as the Sim sends them (ClipRef.points, not whole numbers); &nopoints=1: a host that sends none
     clips: [
-      { player: 'p1', t0: 214, t1: 221, score: 88, tags: ['monster_close', 'catch'] },
-      { player: 'p2', t0: 131, t1: 137, score: 61, tags: ['anomaly:anom:3'] },
-      { player: 'p1', t0: 96, t1: 101, score: 44, tags: ['objective'] },
-      { player: 'p4', t0: 270, t1: 276, score: 31, tags: ['monster'] },
-    ],
+      { player: 'p1', t0: 214, t1: 221, score: 88, points: 88.4, tags: ['monster_close', 'catch'] },
+      { player: 'p2', t0: 131, t1: 137, score: 61, points: 61.2, tags: ['anomaly:anom:3'] },
+      { player: 'p1', t0: 96, t1: 101, score: 44, points: 44, tags: ['objective'] },
+      { player: 'p4', t0: 270, t1: 276, score: 31, points: 1, tags: ['monster'] },
+    ].map((c) => (q.has('nopoints') ? { ...c, points: undefined } : c)),
     points: { before: 1800, earned: 1250, after: 3050 }, newNotes: [NOTES[12].id], progress: loadProgress(),
   };
 }

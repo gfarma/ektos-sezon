@@ -6,7 +6,7 @@
 // - every survivor line has a ui.json hunt.hitReach entry (who it reaches: everyone, or within a config distance that
 //   resolves to a positive number) and every entry has its line (UI.abilityHit shows nothing without both);
 // - ui.json hunt.hints point at real monsters.json fields (a typo would silently never show) and real strings;
-// - the reel caption, note reader and ending strings carry the placeholders the code fills;
+// - the reel caption, note reader, ending and Hunt-minimum strings carry the placeholders the code fills;
 // - notes.el.json finale has the title/intro the lobby shows and a non-empty ending the ending screen plays.
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -87,9 +87,16 @@ export function check(d) {
     if (r.plusM !== undefined && !(typeof r.plusM === 'number' && r.plusM >= 0)) v.push(`ui.json hunt.hitReach.${id}.plusM: not a non-negative number`);
   }
 
-  // ── reminder lines derived from monster fields ──
+  // ── reminder lines derived from monster fields (an entry without a field is shown for every monster) ──
   for (const h of d.ui.hunt?.hints ?? []) {
     has(h.key, 'ui.json hunt.hints');
+    // keyAction fills {key} with the key bound to that action: the action must exist and the line must say {key}
+    checked++;
+    const ph = placeholders(d.strings[h.key]);
+    if (h.keyAction !== undefined && !(h.keyAction in (d.controls.bindings ?? {}))) v.push(`ui.json hunt.hints ${h.key}: keyAction '${h.keyAction}' is not a controls.json binding`);
+    if (h.keyAction !== undefined && !ph.has('key')) v.push(`ui.json hunt.hints ${h.key}: keyAction set but the line has no {key}`);
+    if (h.keyAction === undefined && ph.size) v.push(`ui.json hunt.hints ${h.key}: placeholders ${[...ph].join(',')} that nothing fills`);
+    if (h.field === undefined) continue;
     checked++;
     const kinds = Object.entries(d.monsters).filter(([k]) => !k.startsWith('_'));
     if (!kinds.some(([, def]) => at(def, h.field) !== undefined)) v.push(`ui.json hunt.hints: no monster has the field ${h.field}`);
@@ -102,6 +109,7 @@ export function check(d) {
   const need = {
     'ui.reel.caption': ['n', 'total', 'name', 'time', 'points'],
     'ui.reel.caption_one': ['n', 'total', 'name', 'time', 'points'],
+    'ui.reel.caption_nopoints': ['n', 'total', 'name', 'time'],
     'ui.note.archive': ['n', 'total'],
     'ui.note.close': ['key'],
     'ui.note.all_found': ['total'],
@@ -109,6 +117,10 @@ export function check(d) {
     'ui.hunt.survivors': ['n', 'total'],
     'ui.hunt.survivors_one': ['n', 'total'],
     'ui.lobby.abilities': ['list'],
+    // the Hunt minimum is hunt.json minPlayers in both places (errorScreen fills {min}, the lobby {n}): a number
+    // written into the text would drift from the one net enforces
+    'err.hunt_needs_players': ['min'],
+    'lobby.hunt_min': ['n'],
   };
   for (const [k, ps] of Object.entries(need)) {
     has(k, 'placeholders');
@@ -120,6 +132,8 @@ export function check(d) {
   for (const k of ['ui.reel.skip', 'ui.reel.loading', 'ui.reel.done', 'ui.note.new', 'ui.note.known', 'ui.note.live', 'ui.ending.hint',
     'ui.ending.continue', 'ui.ending.thanks', 'ui.lobby.in_round', 'ui.lobby.in_round.wait', 'ui.pause.solo', 'ui.pause.live',
     'ui.unlocks.secret', 'ui.unlocks.secret.desc', 'ui.archive.all_found', 'ui.archive.all_found_soon', 'ui.archive.finale_ready']) has(k, 'new screens');
+  // error codes the client shows (net NetErrorCode / closed.code): each needs a title and a body
+  for (const k of ['reel_lost', 'hunt_needs_players']) { has(`err.${k}`, 'error screen'); has(`err.${k}.title`, 'error screen'); }
 
   // ── finale text in notes.el.json ──
   const f = d.notes.finale ?? {};
@@ -145,5 +159,9 @@ export function selftest() {
   d.ui.hunt.hints.push({ field: 'visibleTo', equals: 'camcoder', key: 'ui.hunt.hint.camcorder' }); // planted: typo, never shows
   d.ui.hunt.hitReach.slam_door = { from: 'tuning.noise.door_slamm' }; // planted: a reach path that resolves to nothing
   delete d.ui.hunt.hitReach.bell; // planted: a survivor line with no reach entry (never shown)
+  d.ui.hunt.hints.push({ key: 'ui.hunt.hint.use', keyAction: 'uze' }); // planted: a key line for an action that does not exist
+  d.ui.hunt.hints.push({ key: 'ui.hunt.hint.camcorder', keyAction: 'use' }); // planted: keyAction on a line without {key}
+  delete d.strings['err.reel_lost.title']; // planted: an error code the client shows without a title
+  d.strings['err.hunt_needs_players'] = 'The Hunt needs at least two players.'; // planted: the minimum written as a word
   return check(d);
 }
