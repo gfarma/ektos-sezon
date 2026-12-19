@@ -18,6 +18,8 @@ export interface UrlParams {
   nodirector: boolean;
   /** ?nocatch=1 (tests): SimFlags.noCatch, a monster that is awake never catches */
   nocatch: boolean;
+  /** ?nohelp=1 (tests that compare frames): no first-round help (control card, hint lines) comes up over the view */
+  nohelp: boolean;
   joinCode: string | null; // #join=CODE deep link
   /** ?floor=<id> (solo/host autostart): the lobby's floor choice before the round starts */
   floor: FloorId | null;
@@ -64,6 +66,7 @@ export function parseParams(search: string, hash: string): UrlParams {
     nomonster: flag('nomonster'),
     nodirector: flag('nodirector'),
     nocatch: flag('nocatch'),
+    nohelp: flag('nohelp'),
     joinCode: h.get('join'),
     floor: oneOf(q.get('floor'), FLOOR_IDS),
     monster: oneOf(q.get('monster'), MONSTER_KINDS),

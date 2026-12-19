@@ -1,5 +1,8 @@
 // Flashlight: a SpotLight with a generated cookie (SpotLight.map), low-battery flicker, battery dimming/warming,
 // and an optional soft additive volumetric cone (High).
+// Photosensitivity (DECISIONS 18): the flicker amount is latched on the shared flicker grid (flicker.ts FlickerLatch:
+// the scare flicker starting or stopping is a ramped change at a slot event, never a cut off the grid), and switching
+// the lamp on or off is a short ramp (render.json flashlight.switchRampS), never a one-frame cut to dark.
 //
 // Lights are never re-parented, added or removed after construction (SPEC "Lights"): attachTo() makes the light
 // FOLLOW an object (camera, avatar hand anchor) by copying its world transform every update(). The light and its
@@ -8,7 +11,7 @@ import * as THREE from 'three';
 import { TUNING } from '../core/config';
 import { Rng } from '../core/rng';
 import type { Vec3 } from '../sim/types';
-import { flashlightFlicker } from './flicker';
+import { FlickerLatch } from './flicker';
 import RCFG from './render.json';
 
 const FL = RCFG.flashlight;
@@ -16,6 +19,10 @@ const FLOOR_Y = RCFG.atmosphere.floorY;
 const FLOOR_MARGIN = RCFG.atmosphere.floorMargin;
 
 let cookieCache: THREE.CanvasTexture | null = null;
+
+function approach01(cur: number, target: number, step: number): number {
+  return cur < target ? Math.min(target, cur + step) : Math.max(target, cur - step);
+}
 
 /** The SpotLight's full cone: the wider of the core beam (tuning) and the render spill angle. */
 export function flashlightConeDeg(coreDeg: number): number {
@@ -168,7 +175,10 @@ export class Flashlight {
   private readonly baseColor: THREE.Color;
   private readonly warmColor: THREE.Color;
   private on = false;
+  /** the switch's ramped level 0..1 (switchRampS) */
+  private onLevel = 0;
   private flicker = 0;
+  private readonly flickerLatch = new FlickerLatch();
   private battery = 1;
   private levelNow = 0;
   private follow: { obj: THREE.Object3D; offset: THREE.Vector3; aim: THREE.Vector3 } | null = null;
@@ -240,7 +250,8 @@ export class Flashlight {
   setOn(on: boolean): void { this.on = on; }
   get isOn(): boolean { return this.on; }
 
-  /** Low-battery flicker amount: 0 = steady, 1 = dying. */
+  /** Low-battery flicker amount: 0 = steady, 1 = dying. Latched on the shared grid (a change shows at the next slot
+   *  event, ramped). */
   setFlicker(f01: number): void { this.flicker = THREE.MathUtils.clamp(f01, 0, 1); }
 
   /** Battery 0..1: the beam dims and warms as it drains (render.json flashlight.batteryDim / batteryWarm). */
@@ -291,7 +302,7 @@ export class Flashlight {
     l.castShadow = cast;
   }
 
-  update(_dt: number, time: number): void {
+  update(dt: number, time: number): void {
     const l = this.light;
     if (this.follow) {
       const f = this.follow;
@@ -305,7 +316,11 @@ export class Flashlight {
     }
     const drain = 1 - this.battery;
     const batteryMul = 1 - FL.batteryDim * drain * drain;
-    const lvl = this.on ? flashlightFlicker(this.opts.seed, this.flicker, time) * batteryMul : 0;
+    const target = this.on ? 1 : 0;
+    this.onLevel = dt > 0 ? approach01(this.onLevel, target, dt / FL.switchRampS) : target;
+    // evaluated every frame, on or off: the latch keeps up with the flicker amount and the grid
+    const flick = this.flickerLatch.amount(this.opts.seed, this.flicker, time);
+    const lvl = this.onLevel > 0 ? flick * batteryMul * this.onLevel : 0;
     this.levelNow = lvl;
     const gi = this.gearNow.intensityMult, gr = this.gearNow.rangeMult;
     l.intensity = this.opts.intensity * gi * lvl;

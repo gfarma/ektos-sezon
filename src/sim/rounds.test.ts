@@ -47,7 +47,9 @@ describe('M4 replay recorder (inside the Sim)', () => {
       },
     });
     expect(s.ended).toBe(true);
-    const total = s.start.durationSeconds + TUNING.round.closingSeconds;
+    // the whole round as it ran (wave 4: random bots may walk out before the hotel closes)
+    const total = s.time;
+    expect(total).toBeGreaterThan(290); // the five clips below lie inside it
     const frames = s.reel.frames();
     // worst case: 5 clips of maxClipS, apart, across the round
     const L = TUNING.clips.maxClipS;

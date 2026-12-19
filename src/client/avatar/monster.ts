@@ -63,12 +63,13 @@ export function presenterOf(kind: MonsterKind): PresenterName {
  *   visibleTo 'camcorder'      the whole body only through the lens (CAM_ONLY); the naked-eye face hidden.
  *   camcorderLayer 'none'      one face for every view (normal face on WORLD, wrong face hidden).
  *   otherwise                  body on WORLD, wrong face CAM_ONLY, normal face EYE_ONLY.
- * Faces cast no shadow (the head does).
+ * A face mesh is the whole head (characters.glb: skull, face, ears, neck, eyes), so both cast shadows: only the one on
+ * the camera's layers is drawn into a shadow map (three tests the camera's layers for casters too).
  */
 export function applyMonsterLayers(model: THREE.Object3D, faces: MonsterFaces, def: MonsterDefLite): void {
   const { normal, wrong } = faces;
   if (def.visibleTo === 'camcorder') setLayer(model, LAYER.CAM_ONLY);
-  for (const f of [normal, wrong]) f?.traverse((o) => { o.castShadow = false; });
+  for (const f of [normal, wrong]) f?.traverse((o) => { o.castShadow = true; });
   if (def.visibleTo === 'camcorder') {
     if (wrong) setLayer(wrong, LAYER.CAM_ONLY);
     if (normal) normal.visible = false;

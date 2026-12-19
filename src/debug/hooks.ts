@@ -78,7 +78,8 @@ function v(p: Vec3 | undefined | null): Vec3 | null { return p ? { x: +p.x.toFix
 
 export function installHooks(app: App): EsHooks {
   const hooks: EsHooks = {
-    ready: () => app.screen === 'round' && !!app.game?.active,
+    // playable: in the round, and the round no longer waits for its players (DECISIONS 22)
+    ready: () => app.screen === 'round' && !!app.game?.active && !app.game.waitingForPlayers,
     screen: () => app.screen,
     state: () => {
       const g = app.game;

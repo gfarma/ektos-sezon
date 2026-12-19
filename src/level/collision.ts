@@ -15,6 +15,7 @@ import type { LevelLayout } from './layout';
 import { CELL, NAV, WALL_H, architectureBoxes, basinBarrierBoxes, cellAt, doorSlab, pointBoxDistXZ, propBoxes, type SolidBox } from './catalog';
 
 interface DynDoor { id: EntityId; box: SolidBox; open: boolean }
+const NO_BOXES: SolidBox[] = [];
 
 const _seg = new THREE.Line3();
 const _triPt = new THREE.Vector3();
@@ -86,6 +87,10 @@ export class CollisionWorld implements ICollisionWorld {
   private readonly propBvh: MeshBVH | null;
   private readonly doors: DynDoor[] = [];
   private readonly doorById = new Map<EntityId, DynDoor>();
+  /** open door leaves (only where a view put them: LevelView.bindCollision on the client) */
+  private readonly leaves = new Map<EntityId, SolidBox[]>();
+  /** leaves the current move started inside (a door opened onto the body): they do not push it out */
+  private leafSkip: Set<SolidBox> | null = null;
   private readonly buckets: Map<number, SolidBox[]> = new Map();
   private readonly w: number;
   private readonly h: number;
@@ -137,11 +142,54 @@ export class CollisionWorld implements ICollisionWorld {
     if (d) d.open = open;
   }
 
+  /**
+   * The leaves of a door where they rest when it is open (world boxes, padded), or null. They stop capsules only while
+   * their door is open (so a leaf never comes into the camera), never push a capsule that already stands in them (a
+   * door opened onto someone) and never block rays: sight, sound and the host's own checks are unchanged (the host's
+   * world has no leaves, so it accepts every move the client's allows). Set by the level view on the client.
+   */
+  setDoorLeaves(id: EntityId, boxes: SolidBox[] | null): void {
+    if (boxes && boxes.length) this.leaves.set(id, boxes);
+    else this.leaves.delete(id);
+  }
+  /** The leaf boxes that stand now (open doors). */
+  openLeafBoxes(): SolidBox[] {
+    const out: SolidBox[] = [];
+    for (const [id, list] of this.leaves) if (this.doorById.get(id)?.open) out.push(...list);
+    return out;
+  }
+  private activeLeaves(x: number, z: number, reach: number): SolidBox[] {
+    if (!this.leaves.size) return NO_BOXES;
+    let out: SolidBox[] | null = null;
+    for (const [id, list] of this.leaves) {
+      if (!this.doorById.get(id)?.open) continue;
+      for (const b of list) {
+        if (this.leafSkip?.has(b)) continue;
+        if (Math.abs(b.cx - x) > reach + b.hx + b.hz || Math.abs(b.cz - z) > reach + b.hx + b.hz) continue;
+        (out ??= []).push(b);
+      }
+    }
+    return out ?? NO_BOXES;
+  }
+
   moveCapsule(pos: Vec3, delta: Vec3, radius: number, height: number): CapsuleMoveResult {
-    let x = pos.x, z = pos.z;
+    const x = pos.x, z = pos.z;
     const len = Math.hypot(delta.x, delta.z);
     const maxStep = Math.max(0.01, radius * this.stepFraction);
     const steps = Math.max(1, Math.ceil(len / maxStep));
+    // leaves the body already stands in do not push it (it walks out of them; they stop it once it is out)
+    this.leafSkip = null;
+    if (this.leaves.size) {
+      for (const b of this.activeLeaves(x, z, radius)) if (b.cy - b.hy < height && b.cy + b.hy > 0 && pointBoxDistXZ(x, z, b) < radius) (this.leafSkip ??= new Set()).add(b);
+    }
+    try {
+      return this.moveFrom(x, z, delta, radius, height, steps);
+    } finally {
+      this.leafSkip = null;
+    }
+  }
+
+  private moveFrom(x: number, z: number, delta: Vec3, radius: number, height: number, steps: number): CapsuleMoveResult {
     const sx = delta.x / steps, sz = delta.z / steps;
     // resolve the start too (a client corrected into a wall, a door that closed on the player)
     [x, z] = this.resolve(x, z, radius, height);
@@ -243,9 +291,11 @@ export class CollisionWorld implements ICollisionWorld {
       let moved = false;
       const list = this.near(x, z);
       const nd = this.doors.length;
-      for (let k = 0; k < list.length + nd; k++) {
+      const lv = this.activeLeaves(x, z, r);
+      for (let k = 0; k < list.length + nd + lv.length; k++) {
         let b: SolidBox;
         if (k < list.length) b = list[k];
+        else if (k >= list.length + nd) b = lv[k - list.length - nd];
         else { const d = this.doors[k - list.length]; if (d.open) continue; b = d.box; }
         if (b.cy - b.hy >= h || b.cy + b.hy <= 0) continue;
         const dist = pointBoxDistXZ(x, z, b);
@@ -289,6 +339,10 @@ export class CollisionWorld implements ICollisionWorld {
     for (const d of this.doors) {
       if (d.open) continue;
       if (pointBoxDistXZ(pos.x, pos.z, d.box) < r) return true;
+    }
+    for (const b of this.activeLeaves(pos.x, pos.z, radius)) {
+      if (b.cy - b.hy >= y1 || b.cy + b.hy <= y0) continue;
+      if (pointBoxDistXZ(pos.x, pos.z, b) < r) return true;
     }
     return false;
   }

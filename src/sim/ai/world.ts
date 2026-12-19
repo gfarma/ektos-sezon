@@ -6,7 +6,7 @@ import type {
   AIMemory, EntityId, Gait, MonsterAIState, MonsterKind, MonsterPose, MonsterSnap, PingKind, PlayerId, PlayerLife, RosterEntry, RoundPhase,
   Stance, Vec3,
 } from '../types';
-import type { DoorRuntime, HideRuntime, NoiseRec } from '../state';
+import type { DoorRuntime, HideRuntime, LightRuntime, NoiseRec } from '../state';
 import type { HearResult } from '../noise';
 import type { HideFrame } from '../camview';
 
@@ -48,6 +48,8 @@ export interface AIWorld {
   survivors(): readonly SurvivorView[];
   doors(): readonly DoorRuntime[];
   hideSpots(): readonly HideRuntime[];
+  /** The floor's lights as they are now (a staged sighting stands in a working light's pool). */
+  lights(): readonly LightRuntime[];
   /** Director pacing hint for patrol choices (never affects senses). */
   hint(): MonsterHint | null;
   /** Shot "monster_in_room" not done yet: the room the monster should visit. due = the director calls a visit now
@@ -72,6 +74,13 @@ export interface AIWorld {
   fakePing(from: PlayerId, kind: PingKind, pos: Vec3): void;
   /** A wet footprint (scare 'wet_print') under the monster's foot: side -1 left, +1 right. */
   footprint(by: EntityId, pos: Vec3, yaw: number, side: number): void;
+  /** A presentation cue for the clients (a GameEvent scare: 'spotted', 'hush', 'echo_step', 'sighting' ...), to everyone
+   *  or to one survivor. Changes nothing in the round. */
+  cue(ev: { kind: string; id?: EntityId; pos?: Vec3; params?: Record<string, number | string> }, to: 'all' | PlayerId): void;
+  /** Director peaks entered so far this round (the Mannequins wake one more body per peak in solo). */
+  readonly peaks: number;
+  /** The survivor's flashlight flickers for that long (covers a staged sighting's vanish). */
+  flickerFlashlight(pid: PlayerId, seconds: number): void;
 }
 
 export interface MonsterDebug {
@@ -110,6 +119,10 @@ export interface MonsterBrain {
   frozen(): boolean;
   /** The round is over in a way that stops the monster (finale): pose 'still', no more updates. */
   halt(): void;
+  /** The director's peak calls this body to a place (it hunts nobody now): true = it goes. Optional per brain. */
+  call?(w: AIWorld, pos: Vec3): boolean;
+  /** The director's peak stages a sighting for this survivor (director.json peaks.sighting): true = it stands there. */
+  stage?(w: AIWorld, victim: PlayerId): boolean;
   snapshot(): MonsterSnap;
   debug(): MonsterDebug;
 }

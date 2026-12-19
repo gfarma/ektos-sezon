@@ -1,7 +1,8 @@
 // M3 Hunt mode on the fixture level: the monster player's body (host validation), every ability of every monster kind
 // (fires, its events, its cooldown, who is told), grab = range + line of sight, noise to the hunter only, who wins.
 import { describe, expect, it } from 'vitest';
-import { HUNT, TUNING, abilityConfig, huntAbilities, monsterConfig } from './params';
+import { HUNT, TUNING, abilityConfig, huntAbilities, monsterConfig, noiseRadius } from './params';
+import { propagate } from './noise';
 import type { Action, GameEvent, Intent, MonsterKind, PlayerId, Vec3 } from './types';
 import { SimCore, type OutEvent, type SimFlags } from './simcore';
 import { fixtureLevel } from './testing/level';
@@ -586,13 +587,11 @@ describe('hunt mode: noise to the hunter (DECISIONS 13, hunt.json noiseToHunter)
     s.noise(kind, pos, 'p1');
     return s.drainEvents().some((e) => e.ev.e === 'noise' && e.to === 'hunter');
   };
-  const aiHears = (twin: SimCore, kind: string, pos: Vec3): boolean => {
-    twin.noise(kind as 'step_walk', pos, 'p1');
-    twin.step(dt);
-    twin.drainEvents();
-    const ns = twin.debug().noises;
-    const last = ns[ns.length - 1];
-    return !!last.heard.m1?.heard;
+  /** Would the AI body hear it where the hunter stands, with the monster player's hearing (DECISIONS 21: the body's
+   *  hearing x hunt.json noiseToHunter.hunterHearingMult)? The twin's own propagate, on its level and doors. */
+  const aiHears = (twin: SimCore, kind: string, pos: Vec3, mult = HUNT.noiseToHunter.hunterHearingMult): boolean => {
+    const m = twin.monsters[0];
+    return propagate({ pos, radius: noiseRadius(kind) }, m.pos, monsterConfig(m.kind).senses.hearing * mult, { collision: twin.collision, nav: twin.nav, doors: twin.doors }).heard;
   };
 
   it('only the noises the AI monster would hear where the hunter body stands (+ everything within alwaysWithinM); planted audibleOnly false: every noise; planted alwaysWithinM 0: the quiet noises next to the body are gone', () => {
@@ -626,15 +625,22 @@ describe('hunt mode: noise to the hunter (DECISIONS 13, hunt.json noiseToHunter)
       // within the noise's radius in a straight line, yet not heard: walls / closed doors in the way
       if (!isSent && dist2(n.pos, B) <= TUNING.noise[n.kind as 'step_walk'] * monsterConfig('clerk').senses.hearing) blocked++;
     }
+    // DECISIONS 21: the monster player hears better than the AI body: noises the plain AI hearing misses reach it
+    let betterOnly = 0;
+    for (const n of samples) if (aiHears(twin, n.kind, n.pos) && !aiHears(twin, n.kind, n.pos, 1)) betterOnly++;
     // planted: every noise to the hunter (the wave-2 behaviour)
     const keep = { ...F };
-    let plantedAll = 0, plantedNear = 0;
+    let plantedAll = 0, plantedNear = 0, plantedPlain = 0;
     try {
       (F as { audibleOnly: boolean }).audibleOnly = false;
       for (const n of samples) if (sentToHunter(s, n.kind as 'step_walk', n.pos)) plantedAll++;
       (F as { audibleOnly: boolean }).audibleOnly = true;
       (F as { alwaysWithinM: number }).alwaysWithinM = 0;
       rows.forEach((r, i) => { if (r.near && !r.heard && sentToHunter(s, samples[i].kind as 'step_walk', samples[i].pos)) plantedNear++; });
+      // planted: the plain AI hearing (hunterHearingMult 1): fewer noises reach the hunter
+      (F as { alwaysWithinM: number }).alwaysWithinM = keep.alwaysWithinM;
+      (F as { hunterHearingMult: number }).hunterHearingMult = 1;
+      for (const n of samples) if (sentToHunter(s, n.kind as 'step_walk', n.pos)) plantedPlain++;
     } finally { Object.assign(F, keep); }
     log(`noise to the hunter: ${samples.length} noises around the body (${kinds.join('/')}, up to 26 m): sent ${sent}, the AI twin heard ${heard}, near-only (within ${F.alwaysWithinM} m, not heard) ${nearOnly}, not sent although within the straight radius (walls/doors) ${blocked}, rule mismatches ${wrong} | planted audibleOnly false: ${plantedAll}/${samples.length} sent | planted alwaysWithinM 0: ${plantedNear}/${nearOnly} near-only sent`);
     expect(samples.length).toBeGreaterThan(60);
@@ -645,6 +651,9 @@ describe('hunt mode: noise to the hunter (DECISIONS 13, hunt.json noiseToHunter)
     expect(nearOnly).toBeGreaterThan(0);
     expect(plantedAll).toBe(samples.length);
     expect(plantedNear).toBe(0);
+    log(`hunterHearingMult ${F.hunterHearingMult}: ${betterOnly} noises heard only with it; sent ${sent} vs planted plain hearing ${plantedPlain}`);
+    expect(betterOnly).toBeGreaterThan(0);
+    expect(plantedPlain).toBeLessThan(sent);
   });
 
   it('a hidden survivor next to the hunter: holding breath = no noise at all; breathing = breath rings (within alwaysWithinM)', () => {

@@ -54,6 +54,8 @@ export interface Progress {
   /** notes added since the last debrief (saved at pickup by the client; addRoundResult reports and clears them) */
   unseen: string[];
   rounds: number;
+  /** first-round help already shown on this profile: 'card' (the control card), 'hint.<id>' (contextual hints) */
+  seen: string[];
 }
 
 export const DEFAULTS = defaultsJson;
@@ -271,7 +273,7 @@ export function needsCalibration(): boolean { return !loadSettings().calibrated;
 // ───────────────────────────── progress ─────────────────────────────
 
 export function defaultProgress(): Progress {
-  return { v: STORE_VERSION, points: defaultsJson.progress.startPoints, unlocked: { floors: [], monsters: [], outfits: [], gear: [] }, notes: [], unseen: [], rounds: 0 };
+  return { v: STORE_VERSION, points: defaultsJson.progress.startPoints, unlocked: { floors: [], monsters: [], outfits: [], gear: [] }, notes: [], unseen: [], rounds: 0, seen: [] };
 }
 
 export function sanitizeProgress(raw: Record<string, unknown> | null): Progress {
@@ -291,6 +293,7 @@ export function sanitizeProgress(raw: Record<string, unknown> | null): Progress 
     notes,
     unseen: strList(o.unseen).filter((n) => notes.includes(n)),
     rounds: Math.floor(num(o.rounds, 0, [0, Number.MAX_SAFE_INTEGER])),
+    seen: strList(o.seen),
   };
 }
 
@@ -311,6 +314,18 @@ function writeProgress(p: Progress, markNewNotes: boolean): boolean {
 
 /** Save progress. Notes that are new compared with what is stored are remembered as unseen for the next debrief. */
 export function saveProgress(p: Progress): boolean { return writeProgress(p, true); }
+
+/** Has this piece of first-round help ('card', 'hint.<id>') been shown on this profile? */
+export function helpSeen(id: string): boolean { return loadProgress().seen.includes(id); }
+
+/** Remember that a piece of first-round help was shown. Returns false when it was already marked (nothing written). */
+export function markHelpSeen(id: string): boolean {
+  const p = loadProgress();
+  if (p.seen.includes(id)) return false;
+  p.seen = [...p.seen, id];
+  writeProgress(p, false);
+  return true;
+}
 
 export type BuyResult = { ok: true; progress: Progress } | { ok: false; reason: 'unknown' | 'owned' | 'points' | 'requirement' | 'unavailable' };
 

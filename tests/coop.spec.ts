@@ -4,6 +4,7 @@
 // ends for all with the same outcome. Every number is printed.
 import { expect, test, type Page } from '@playwright/test';
 import { collect, es, sleep, waitReady } from './helpers';
+import { readFileSync } from 'node:fs';
 
 const Q = 'net=local&quality=low&nomonster=1';
 
@@ -254,6 +255,133 @@ test('co-op: the host leaves right after the round ends', async ({ context }, in
   note('p2 after', JSON.stringify(after));
   expect(after.err).toBe('host_left');
   expect(after.screen, 'the debrief was replaced by an error screen').toBe('debrief');
+  const errors = logs.flatMap((l) => l.errors);
+  note('console errors', String(errors.length));
+  for (const e of errors) console.log('  ' + e);
+  expect(errors).toEqual([]);
+});
+
+// ───────────────────────────── wave 4 (client) ─────────────────────────────
+
+const uiStrings = JSON.parse(readFileSync('src/config/strings/ui.el.json', 'utf8')) as Record<string, string>;
+const netCfg = JSON.parse(readFileSync('src/net/net.json', 'utf8')) as { loadHoldMaxS: number };
+
+// The invite link (#join=CODE, BRIEF 4: "open the link and land in the lobby"): a friend's page joins by itself once
+// the first-launch screens are done, and shows the room in its Greek form as the lobby does; a link opened in a page
+// already on the menu (hashchange) joins too. Playtest: the link opened a 'join with code' dialog with the Latin code,
+// and a second link in the same tab did nothing.
+test('co-op: an invite link joins by itself (after the first launch) and on a hashchange', async ({ context }, info) => {
+  test.setTimeout(240_000);
+  const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[invite] ${type}: ${description}`); };
+  const host = await context.newPage();
+  const logs = [collect(host, 'host ')];
+  await host.goto(`/?${Q}&autostart=host&players=9&name=Host`);
+  await host.waitForFunction(() => !!(window as unknown as { __ES?: { joinCode(): string | null } }).__ES?.joinCode(), null, { timeout: 30_000 });
+  const link = await host.evaluate(() => (window as unknown as { __app: { session: { joinLink(): string } } }).__app.session.joinLink());
+  const greek = await es<string>(host, 'ES.lobby().code');
+  note('link', `${link} (lobby code ${greek})`);
+  // a friend: the first-launch brightness screen (this profile already has a name), then nothing to click
+  const fr = await context.newPage();
+  logs.push(collect(fr, 'friend '));
+  await fr.goto(link);
+  await fr.getByRole('button', { name: uiStrings['ui.brightness.done'] }).first().click({ timeout: 60_000 });
+  const t0 = Date.now();
+  const inLobby = await fr.waitForFunction(() => (window as unknown as { __app: { screen: string } }).__app.screen === 'lobby', null, { timeout: 30_000, polling: 100 }).then(() => true, () => false);
+  const st = await fr.evaluate(() => { const a = (window as unknown as { __app: { screen: string; ui: { screen: string | null }; session: { lobby(): { code: string; players: unknown[] } } | null } }).__app; return { screen: a.screen, ui: a.ui.screen, code: a.session?.lobby().code ?? null, players: a.session?.lobby().players.length ?? 0 }; });
+  const toast = await fr.locator('.es-toasts, .es-toast').first().innerText().catch(() => '');
+  await fr.screenshot({ path: info.outputPath('friend-lobby.png') });
+  note('friend', `in the lobby ${inLobby} ${((Date.now() - t0) / 1000).toFixed(1)} s after the first-launch screen, no click: ${JSON.stringify(st)}; toast "${toast.replace(/\s+/g, ' ')}"`);
+  expect(inLobby).toBe(true);
+  expect(st.ui).toBe('lobby');
+  expect(st.code).toBe(greek);
+  expect(toast).toContain(greek);
+  // a third page on the menu: the link arrives as a hash change
+  const third = await context.newPage();
+  logs.push(collect(third, 'third '));
+  await third.goto(`/?${Q}`);
+  await third.waitForFunction(() => (window as unknown as { __app: { screen: string } }).__app.screen === 'menu', null, { timeout: 60_000, polling: 100 });
+  const before = await third.evaluate(() => (window as unknown as { __app: { screen: string } }).__app.screen);
+  await third.evaluate((h) => { location.hash = h; }, new URL(link).hash);
+  const joined = await third.waitForFunction(() => (window as unknown as { __app: { screen: string } }).__app.screen === 'lobby', null, { timeout: 30_000, polling: 100 }).then(() => true, () => false);
+  const hostSees = await es<number>(host, 'ES.lobby().players.filter((p) => p.connected).length');
+  note('hashchange', `menu (${before}) -> lobby ${joined}; the host sees ${hostSees} players`);
+  expect(joined).toBe(true);
+  expect(hostSees).toBe(3);
+  const errors = logs.flatMap((l) => l.errors);
+  note('console errors', String(errors.length));
+  for (const e of errors) console.log('  ' + e);
+  expect(errors).toEqual([]);
+});
+
+// A round whose load finishes after its result has come (playtest: a slow page saw its debrief, then the late load
+// replaced it with a dead round it could not leave). A round waits for its players (DECISIONS 22) at most net.json
+// loadHoldMaxS: the friend's level models are held back longer than that, the round starts without it, and the host
+// ends it while the friend still loads. The friend gets the debrief and keeps it after its models arrive; no round is
+// left built behind it. ES_PLANT=1 adds the planted opposite in a second round: the friend's abortLoad does nothing
+// (the build is not abandoned) and the late load wipes the debrief.
+test('co-op: a round that ends while a page still loads opens its debrief, never a dead round', async ({ context }, info) => {
+  test.setTimeout(420_000);
+  const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[late] ${type}: ${description}`); };
+  const host = await context.newPage();
+  const logs = [collect(host, 'host ')];
+  await host.goto(`/?${Q}&autostart=host&players=2&seed=779&name=Host`);
+  await host.waitForFunction(() => !!(window as unknown as { __ES?: { joinCode(): string | null } }).__ES?.joinCode(), null, { timeout: 30_000 });
+  const code = await es<string>(host, 'ES.joinCode()');
+  const p2 = await context.newPage();
+  logs.push(collect(p2, 'p2 '));
+  // the friend's level models come HOLD_MS late (its own cache off, so the host's copies do not help it): longer than the
+  // round waits for its players
+  const HOLD_MS = (netCfg.loadHoldMaxS + 6) * 1000;
+  const cdp = await context.newCDPSession(p2);
+  await cdp.send('Network.enable');
+  await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+  let held = 0;
+  await p2.route(/\/assets\/models\/(kit|props)\.glb/, async (route) => { held++; await sleep(HOLD_MS); await route.continue().catch(() => undefined); });
+  const state = () => es(p2, `({ screen: ES.screen(), ui: window.__app.ui.screen, round: !!window.__app.game?.currentRound, loading: !!window.__app.game?.isLoading, result: ES.result()?.outcome ?? null })`);
+  const plant = process.env.ES_PLANT === '1';
+  // planted (ES_PLANT=1): the friend's game never abandons a build (abortLoad does nothing), from its first round on
+  if (plant) await p2.addInitScript(() => { const t = setInterval(() => { const g = (window as unknown as { __app?: { game?: { abortLoad(): void } } }).__app?.game; if (g) { g.abortLoad = () => undefined; clearInterval(t); } }, 5); });
+  const runRound = async (label: string) => {
+    // DECISIONS 22: the host, built, waits for the friend: 'waiting for the others' on screen, the clock at 0
+    const waiting = await host.waitForFunction(() => { const a = (window as unknown as { __app: { screen: string; game: { waitingForPlayers: boolean } } }).__app; return a.screen === 'round' && a.game.waitingForPlayers; }, null, { timeout: 120_000, polling: 100 }).then(() => true, () => false);
+    const waitText = await host.locator('[data-screen="loading"]').first().innerText().catch(() => '');
+    const waitClock = await es<number>(host, 'window.__app.session.serverTime()');
+    note(`${label}: host waiting`, `${waiting}: "${waitText.replace(/\s+/g, ' ').slice(0, 80)}", clock ${waitClock.toFixed(2)}`);
+    expect(waiting).toBe(true);
+    expect(waitText).toContain(uiStrings['ui.loading.step.players']);
+    expect(waitClock).toBeLessThan(0.2);
+    await host.waitForFunction(() => (window as unknown as { __ES: { ready(): boolean } }).__ES.ready(), null, { timeout: 120_000, polling: 100 });
+    const loading = await p2.waitForFunction(() => (window as unknown as { __app: { game?: { isLoading: boolean } } }).__app.game?.isLoading === true, null, { timeout: 30_000, polling: 50 }).then(() => true, () => false);
+    note(`${label}: friend loading when the host ends the round`, `${loading} ${JSON.stringify(await state())}`);
+    expect(loading).toBe(true);
+    // the round starts without the friend once the wait's cap is over (the Sim steps again); then the host ends it
+    await host.waitForFunction(() => ((window as unknown as { __ES: { state(): { simTime: number | null } | null } }).__ES.state()?.simTime ?? 0) > 0.5, null, { timeout: (netCfg.loadHoldMaxS + 30) * 1000, polling: 200 });
+    note(`${label}: round running`, JSON.stringify(await state()));
+    await es(host, 'ES.debugEnd()');
+    await p2.waitForFunction(() => !!(window as unknown as { __ES: { result(): unknown } }).__ES.result(), null, { timeout: 20_000 });
+    const atResult = await state();
+    await sleep(4000);
+    const debrief = await state();
+    // the held models arrive and the build (if it went on) finishes
+    await sleep(HOLD_MS + 8000);
+    const late = await state();
+    await p2.screenshot({ path: info.outputPath(`${label}-friend-late.png`) });
+    note(label, `at the result ${JSON.stringify(atResult)}; 4 s later ${JSON.stringify(debrief)}; after the late load ${JSON.stringify(late)}`);
+    return { debrief, late };
+  };
+  await p2.goto(`/?${Q}&autostart=join&code=${code}&name=Late`);
+  const a = await runRound(plant ? 'planted' : 'fixed');
+  if (plant) {
+    note('planted result', `debrief kept ${a.late.ui === 'debrief' && !a.late.round}: ${JSON.stringify(a.late)}`);
+    expect(a.late.ui === 'debrief' && !a.late.round, 'planted: without the abort the late load should break the debrief').toBe(false);
+    return;
+  }
+  expect(a.debrief.screen).toBe('debrief');
+  expect(a.debrief.ui).toBe('debrief');
+  expect(a.late.screen, 'the late load replaced the debrief').toBe('debrief');
+  expect(a.late.ui).toBe('debrief');
+  expect(a.late.round, 'a round was left built behind the debrief').toBe(false);
+  note('models held', String(held));
   const errors = logs.flatMap((l) => l.errors);
   note('console errors', String(errors.length));
   for (const e of errors) console.log('  ' + e);

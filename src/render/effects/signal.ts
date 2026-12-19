@@ -1,10 +1,13 @@
 // SignalEffect: the ONE effect of the merged EffectPass that samples the input image at other positions.
 // postprocessing allows a single convolution effect per pass (and no mainUv effects next to it), so every
 // "where do I read the image from" feature lives here and is driven by shared uniforms:
-//   - tape glitch (monster proximity / catch): horizontal warp, per-line jitter, tearing inside tracking bands
+//   - tape glitch (monster proximity / catch): horizontal warp, per-line jitter, tearing inside tracking bands; the
+//     proximity part (uEdgeGlitch) is masked out of the middle of the screen (edgeMaskOf: the monster you look at
+//     stays readable), the catch burst and the reel's tracking (uGlitch) are not
 //   - chroma: radial lens aberration (Medium/High) + horizontal VHS split (proximity, scare)
 //   - camcorder: barrel distortion, macroblock compression artefacts, chroma bleed (plain, non-NV look)
-//   - hunter vision: depth-dependent blur (sharp near, blurry far)
+//   - hunter vision: depth-dependent blur (sharp near, blurry far): a FIXED 16-tap disc (a per-pixel random rotation
+//     turned the blur into fine noise, which measured as sharper than a survivor's view)
 //   - camcorder PLAYBACK (highlight reel): head-switching noise at the bottom of the frame, slight horizontal softness
 // The colour treatments of those modes are separate effects (camcorder.ts, proximity.ts, hunter.ts, grade.ts).
 import * as THREE from 'three';
@@ -18,6 +21,7 @@ const C = RCFG.post.camcorder;
 const frag = /* glsl */ `
 uniform float uTime;
 uniform float uGlitch;
+uniform float uEdgeGlitch;
 uniform vec4 uBandCfg;
 uniform vec4 uTapeCfg;   // warpAmp, warpFreq, bandShift, lineJitter
 uniform vec4 uChroma;    // split (uv), radial CA (uv), barrel k, bleed (uv)
@@ -34,7 +38,8 @@ vec2 barrelUv(vec2 uv, float k) {
 }
 void mainImage(const in vec4 inputColor, const in vec2 uv, const in float depth, out vec4 outputColor) {
   vec2 st = uv;
-  float g = uGlitch;
+  float ge = uEdgeGlitch > 0.0 ? uEdgeGlitch * edgeMaskOf(uv) : 0.0;
+  float g = uGlitch + ge;
   if (g > 0.0) {
     float line = floor(st.y * resolution.y);
     float lineN = hash12(vec2(line, floor(uTime * ${f(T.lineRateHz)})));
@@ -68,16 +73,15 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, const in float depth,
     float rad = smoothstep(uHuntBlur.y, uHuntBlur.z, dist) * uHuntBlur.w * uHuntBlur.x;
     if (rad > ${f(RCFG.post.hunter.blurMinPx)}) {
       vec3 acc = col;
-      float phi = hash12(gl_FragCoord.xy) * 6.2831853;
-      for (int i = 0; i < 8; i++) {
+      for (int i = 0; i < 16; i++) {
         float fi = float(i) + 0.5;
-        float a = fi * 2.39996323 + phi;
-        acc += textureLod(inputBuffer, st + vec2(cos(a), sin(a)) * sqrt(fi / 8.0) * rad * texelSize, 0.0).rgb;
+        float a = fi * 2.39996323;
+        acc += textureLod(inputBuffer, st + vec2(cos(a), sin(a)) * sqrt(fi / 16.0) * rad * texelSize, 0.0).rgb;
       }
-      col = acc / 9.0;
+      col = acc / 17.0;
     }
   } else {
-    vec2 off = (st - 0.5) * uChroma.y + vec2(uChroma.x, 0.0);
+    vec2 off = (st - 0.5) * uChroma.y + vec2(uChroma.x + ${f(T.split)} * ge, 0.0);
     if (dot(off, off) > 1e-10) {
       col.r = texture2D(inputBuffer, st + off).r;
       col.b = texture2D(inputBuffer, st - off).b;
@@ -96,7 +100,10 @@ void mainImage(const in vec4 inputColor, const in vec2 uv, const in float depth,
 
 export interface SignalUniforms {
   time: THREE.Uniform<number>;
+  /** tape glitch over the whole frame (catch burst, reel tracking) */
   glitch: THREE.Uniform<number>;
+  /** tape glitch from monster proximity: masked out of the middle of the screen */
+  edgeGlitch: THREE.Uniform<number>;
   bandCfg: THREE.Uniform<THREE.Vector4>;
 }
 
@@ -123,6 +130,7 @@ export class SignalEffect extends Effect {
       uniforms: new Map<string, THREE.Uniform>([
         ['uTime', shared.time],
         ['uGlitch', shared.glitch],
+        ['uEdgeGlitch', shared.edgeGlitch],
         ['uBandCfg', shared.bandCfg],
         ['uTapeCfg', new THREE.Uniform(tapeCfg)],
         ['uChroma', new THREE.Uniform(chroma)],

@@ -15,7 +15,7 @@
       "anchorMaxErr": 0.2, "anchorMaxYawDeg": 35, "turnStanceYawDeg": 22, "turnStepLift": 0.05, "turnStepErr": [0.01, 0.06], "turnStepYawDeg": [3, 15],
       "floorClearance": 0.002, "kneeSplayClearance": 0.04, "kneeSplayMaxDeg": 35, "kneeSplaySteps": 5, "kneeRaiseIters": 4, "kneeRaiseGain": 2.2, "kneeRaiseMax": 0.3, "boundsRadius": 1.0
     },
-    "wrongFace": { "_doc": "camcorder face (CHR_survivor_face_wrong, the Guest in 214; head mask and neck sleeve): its colour M_skin_wrong = the instance skin desaturated toward its own luminance by desaturate, times lighten (< 1: ashen, greyer and a little darker than the skin)", "desaturate": 0.8, "lighten": 0.86 },
+    "wrongFace": { "_doc": "camcorder face (CHR_survivor_face_wrong, the Guest in 214: the whole survivor head, skull to collar, warped wrong; its eyeballs are M_eyeball_wrong and are not recoloured): its colour M_skin_wrong = the instance skin desaturated toward its own luminance by desaturate, times lighten (< 1: ashen, greyer and a little darker than the skin)", "desaturate": 0.8, "lighten": 0.86 },
     "turn": { "maxTwistDeg": 50, "alignRateMoving": 8, "alignRateIdle": 4, "idleDeadbandDeg": 40, "idleDoneDeg": 3, "twistSpine": 0.15, "twistChest": 0.25, "twistNeck": 0.3, "twistHead": 0.3 },
     "spine": { "leanSpine": 0.45, "leanChest": 0.55, "counterNeck": 0.45, "counterHead": 0.55, "pelvisYawSpine": 0.5, "pelvisYawChest": 0.6 },
     "legReach": 0.985,

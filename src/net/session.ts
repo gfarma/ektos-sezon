@@ -20,7 +20,12 @@
 // After the round ends the host clock runs on in wall time (so RoundResult.reelStartAt, stamped on the roundEnd, is
 // reached on every machine at the same moment).
 // Silence: a peer is dropped after tuning.net.pingTimeoutS of silence, except (net.json) the time this page itself
-// was not running (stallCreditS: a level build, a GC) and a peer that is loading its round (loadSilenceS).
+// was not running (stallCreditS: a level build, a GC) and a peer that is loading its round or building its debrief
+// (loadSilenceS). A player the host drops is told so ('dropped'); every page that calls the host gone logs why.
+// Round start (DECISIONS 22): a new round waits at time 0 (no step, the clock stands still, actions ignored) until
+// every player of the round has loaded it (its game's first intent; the Sim is told: markLoaded), at most net.json
+// loadHoldMaxS; Session.roundHold() says who it still waits for.
+// Player ids count up per room (p1 = the host, then p2, p3 ... p5 ...) and are never handed out twice.
 
 import { TUNING } from '../core/config';
 import { Emitter } from '../core/events';
@@ -34,7 +39,7 @@ import type { Sim } from '../sim/sim'; // type only: the runtime Sim is loaded l
 import { ClockSync } from './clock';
 import { decodeClient, decodeHost, encodeClient, encodeHost, wireBytes } from './codec';
 import {
-  CHANNEL, FLOORS, MODES, MONSTER_KINDS, NET, NetError, PROTOCOL_VERSION, maxRelChars, sanitizeProfile,
+  CHANNEL, FLOORS, MODES, MONSTER_KINDS, NET, NetError, PLAYER_ID, PROTOCOL_VERSION, maxRelChars, sanitizeProfile,
   type ClientMsg, type HostMsg, type NetErrorCode, type NetNoticeCode, type Profile,
 } from './protocol';
 import { displayRoomCode, makeRoomCode, normalizeRoomCode, roomLink, type RoomCode } from './roomcode';
@@ -75,10 +80,50 @@ export interface SimLike {
   fullState(): FullState;
   drainEvents(): Array<{ to: 'all' | 'hunter' | PlayerId; ev: GameEvent }>;
   playerLeft(pid: PlayerId): void;
+  /** DECISIONS 22: this player's game has loaded the round (its first intent of the round; called once per player and
+   *  round, in the order they load, before that intent is applied). The session does not step the Sim before every
+   *  player of the round has loaded or net.json loadHoldMaxS has passed; a player not marked when the Sim starts
+   *  stepping is still on its loading screen, and the Sim keeps it from being caught until it is marked. Optional: a Sim
+   *  without it still gets the wait (no step), not the protection. */
+  markLoaded?(pid: PlayerId): void;
+  /** DECISIONS 22: net.json loadHoldMaxS has passed with players of the round still loading (never markLoaded): the
+   *  round clock starts now anyway (the session steps the Sim from here on); those players stay safe until their
+   *  markLoaded. Optional: a Sim without it keeps waiting by its own rule (the game's Sim: objectives.json
+   *  rules.loadWaitMaxS more of Sim time, the monster dormant). */
+  startClock?(): void;
   readonly ended: boolean;
   readonly result: RoundResult | null;
 }
 export type SimFactory = (opts: { start: RoundStart; host: SimHost }) => SimLike;
+
+/** Session.roundHold(): the round waits (at time 0) for these players of the round to load it; it starts without
+ *  them leftS seconds from now at the latest (net.json loadHoldMaxS after its roundStart). */
+export interface RoundHold { waiting: PlayerId[]; leftS: number }
+
+/** NetStats.gone: why this page called the host gone (the first time; logged as a console warning too).
+ *  cause: 'bye' the host left on purpose; 'closed' / 'failed' the connection closed / failed; 'silence' nothing from
+ *  the host for limitMs (this page's own stalls not counted); 'dropped' the host let THIS player go (it heard nothing
+ *  from this page; the host is still there; detail = what it measured). */
+export interface HostGone {
+  cause: 'bye' | 'closed' | 'failed' | 'silence' | 'dropped';
+  /** ms since the last message from the host */
+  silenceMs: number;
+  /** the silence this page would tolerate at that moment */
+  limitMs: number;
+  /** the host had said its own game was still loading the round */
+  hostLoading: boolean;
+  /** this page was in the round but its game had not loaded it yet (no intent sent since its roundStart) */
+  selfLoading: boolean;
+  /** a round (or its debrief) was running; it was over (result due or here) */
+  roundActive: boolean;
+  roundOver: boolean;
+  /** ms since this page's roundStart (null: not in a round) */
+  sinceRoundStartMs: number | null;
+  /** this page's own stalls so far (count, longest ms) */
+  stalls: number;
+  stallMsMax: number;
+  detail?: string;
+}
 
 export interface NetStats {
   role: Session['role'];
@@ -105,6 +150,8 @@ export interface NetStats {
   hostLoading: boolean;
   /** client: times the clock sync restarted because the host clock jumped (net.json clockJumpMs) */
   clockJumps: number;
+  /** client: why this page called the host gone (null while connected) */
+  gone: HostGone | null;
   unordered: boolean;
   link: Record<string, unknown> | null;
   host: HostStats | null;
@@ -136,6 +183,15 @@ export interface HostStats {
   stallMsMax: number;
   /** hostStart refusals: a hunt round with fewer connected players than hunt.json minPlayers */
   huntRefused: number;
+  /** DECISIONS 22: how long the last round waited for its players to load (ms; -1: no round has started yet) */
+  holdMsLast: number;
+  /** rounds that started at net.json loadHoldMaxS with a player still loading */
+  holdCapped: number;
+  /** actions that came while the round waited (ignored) */
+  heldInputs: number;
+  /** players dropped for silence (each was told 'dropped'), and the last one */
+  dropped: number;
+  lastDrop: { id: PlayerId; silenceMs: number; limitMs: number; why: string } | null;
   players: number;
   simTime: number;
   malformed: number;
@@ -173,6 +229,12 @@ export interface Session {
   paused(): boolean;
   /** true while the host has a round running (or its debrief); a player who joined mid-round waits in the lobby */
   inRound(): boolean;
+  /** DECISIONS 22: this page's round waits at time 0 for these players to load it (the local player too, until its
+   *  game's first intent reaches the host); null when nothing waits (the round runs, no round, or this page is not in
+   *  it). The game shows its 'waiting for the others' line (ui.loading.step.players) exactly while this is not null,
+   *  keeps the player still, and keeps sending intents (the first one IS the signal that this page has loaded).
+   *  serverTime() stands still meanwhile. */
+  roundHold(): RoundHold | null;
   netStats(): NetStats;
 }
 
@@ -198,6 +260,9 @@ export interface SessionOptions {
    *  with a RangeError before anything is opened. Held by another host: rejects with RoomTakenError (no retry with
    *  another code, unlike a random code). */
   roomCode?: string;
+  /** host/solo: the longest a new round waits for its players to load (default net.json loadHoldMaxS); 0 = it never
+   *  waits (tests of other features: rounds whose players never send an intent) */
+  loadHoldMaxS?: number;
 }
 
 const DT = 1 / TUNING.sim.hz;
@@ -210,6 +275,9 @@ const SILENCE_MS = TIMEOUT_MS - CHECK_MS;
 const LOAD_SILENCE_MS = NET.loadSilenceS * 1000;
 /** a heartbeat of this page this late: the page was not running, the gap is nobody's silence */
 const STALL_MS = NET.stallCreditS * 1000;
+/** a client loading its round or holding its result: the host's own verdict on it (LOAD_SILENCE_MS) comes first */
+const CLIENT_LONG_SILENCE_MS = LOAD_SILENCE_MS + NET.droppedSilenceS * 1000;
+const secs = (ms: number) => (ms / 1000).toFixed(2);
 
 // ───────────────────────────── lazy dependencies (written by other workstreams) ─────────────────────────────
 
@@ -288,9 +356,16 @@ class HostCore {
   /** a hostStart that came before the Sim module had loaded (its options) */
   private startQueued: HostStartOptions | null = null;
   private pausedFlag = false;
+  /** the highest player number handed out in this room (p1 = the host): ids are never given out twice */
+  private lastIdNum = 1;
+  /** DECISIONS 22: the round waits for its players to load (since: page clock ms at the start; sig: who it waits for,
+   *  as last told to the players) */
+  private hold: { since: number; capMs: number; sig: string } | null = null;
+  private readonly holdMaxMs: number;
   readonly stats = {
     steps: 0, droppedSteps: 0, maxCatchUp: 0, snapshotsSent: 0, snapBytesLast: 0, snapBytesMax: 0, eventsSent: 0, simErrors: 0, malformed: 0,
     evCharsMax: 0, oversizeEv: 0, eventsBetweenSteps: 0, inputErrors: 0, stalls: 0, stallMsMax: 0, huntRefused: 0,
+    holdMsLast: -1, holdCapped: 0, heldInputs: 0, dropped: 0, lastDrop: null as HostStats['lastDrop'],
   };
   onError: (code: NetErrorCode, detail?: string) => void = () => {};
   onNotice: (code: NetNoticeCode, detail?: string) => void = () => {};
@@ -298,6 +373,8 @@ class HostCore {
   onLobby: (l: LobbyState) => void = () => {};
 
   constructor(readonly solo: boolean, opts: SessionOptions) {
+    const hold = opts.loadHoldMaxS ?? NET.loadHoldMaxS;
+    this.holdMaxMs = Number.isFinite(hold) && hold > 0 ? hold * 1000 : 0;
     this.ticker = startTicker(1000 / (TUNING.sim.hz * NET.loopTicksPerStep), () => this.tick(), opts.ticker ?? 'worker');
     const simF = opts.simFactory ? Promise.resolve(opts.simFactory) : loadSimFactory();
     const host = opts.simHost ? Promise.resolve(opts.simHost) : loadAIHost();
@@ -333,6 +410,7 @@ class HostCore {
   clockS(now = performance.now()): number {
     if (!this.sim) return (now - this.t0) / 1000;
     if (this.simEnded && this.endClock) return this.endClock.s + Math.max(0, now - this.endClock.at) / 1000;
+    if (this.hold) return this.steps * DT; // the round waits for its players: the clock stands still
     if (this.pausedFlag) return this.steps * DT + Math.min(this.acc, DT * NET.maxCatchUpSteps);
     return this.steps * DT + Math.min(this.acc + (now - this.lastNow) / 1000, DT * NET.maxCatchUpSteps);
   }
@@ -371,14 +449,26 @@ class HostCore {
     slot.lastHeard = now;
     switch (msg.t) {
       case 'intent': {
+        const first = slot.loading;
         slot.loading = false; // its game runs the round: loaded
         const sim = this.sim;
-        if (sim && slot.inRound && !this.simEnded) this.input(() => sim.applyIntent(slot.id, msg.intent));
+        if (!sim || !slot.inRound || this.simEnded) break;
+        if (first) {
+          // the Sim learns it before the intent itself; then the round may stop waiting (DECISIONS 22)
+          if (sim.markLoaded) this.input(() => sim.markLoaded?.(slot.id));
+          this.checkHold(now);
+        }
+        // applied while the round waits too (look, flashlight; a move is held to the Sim's own budget, which grows
+        // only with steps): the Sim stays current with what the player sees
+        this.input(() => sim.applyIntent(slot.id, msg.intent));
         break;
       }
       case 'action': {
         const sim = this.sim;
-        if (sim && slot.inRound && !this.simEnded) this.input(() => sim.applyAction(slot.id, msg.action));
+        if (!sim || !slot.inRound || this.simEnded) break;
+        // nobody changes the world while somebody else is still on the loading screen
+        if (this.hold) { this.stats.heldInputs++; break; }
+        this.input(() => sim.applyAction(slot.id, msg.action));
         break;
       }
       case 'ready': slot.ready = msg.ready; this.broadcastLobby(); break;
@@ -407,13 +497,12 @@ class HostCore {
     setTimeout(() => link.close(), NET.rejectCloseDelayS * 1000);
   }
 
-  /** Slots of players who left mid-round stay reserved (connected:false) until the round is over. */
+  /** A new id for a joiner: the next number of this room, never one handed out before (a lobby pick, a roster or a
+   *  reel can never mistake a newcomer for whoever had a number earlier). The room holds net.json maxPlayers seats;
+   *  slots of players who left mid-round stay reserved (connected:false) until the round is over. */
   private freeSlotId(): PlayerId | null {
-    for (let i = 1; i <= NET.maxPlayers; i++) {
-      const id = `p${i}`;
-      if (!this.slots.some((s) => s.id === id)) return id;
-    }
-    return null;
+    if (this.slots.length >= NET.maxPlayers) return null;
+    return `p${++this.lastIdNum}`;
   }
 
   private onLinkClosed(link: Link, _reason: LinkCloseReason): void {
@@ -422,17 +511,31 @@ class HostCore {
     if (slot) this.dropSlot(slot);
   }
 
-  private dropSlot(slot: Slot): void {
+  /** A player leaves (it said so, its link closed, or the host gave up on its silence: `notice`, which it is told
+   *  before its link closes, net.json rejectCloseDelayS later). */
+  private dropSlot(slot: Slot, notice?: { code: NetErrorCode; detail: string }): void {
     if (!slot.connected || slot.local) return;
     slot.connected = false;
     const link = slot.link;
     slot.link = null;
-    if (link) { this.bySlotLink.delete(link); link.close(); }
+    if (link) {
+      this.bySlotLink.delete(link);
+      if (notice) {
+        this.send(link, { t: 'reject', code: notice.code, detail: notice.detail });
+        setTimeout(() => link.close(), NET.rejectCloseDelayS * 1000);
+      } else link.close();
+    }
+    // the Hunt pick follows its player: gone, it is 'random' again for everyone (the next joiner gets a new id anyway)
+    if (this.setupState.monsterPlayer === slot.id) {
+      this.setupState.monsterPlayer = 'random';
+      console.info(`[net] the picked monster player ${slot.id} left: the monster player is 'random' again`);
+    }
     const sim = this.sim;
     if (sim && slot.inRound) {
       // the Sim may answer at once ('spectator', or the round ends when the last survivor left): out now
       if (!this.simEnded) this.input(() => sim.playerLeft(slot.id));
     } else this.slots = this.slots.filter((s) => s !== slot);
+    this.checkHold(performance.now()); // a player who leaves while loading is not waited for
     this.broadcastLobby();
   }
 
@@ -460,8 +563,23 @@ class HostCore {
     if (p.mode !== undefined && MODES.includes(p.mode)) st.mode = p.mode;
     if (p.floor !== undefined && FLOORS.includes(p.floor)) st.floor = p.floor;
     if (p.monster !== undefined && MONSTER_KINDS.includes(p.monster)) st.monster = p.monster;
-    if (p.monsterPlayer !== undefined && (p.monsterPlayer === 'random' || /^p[1-9]$/.test(p.monsterPlayer))) st.monsterPlayer = p.monsterPlayer;
+    if (p.monsterPlayer !== undefined) {
+      const v = p.monsterPlayer;
+      if (v === 'random' || this.pickable(v)) st.monsterPlayer = v;
+      else if (PLAYER_ID.test(v)) {
+        console.warn(`[net] hostSetup: monsterPlayer ${v} has left the room; the monster player is 'random'`);
+        st.monsterPlayer = 'random';
+      } else console.warn(`[net] hostSetup: monsterPlayer ${String(v)} ignored (not a player id)`);
+    }
     this.broadcastLobby();
+  }
+
+  /** A Hunt pick: a player in the room, or one yet to join (an id above every one handed out: scripted runs pick
+   *  ?hunter=p2 before p2 has joined). Never an id whose player has left (it is never handed out again). */
+  private pickable(id: string): boolean {
+    if (!PLAYER_ID.test(id)) return false;
+    if (this.slots.some((s) => s.id === id && s.connected)) return true;
+    return Number(id.slice(1)) > this.lastIdNum;
   }
 
   // ── round ──
@@ -519,6 +637,8 @@ class HostCore {
     this.snapRate.reset();
     this.lastNow = performance.now();
     for (const s of this.slots) { s.inRound = s.connected; s.loading = s.connected; s.role = s.id === monsterId ? 'monster' : 'survivor'; }
+    // DECISIONS 22: nobody's clock runs, and nothing happens, before every player of the round has loaded it
+    this.hold = this.holdMaxMs > 0 ? { since: this.lastNow, capMs: this.holdMaxMs, sig: this.waitingIds().join(',') } : null;
     this.broadcastLobby();
 
     const batches = new Map<Slot, GameEvent[]>();
@@ -527,9 +647,58 @@ class HostCore {
     try {
       this.flush(batches);
       this.sendSnapshot();
+      this.sendHold(performance.now()); // right behind roundStart + full: who the round waits for (or [] = it runs)
     } catch (e) {
       this.simFailed('the first snapshot or events could not be sent', e);
     }
+  }
+
+  /** In-round players whose games have not loaded the round yet (no intent since its roundStart). */
+  private waitingIds(): PlayerId[] {
+    return this.slots.filter((s) => s.inRound && s.connected && s.loading).map((s) => s.id);
+  }
+
+  /** The round's players learn who it waits for ([] = it runs from the clock in `s` now). */
+  private sendHold(now: number): void {
+    const h = this.hold;
+    const msg = encodeHost({
+      t: 'hold', k: this.epoch, waiting: h ? this.waitingIds() : [],
+      leftS: h ? Math.max(0, h.capMs - (now - h.since)) / 1000 : 0, s: this.clockS(now),
+    });
+    for (const s of this.slots) if (s.inRound && s.connected && s.link) s.link.send('rel', msg);
+  }
+
+  /** DECISIONS 22: the round stops waiting when nobody of it is loading any more (each loaded, or left), or at the cap
+   *  (net.json loadHoldMaxS: whoever still loads is left to the Sim's markLoaded protection). The clock then starts
+   *  from where it stood (0), with nothing banked. A change in who it waits for is told to the players. */
+  private checkHold(now: number): void {
+    const h = this.hold;
+    if (!h || !this.sim) return;
+    const waiting = this.waitingIds();
+    if (waiting.length > 0 && now - h.since < h.capMs) {
+      const sig = waiting.join(',');
+      if (sig !== h.sig) { h.sig = sig; this.sendHold(now); }
+      return;
+    }
+    this.hold = null;
+    this.stats.holdMsLast = Math.round(now - h.since);
+    this.lastNow = now;
+    this.acc = 0;
+    if (waiting.length) {
+      this.stats.holdCapped++;
+      const sim = this.sim;
+      const how = sim.startClock ? 'the round clock starts now' : "the Sim keeps its own wait (it has no startClock)";
+      console.warn(`[net] round start: ${waiting.join(', ')} still loading after ${secs(now - h.since)} s (net.json loadHoldMaxS ${h.capMs / 1000} s); the session steps the Sim from now on, ${how}; they stay safe until their first intent`);
+      if (sim.startClock) this.input(() => sim.startClock?.());
+    }
+    this.sendHold(now);
+  }
+
+  /** Session.roundHold() for the host's own page. */
+  holdState(now: number): RoundHold | null {
+    const h = this.hold;
+    if (!h || !this.sim) return null;
+    return { waiting: this.waitingIds(), leftS: Math.max(0, h.capMs - (now - h.since)) / 1000 };
   }
 
   /** A Sim exception: log it, count it, tell the host's UI ('sim_failed'), and abort a running round to the lobby
@@ -566,6 +735,7 @@ class HostCore {
     this.simEnded = false;
     this.endClock = null;
     this.pausedFlag = false;
+    this.hold = null;
     this.epoch++;
     this.slots = this.slots.filter((s) => s.connected);
     for (const s of this.slots) { s.ready = false; s.inRound = false; s.loading = false; s.role = 'survivor'; }
@@ -626,13 +796,15 @@ class HostCore {
     const gap = now - this.lastBeat;
     this.lastBeat = now;
     if (gap >= STALL_MS) this.creditStall(gap, now);
+    this.checkTimeouts(now); // may drop a player who was loading: the round then may stop waiting (lastNow = now)
+    const sim = this.sim;
+    if (!sim) { this.lastNow = now; return; }
+    this.checkHold(now); // the cap
     const elapsed = Math.max(0, (now - this.lastNow) / 1000);
     this.lastNow = now;
-    this.checkTimeouts(now);
-    const sim = this.sim;
-    if (!sim) return;
-    // nothing steps (ended, or paused: lastNow keeps moving, so no time piles up), but nothing raised is left behind
-    if (this.simEnded || this.pausedFlag) { this.pump(); return; }
+    // nothing steps (waiting for players, ended, or paused: lastNow keeps moving, so no time piles up), but nothing
+    // raised is left behind
+    if (this.hold || this.simEnded || this.pausedFlag) { this.pump(); return; }
     this.acc += elapsed;
     let n = 0;
     let snapDue = false;
@@ -672,6 +844,7 @@ class HostCore {
   private markEnded(): void {
     this.endClockNow();
     this.simEnded = true;
+    this.hold = null; // a round that ended while it waited (everyone left) waits for nobody
     this.broadcastLobby();
   }
 
@@ -752,9 +925,18 @@ class HostCore {
       if (now - since > NET.helloTimeoutS * 1000) { this.pending.delete(link); link.close(); }
     }
     for (const s of this.slots) {
-      // a player still loading this round may be silent longer (its main thread builds the level)
-      const limit = s.loading && this.sim ? LOAD_SILENCE_MS : SILENCE_MS;
-      if (!s.local && s.connected && now - s.lastHeard > limit) this.dropSlot(s);
+      if (s.local || !s.connected) continue;
+      // a player still loading this round, or building its debrief and reel after it, may be silent longer (its main
+      // thread compiles and builds for seconds)
+      const why = !this.sim ? 'in the lobby' : !s.inRound ? 'waiting for the next round' : s.loading ? 'loading the round' : this.simEnded ? 'after the round (debrief)' : 'playing';
+      const limit = this.sim && s.inRound && (s.loading || this.simEnded) ? LOAD_SILENCE_MS : SILENCE_MS;
+      const silent = now - s.lastHeard;
+      if (silent <= limit) continue;
+      this.stats.dropped++;
+      this.stats.lastDrop = { id: s.id, silenceMs: Math.round(silent), limitMs: limit, why };
+      const detail = `the host heard nothing from ${s.id} for ${secs(silent)} s (limit ${secs(limit)} s while ${why})`;
+      console.warn(`[net] dropped ${s.id} (${s.profile.name}): silent for ${secs(silent)} s, limit ${secs(limit)} s while ${why}; it is told ('dropped')`);
+      this.dropSlot(s, { code: 'dropped', detail });
     }
   }
 
@@ -797,6 +979,15 @@ class ClientSession implements Session {
   /** the host's own game is loading the round (from roundStart until a pong says it has loaded): its main thread may
    *  be busy for seconds, silence is tolerated up to net.json loadSilenceS */
   private hostLoading = false;
+  /** this page plays the current round (its roundStart came; not a late joiner waiting in the lobby) */
+  private myRound = false;
+  /** ...and its game has loaded it: an intent went out since that roundStart */
+  private selfLoaded = false;
+  private roundStartAt = -1;
+  /** DECISIONS 22: the round waits for these players (untilMs: page clock when it starts anyway; clockS: the host clock,
+   *  standing still meanwhile). From the roundStart on (every round waits) until the host says it runs. */
+  private hold: { waiting: PlayerId[]; untilMs: number; clockS: number } | null = null;
+  private gone: HostGone | null = null;
   private timer: ReturnType<typeof setInterval>;
   private closedFlag = false;
   private welcomed = false;
@@ -874,13 +1065,30 @@ class ClientSession implements Session {
         this.em.emit('lobby', m.lobby);
         return;
       case 'ev':
-        if (m.k !== this.epoch) { this.epoch = m.k; this.lastTick = -1; this.latest = null; this.roundOver = false; this.resultSeen = false; }
+        if (m.k !== this.epoch) { this.epoch = m.k; this.lastTick = -1; this.latest = null; this.roundOver = false; this.resultSeen = false; this.myRound = false; this.hold = null; }
         for (const ev of m.events) {
           this.st.events++;
-          if (ev.e === 'roundStart') { this.roundActive = true; this.hostLoading = true; this.ping(now); } else if (ev.e === 'phase' && ev.phase === 'lobby') { this.roundActive = false; this.hostLoading = false; }
-          else if (ev.e === 'phase' && ev.phase === 'ended') this.roundOver = true;
-          else if (ev.e === 'roundEnd') { this.roundOver = true; this.resultSeen = true; }
+          if (ev.e === 'roundStart') {
+            this.roundActive = true; this.hostLoading = true;
+            this.myRound = true; this.selfLoaded = false; this.roundStartAt = now;
+            // every round waits for its players (DECISIONS 22): the host's 'hold' right behind says for whom / how long
+            this.hold = { waiting: ev.start.roster.map((r) => r.id), untilMs: now + NET.loadHoldMaxS * 1000, clockS: 0 };
+            this.ping(now);
+          } else if (ev.e === 'phase' && ev.phase === 'lobby') { this.roundActive = false; this.hostLoading = false; this.myRound = false; this.hold = null; }
+          else if (ev.e === 'phase' && ev.phase === 'ended') { this.roundOver = true; this.hold = null; }
+          else if (ev.e === 'roundEnd') { this.roundOver = true; this.resultSeen = true; this.hold = null; }
           this.em.emit('event', ev);
+        }
+        return;
+      case 'hold':
+        if (m.k !== this.epoch || !this.myRound || this.roundOver) return;
+        if (m.waiting.length) this.hold = { waiting: m.waiting, untilMs: now + m.leftS * 1000, clockS: m.s };
+        else if (this.hold) {
+          // it runs from m.s now: the clock samples taken while it stood still say nothing about it any more
+          this.hold = null;
+          this.clock.reset();
+          this.latest = { time: m.s, recvMs: now };
+          this.ping(now);
         }
         return;
       case 'snap':
@@ -899,13 +1107,48 @@ class ClientSession implements Session {
         if (m.k >= this.epoch) this.hostLoading = m.l; // an older epoch's pong says nothing about this round
         return;
       case 'reject':
-        if (this.joinWaiter) this.failJoin(new NetError(m.code));
-        else { this.em.emit('error', { code: m.code }); this.shutdown(); this.em.emit('closed', { reason: 'kicked', code: m.code }); }
+        if (this.joinWaiter) this.failJoin(new NetError(m.code, m.detail));
+        else {
+          // 'dropped': the host is alive and let this page go (it heard nothing from it): never 'host_left'
+          if (m.code === 'dropped') this.noteGone('dropped', now, m.detail);
+          else console.warn(`[net] the host closed this player's connection: ${m.code}${m.detail ? ` (${m.detail})` : ''}`);
+          this.em.emit('error', { code: m.code, detail: m.detail });
+          this.shutdown();
+          this.em.emit('closed', { reason: 'kicked', code: m.code });
+        }
         return;
       case 'bye':
-        this.hostGone('host_left');
+        this.hostGone('bye', 'host_left');
         return;
     }
+  }
+
+  /** How long this page waits for a silent host: tuning.json pingTimeoutS (less the check period); net.json
+   *  loadSilenceS while the host's own game loads the round; and loadSilenceS + droppedSilenceS while THIS page is in a
+   *  round it has not loaded yet, or has its result (debrief and reel being built, here and on the host; NOT while the
+   *  roundEnd is still on its way: a host gone then is reel_lost, found at the normal timeout): the host
+   *  tolerates such a page loadSilenceS, so when only one direction of the link is lost its 'dropped' verdict comes
+   *  first, and a host busy with its own debrief is not called gone. */
+  private silenceLimit(): number {
+    let ms = SILENCE_MS;
+    if (this.roundActive && this.hostLoading) ms = LOAD_SILENCE_MS;
+    if (this.myRound && (!this.selfLoaded || this.resultSeen)) ms = Math.max(ms, CLIENT_LONG_SILENCE_MS);
+    return ms;
+  }
+
+  /** The first time this page calls the host gone: what it knew then (NetStats.gone), logged. */
+  private noteGone(cause: HostGone['cause'], now: number, detail?: string): void {
+    if (this.gone) return;
+    const g: HostGone = {
+      cause, silenceMs: Math.round(now - this.lastHeard), limitMs: this.silenceLimit(), hostLoading: this.hostLoading,
+      selfLoading: this.myRound && !this.selfLoaded, roundActive: this.roundActive, roundOver: this.roundOver,
+      sinceRoundStartMs: this.myRound ? Math.round(now - this.roundStartAt) : null, stalls: this.st.stalls, stallMsMax: this.st.stallMsMax,
+      ...(detail ? { detail } : {}),
+    };
+    this.gone = g;
+    const what = cause === 'dropped' ? 'the host dropped this player (the host is still there)' : `the host is gone (${cause})`;
+    const round = !g.roundActive ? 'no round' : g.roundOver ? 'round over' : g.selfLoading ? 'this page still loading the round' : g.hostLoading ? 'host still loading the round' : 'round running';
+    console.warn(`[net] ${what}: nothing from it for ${g.silenceMs} ms (silence limit ${g.limitMs} ms); ${round}${g.sinceRoundStartMs !== null ? `, ${g.sinceRoundStartMs} ms after this page's roundStart` : ''}; this page's own stalls ${g.stalls} (longest ${g.stallMsMax} ms)${detail ? `; ${detail}` : ''}`);
   }
 
   private ping(now: number): void {
@@ -925,9 +1168,9 @@ class ClientSession implements Session {
       if (gap > this.st.stallMsMax) this.st.stallMsMax = Math.round(gap);
       this.lastHeard = Math.min(now, this.lastHeard + gap);
     }
-    if (this.role === 'client' && now - this.lastHeard > (this.hostLoading && this.roundActive ? LOAD_SILENCE_MS : SILENCE_MS)) {
+    if (this.role === 'client' && now - this.lastHeard > this.silenceLimit()) {
       if (this.joinWaiter) this.failJoin(new NetError('timeout', 'host silent'));
-      else this.hostGone('host_left');
+      else this.hostGone('silence', 'host_left');
       return;
     }
     if (now - this.lastPing >= NET.pingIntervalS * 1000 - 1) this.ping(now);
@@ -935,7 +1178,7 @@ class ClientSession implements Session {
 
   private onLinkClosed(reason: LinkCloseReason): void {
     if (this.joinWaiter) { this.failJoin(new NetError(reason === 'failed' ? 'ice_failed' : 'host_left')); return; }
-    this.hostGone(reason === 'failed' ? 'failed' : 'host_left');
+    this.hostGone(reason === 'failed' ? 'failed' : 'closed', reason === 'failed' ? 'failed' : 'host_left');
   }
 
   /** The host went away mid-reel: this round is over for this client (a phase 'ended' snapshot/event arrived, or a
@@ -946,9 +1189,10 @@ class ClientSession implements Session {
     return this.roundOver || (this.link.pendingRel?.() ?? 0) > 0;
   }
 
-  private hostGone(reason: 'host_left' | 'failed'): void {
+  private hostGone(cause: HostGone['cause'], reason: 'host_left' | 'failed'): void {
     if (this.closedFlag) return;
     const code: NetErrorCode = this.resultLost() ? 'reel_lost' : reason === 'failed' ? 'ice_failed' : 'host_left';
+    this.noteGone(cause, performance.now(), code === 'reel_lost' ? 'the round had ended but its result had not arrived (reel_lost)' : undefined);
     this.shutdown();
     if (this.welcomed) this.em.emit('event', { e: 'hostLeft' });
     this.em.emit('closed', { reason, code });
@@ -976,7 +1220,10 @@ class ClientSession implements Session {
       try { fn(p); } catch (e) { this.st.handlerErrors++; console.error(`[net] session '${String(type)}' handler threw`, e); }
     });
   }
-  sendIntent(i: Intent): void { this.send({ t: 'intent', intent: i }); }
+  sendIntent(i: Intent): void {
+    if (this.myRound) this.selfLoaded = true; // this page's game runs the round (the host learns it from this intent)
+    this.send({ t: 'intent', intent: i });
+  }
   sendAction(a: Action): void { this.send({ t: 'action', action: a }); }
   setProfile(p: Profile): void { if (this.core) this.core.setLocal({ profile: p }); else this.send({ t: 'profile', profile: p }); }
   setReady(ready: boolean): void { if (this.core) this.core.setLocal({ ready }); else this.send({ t: 'ready', ready }); }
@@ -1001,12 +1248,20 @@ class ClientSession implements Session {
   serverTime(): number {
     const now = performance.now();
     if (this.core) return this.core.clockS(now);
+    if (this.hold && this.myRound) return this.hold.clockS; // the round waits: its clock stands still
     if (this.clock.currentEpoch === this.epoch) { const t = this.clock.hostTime(now); if (t !== null) return t; }
     return this.latest ? this.latest.time + (now - this.latest.recvMs) / 1000 : 0;
   }
 
   debugSim(): Sim | null { return (this.core?.sim ?? null) as Sim | null; }
   inRound(): boolean { return this.roundActive; }
+
+  roundHold(): RoundHold | null {
+    const now = performance.now();
+    if (this.core) return this.core.holdState(now);
+    const h = this.hold;
+    return h && this.myRound ? { waiting: [...h.waiting], leftS: Math.max(0, h.untilMs - now) / 1000 } : null;
+  }
 
   close(): void { this.closeNow(false); }
 
@@ -1046,9 +1301,10 @@ class ClientSession implements Session {
       stallMsMax: st.stallMsMax,
       hostLoading: this.hostLoading,
       clockJumps: this.clock.jumps,
+      gone: this.gone ? { ...this.gone } : null,
       unordered: this.link.unordered,
       link: this.link.describe?.() ?? null,
-      host: core ? { ticker: core.tickerKind, ...core.stats, paused: core.paused, players: core.playerCount, simTime: core.simTime } : null,
+      host: core ? { ticker: core.tickerKind, ...core.stats, lastDrop: core.stats.lastDrop ? { ...core.stats.lastDrop } : null, paused: core.paused, players: core.playerCount, simTime: core.simTime } : null,
     };
   }
 
@@ -1107,7 +1363,7 @@ function buildHost(role: 'solo' | 'host', profile: Profile, opts: SessionOptions
   return { core, session };
 }
 
-export function createSoloSession(profile: Profile, opts: Pick<SessionOptions, 'simHost' | 'simFactory' | 'ticker'> = {}): Session {
+export function createSoloSession(profile: Profile, opts: Pick<SessionOptions, 'simHost' | 'simFactory' | 'ticker' | 'loadHoldMaxS'> = {}): Session {
   return buildHost('solo', profile, opts).session;
 }
 

@@ -92,12 +92,20 @@ describe('batteries and stamina', () => {
     const flash60 = p.flashBattery, cam60 = p.camBattery;
     expect(flash60).toBeCloseTo(1 - 60 / E.flashBatterySeconds, 2);
     expect(cam60).toBeCloseTo(1 - 60 / E.camBatterySeconds, 2);
-    stepN(sim, Math.round(80 / dt));
-    expect(p.camcorder).toBe(false); // 140 s > camBatterySeconds
+    // to just past the camcorder's life, then just past the flashlight's flicker threshold (tuning: 240 s, DECISIONS 20)
+    stepN(sim, Math.round((E.camBatterySeconds + 5 - 60) / dt));
+    expect(p.camcorder).toBe(false);
+    sim.drainEvents();
+    const toFlicker = E.flashBatterySeconds * (1 - E.flashFlickerBelow) + 2 - (E.camBatterySeconds + 5);
+    const lows: Array<{ to: string; level: unknown }> = [];
+    for (let i = 0; i < Math.round(toFlicker / dt); i++) { sim.step(dt); for (const e of sim.drainEvents()) if (e.ev.e === 'scare' && e.ev.kind === 'battery_low') lows.push({ to: e.to, level: e.ev.params?.level }); }
     const snapFlicker = sim.snapshot().players[0].flashFlicker;
     expect(p.flashBattery).toBeLessThan(E.flashFlickerBelow);
     expect(snapFlicker).toBe(true);
-    stepN(sim, Math.round(30 / dt));
+    // DECISIONS 20: exactly one 'battery_low' warning, to that player only, at the flicker threshold
+    expect(lows.length).toBe(1);
+    expect(lows[0].to).toBe('p1');
+    stepN(sim, Math.round((E.flashBatterySeconds * E.flashFlickerBelow + 2) / dt));
     expect(p.flashBattery).toBe(0);
     expect(p.flashlight).toBe(false);
     // battery pickup
@@ -283,7 +291,7 @@ describe('(c) down and revive', () => {
 
 describe('(d) solo', () => {
   it('a solo catch ends the round at once with none_escaped', () => {
-    const sim = scenario({ seed: 2, players: 1 });
+    const sim = scenario({ seed: 3, players: 1 });
     placePlayer(sim, 'p1', { x: 21.25, y: 0, z: 13.75 });
     const r = runRound(sim, { p1: new IdleBot({ flashlight: true }) }, { maxSeconds: 200 });
     const caught = r.log.find((e) => e.ev.e === 'caught');

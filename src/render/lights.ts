@@ -13,15 +13,20 @@
 //              lighting a room through its wall (setVisibility): a fixture is eligible if it is in the viewer's room
 //              and within its range (a long corridor wraps around rooms), or the viewer can see it. Minor kinds (render.json lights.minorKinds: exit signs, dim and small) only
 //              get the slots that eligible working fixtures leave free.
-// Fixture flicker comes from flicker.ts fixtureFlicker(), the same function the level view uses for the emissive
-// tube so the glow and the light agree.
+// Fixture flicker comes from flicker.ts fixtureFlicker(), the same function (and the same per-fixture latch) the level
+// view uses for the emissive tube so the glow and the light agree. update() evaluates EVERY fixture's latch each frame
+// (a mode change is latched on the shared flicker grid: it shows at the next slot event, ramped; a fixture set 'off'
+// keeps its slot until its light has faded out, never a cut to black), publishes its flicker clock (flicker.ts
+// setFlickerClock: the camcorder's low-battery flicker shares the grid) and the local beam for the pickup glint
+// (glint.ts updateGlint). The constructor starts the round's latches afresh (resetFlickerLatches).
 import * as THREE from 'three';
 import { KIT, TUNING, type QualityPreset } from '../core/config';
 import type { ICollisionWorld } from '../level/api';
 import type { LevelLayout } from '../level/layout';
 import type { LightMode, Vec3 } from '../sim/types';
 import { Flashlight, createFlashlightCookie, flashlightConeDeg } from './flashlight';
-import { fixtureFlicker, flickerSeed } from './flicker';
+import { fixtureDark, fixtureFlicker, flickerSeed, resetFlickerLatches, setFlickerClock } from './flicker';
+import { updateGlint } from './glint';
 import { cameraModeOf } from './layers';
 import RCFG from './render.json';
 
@@ -47,7 +52,7 @@ export type RoomFn = (p: Vec3) => string | null;
 
 /** Why the last reassign picked what it picked (debug overlay, tests). */
 export interface PoolPickStats {
-  /** fixtures not 'off' */
+  /** fixtures not dark ('off' and faded out) */
   candidates: number;
   /** eligible because they are in the viewer's room and within sameRoomRangeFrac of their range (no ray cast) */
   sameRoom: number;
@@ -73,8 +78,11 @@ interface FixtureState {
   py: number;
   pz: number;
   range: number;
-  /** squared distance to the viewer at the last reassign (Infinity when off) */
+  /** squared distance to the viewer at the last reassign (Infinity when dark) */
   d: number;
+  /** its flicker level this frame (fixtureFlicker: the latched mode) and whether it is dark ('off', faded out) */
+  level: number;
+  dark: boolean;
   /** reassign generation in which this fixture was wanted / already given a slot (no per-reassign Sets) */
   wantGen: number;
   takenGen: number;
@@ -89,6 +97,8 @@ interface Slot {
   /** cur is one of the desired fixtures and this slot is the one serving it (fade in / stay lit). */
   held: boolean;
   weight: number;
+  /** pool clock when `held` last changed (lights.minHoldS) */
+  flipAt: number;
 }
 
 /** Candidate order: working kinds before minor kinds, then nearest, then id (stable across clients). */
@@ -156,11 +166,13 @@ export class LightPool {
   private readonly eye = { x: 0, y: 0, z: 0 };
   private readonly probe = { x: 0, y: 0, z: 0 };
   private readonly target = { x: 0, y: 0, z: 0 };
+  private readonly coreRad = THREE.MathUtils.degToRad(TUNING.equipment.flashlight.angleDeg);
   private readonly prevBeforeRender: THREE.Scene['onBeforeRender'];
   private readonly onBeforeRender: THREE.Scene['onBeforeRender'];
 
   constructor(scene: THREE.Scene, quality: QualityPreset) {
     this.scene = scene;
+    resetFlickerLatches(); // a new round: no fixture carries a mode change over from the last one
     const E = TUNING.equipment;
     const cookie = createFlashlightCookie();
     const color = new THREE.Color(FL.color).getHex();
@@ -197,7 +209,7 @@ export class LightPool {
       p.castShadow = quality.fixtureShadows;
       p.name = `PoolLight${i}`;
       scene.add(p);
-      this.slots.push({ light: p, cur: null, next: null, prevNext: null, held: false, weight: 0 });
+      this.slots.push({ light: p, cur: null, next: null, prevNext: null, held: false, weight: 0, flipAt: -1e9 });
     }
     this.want = new Array<FixtureState>(this.slots.length);
     this.owned = [this.local.light, ...this.remotes.map((r) => r.light), this.ir, this.ambient, ...this.slots.map((s) => s.light)];
@@ -283,7 +295,7 @@ export class LightPool {
       } else {
         next.set(f.id, {
           f, seed: flickerSeed(f.id), minor, room: undefined, px: f.pos.x, py: f.pos.y, pz: f.pos.z, range: f.range,
-          d: Infinity, wantGen: 0, takenGen: 0,
+          d: Infinity, level: 0, dark: f.mode === 'off', wantGen: 0, takenGen: 0,
         });
       }
     }
@@ -334,7 +346,7 @@ export class LightPool {
     const order = this.order;
     let candidates = 0;
     for (const s of order) {
-      if (s.f.mode === 'off') { s.d = Infinity; continue; }
+      if (s.dark) { s.d = Infinity; continue; }
       const dx = s.px - viewer.x, dy = s.py - viewer.y, dz = s.pz - viewer.z;
       s.d = dx * dx + dy * dy + dz * dz;
       candidates++;
@@ -354,7 +366,7 @@ export class LightPool {
     let tested = 0;
     for (const s of order) {
       if (w >= n) break;
-      if (s.f.mode === 'off') continue;
+      if (s.dark) continue;
       if (this.visible) {
         const near = s.d <= (s.range * L.occlusion.sameRoomRangeFrac) ** 2;
         if (vRoom !== null && near && this.fixtureRoom(s) === vRoom) st.sameRoom++;
@@ -396,8 +408,15 @@ export class LightPool {
       sl.prevNext = sl.next;
       sl.next = null;
       const c = sl.cur;
-      sl.held = c !== null && c.wantGen === g && c.takenGen !== g;
-      if (sl.held) { c!.takenGen = g; pending--; }
+      const wanted = c !== null && c.wantGen === g && c.takenGen !== g;
+      // photosensitivity: a slot does not reverse (fade in <-> fade out) sooner than minHoldS after its last reversal,
+      // so a line of sight flipping at every reassign cannot pump a light up and down (dark fixtures go at once)
+      let held = wanted;
+      if (c !== null && held !== sl.held && !c.dark && c.takenGen !== g && this.clock - sl.flipAt < L.minHoldS) held = sl.held;
+      if (held !== sl.held) sl.flipAt = this.clock;
+      sl.held = held;
+      // a wanted fixture this slot may not take back yet stays with it (fading out, then in): no second slot for it
+      if (held || wanted) { c!.takenGen = g; if (wanted) pending--; }
     }
     // 2. Fixtures without a slot go to free slots: a slot that was already heading for the same fixture first
     //    (stable), then empty slots (no fade-out needed), then slots fading out of an unwanted fixture.
@@ -421,6 +440,7 @@ export class LightPool {
 
   private place(sl: Slot, s: FixtureState): void {
     sl.cur = s;
+    if (!sl.held) sl.flipAt = this.clock;
     sl.held = true;
     sl.light.position.set(s.f.pos.x, s.f.pos.y - L.fixtureDrop, s.f.pos.z); // below the tube: no hot spot on the ceiling
     sl.light.color.setHex(s.f.color);
@@ -449,6 +469,16 @@ export class LightPool {
   update(dt: number, viewerPos: THREE.Vector3, time?: number): void {
     this.clock += dt;
     const t = time ?? this.clock;
+    setFlickerClock(t);
+    // every fixture's latch, every frame: a mode change is seen at once and shows at the next grid event, ramped
+    const order = this.order;
+    for (let i = 0; i < order.length; i++) {
+      const s = order[i];
+      s.level = fixtureFlicker(s.seed, s.f.mode, t);
+      const dark = fixtureDark(s.seed, s.f.mode);
+      if (dark && !s.dark) this.assignTimer = 0; // faded out: free its slot now
+      s.dark = dark;
+    }
     this.assignTimer -= dt;
     if (this.assignTimer <= 0) {
       this.assignTimer = L.assignIntervalS;
@@ -461,18 +491,21 @@ export class LightPool {
       if (sl.next) {
         if (sl.cur === null || sl.weight <= 0) { this.place(sl, sl.next); sl.next = null; sl.weight = 0; }
         else sl.weight = Math.max(0, sl.weight - step);
-      } else if (sl.cur && sl.held && sl.cur.f.mode !== 'off') {
+      } else if (sl.cur && sl.held && !sl.cur.dark) {
         sl.weight = dt > 0 ? Math.min(1, sl.weight + step) : 1;
       } else if (sl.cur) {
         sl.weight = Math.max(0, sl.weight - step);
         if (sl.weight <= 0) { sl.cur = null; sl.held = false; }
       }
       const s = sl.cur;
-      sl.light.intensity = s ? s.f.intensity * L.fixtureIntensityScale * fixtureFlicker(s.seed, s.f.mode, t) * sl.weight : 0;
+      sl.light.intensity = s ? s.f.intensity * L.fixtureIntensityScale * s.level * sl.weight : 0;
     }
 
     this.local.update(dt, t);
     for (let k = 0; k < this.remotes.length; k++) this.remotes[k].update(dt, t);
+    if (this.irFollow instanceof THREE.Camera) {
+      updateGlint(this.local.light, this.irFollow, this.local.level * this.local.gear.intensityMult, this.coreRad, t);
+    }
 
     const E = TUNING.equipment.ir;
     if (this.irFollow) {

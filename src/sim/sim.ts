@@ -20,7 +20,8 @@ export function buildLevel(start: Pick<RoundStart, 'floor' | 'seed'> & Partial<P
 }
 
 export class Sim extends SimCore {
+  /** The game's Sim: the round clock waits for every player to load (DECISIONS 22) unless opts.awaitLoad is false. */
   constructor(opts: SimOptions & { flags?: SimFlags }) {
-    super({ ...opts, level: opts.level ?? buildLevel(opts.start) });
+    super({ ...opts, level: opts.level ?? buildLevel(opts.start), awaitLoad: opts.awaitLoad ?? true });
   }
 }

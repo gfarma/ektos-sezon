@@ -4,7 +4,7 @@
 import { hasString, t } from '../core/strings';
 import { el, setAttr, setClass, setText, svg } from './dom';
 import { groupCarried, splitPrompt, tapeCounter, tn } from './format';
-import type { AbilityModel, HudModel, HunterHudModel, ObjectiveLine } from './models';
+import type { AbilityModel, HudModel, HunterHudModel, ObjectiveLine, TimerReason } from './models';
 import UI_CFG from './ui.json';
 import { TUNING } from '../core/config';
 import { boundKey, hunterHints, unlockName } from './catalog';
@@ -143,6 +143,67 @@ export function wholeSeconds(s: number): number {
   return s > 0 ? Math.min(s, 2e9) | 0 : 0; // NaN > 0 is false
 }
 
+/** What the time line says: "closes in", the red "the hotel is closing" (time is up) or why the clock stopped. */
+export type TimerLabel = 'closes_in' | 'closing' | TimerReason;
+
+export interface TimerFace {
+  label: TimerLabel;
+  /** whole seconds to draw */
+  seconds: number;
+  /** the last minute (warn colour) */
+  warn: boolean;
+  /** time is up: the hotel closes (red, blinking label, 0:00:00) */
+  closing: boolean;
+  /** the clock stopped for this player and the label says why (plain colours, always visible) */
+  stopped: boolean;
+}
+
+/**
+ * The time line of the HUD. The red "the hotel is closing" face is only for the real closing phase, or for a round
+ * that ended with no time left (ui.json hud.endedTimeEpsS). A round that ended with time left (a solo catch, everyone
+ * out) keeps the time it stopped at and says why: HudModel.timerReason when the client gives one, else from the
+ * player's own life (escaped / caught (solo) / downed / spectator; a monster player: ended). One survivor (solo, a
+ * host alone included) is never "down" or "everyone fell": the catch ended the round, so those read 'caught'. Pure.
+ */
+export function timerFace(m: Pick<HudModel, 'phase' | 'life' | 'timeLeft' | 'timerReason'>, solo: boolean, endedEpsS: number = H.endedTimeEpsS): TimerFace {
+  let reason: TimerReason | null = m.timerReason ?? null;
+  if (solo && (reason === 'downed' || reason === 'all_down')) reason = 'caught';
+  if (!reason && m.phase === 'ended' && m.timeLeft > endedEpsS) {
+    reason = m.life === 'escaped' ? 'escaped'
+      : m.life === 'downed' ? (solo ? 'caught' : 'downed')
+        : m.life === 'spectator' ? 'spectator' : 'ended';
+  }
+  if (reason) return { label: reason, seconds: wholeSeconds(m.timeLeft), warn: false, closing: false, stopped: true };
+  if (m.phase === 'closing' || m.phase === 'ended') return { label: 'closing', seconds: 0, warn: false, closing: true, stopped: false };
+  const warn = m.timeLeft < H.timerWarnBelowS;
+  return { label: 'closes_in', seconds: wholeSeconds(m.timeLeft), warn, closing: false, stopped: false };
+}
+
+/** strings key of a time label */
+export function timerLabelKey(label: TimerLabel): string {
+  return label === 'closes_in' ? 'ui.hud.closes_in' : label === 'closing' ? 'ui.hud.closing' : `ui.hud.timer.${label}`;
+}
+
+/**
+ * Is the body walking right now (the stillness clock)? moving = HudModel.moving (the body moves; absent: unknown),
+ * moveHeld = a key bound to ui.json hud.moveActions is held (null: nobody tracks the keys, e.g. a Hud outside UI).
+ * Both known: both must say so, so a moving flag that also counts mouse look (or a body pushed while the hand rests)
+ * cannot keep a player who only looks around from counting as still. Pure.
+ */
+export function walkingNow(moving: boolean | undefined, moveHeld: boolean | null): boolean {
+  if (moveHeld === null) return moving === true;
+  if (moving === undefined) return moveHeld;
+  return moving && moveHeld;
+}
+
+/**
+ * Should the objective line come back because the player stands still? lastMoveS = when the body last walked
+ * (walkingNow); any one clock. Looking around is standing still. Only a player who is up and inside.
+ */
+export function stillWakes(nowS: number, lastMoveS: number, life: HudModel['life'], wakeS: number = H.fade.stillWakeS): boolean {
+  return life === 'alive' && nowS - lastMoveS >= wakeS;
+}
+
 /**
  * A bar drawn with a scale transform, quantized to whole steps of 1/q. The step is an integer, so an unchanged
  * value is a single integer compare; the style string is built only when the step changes.
@@ -180,11 +241,36 @@ export class Fader {
   private faded = false;
   pinned = false;
   constructor(readonly node: HTMLElement) { node.classList.add('is-fadeable'); }
-  touch(nowS: number): void { this.last = nowS; }
-  tick(nowS: number, holdS: number): void {
-    const f = fadedAt(nowS, this.last, holdS, this.pinned);
-    if (f !== this.faded) { this.faded = f; setClass(this.node, 'is-faded', f); }
+  touch(nowS: number): void {
+    this.last = nowS;
+    if (this.quick) { this.quick = false; setClass(this.node, 'is-quick', false); }
   }
+  private quick = false;
+  /** out now and fast (ui.json hud.fade.dropS), as if its hold ran out long ago; the next touch brings it back */
+  drop(): void {
+    this.last = -Infinity;
+    if (!this.quick) { this.quick = true; setClass(this.node, 'is-quick', true); }
+  }
+  /** returns true when the line has just faded out (this tick) */
+  tick(nowS: number, holdS: number): boolean {
+    const f = fadedAt(nowS, this.last, holdS, this.pinned);
+    if (f === this.faded) return false;
+    this.faded = f;
+    setClass(this.node, 'is-faded', f);
+    return f;
+  }
+  get isFaded(): boolean { return this.faded; }
+}
+
+/**
+ * An objective line split for wrapping: the counts after its last ": " ("found 2/3 · in 1/3") stay together on one
+ * line when they are short (ui.json hud.objTailChars); otherwise the whole text wraps freely (tail null).
+ */
+export function objectiveParts(text: string, maxTail: number = H.objTailChars): { head: string; tail: string | null } {
+  const i = text.lastIndexOf(': ');
+  if (i <= 0) return { head: text, tail: null };
+  const tail = text.slice(i + 2);
+  return tail.length > 0 && tail.length <= maxTail ? { head: text.slice(0, i + 1), tail } : { head: text, tail: null };
 }
 
 /** Objective lines block, shared by the HUD, the camcorder OSD and the scoreboard (different classes). */
@@ -229,7 +315,9 @@ export class ObjectiveList {
     for (const l of lines) {
       const row = el('div');
       row.className = this.cls.line + (l.done ? ' is-done' : '');
-      row.append(l.text);
+      const parts = objectiveParts(l.text);
+      if (parts.tail === null) row.append(l.text);
+      else row.append(parts.head, ' ', el('span.es-obj-tail', { text: parts.tail }));
       const bar = l.progress !== undefined && !l.done ? el('span', null, el('i')) : null;
       if (bar) { bar.className = this.cls.prog; row.append(bar); }
       this.bars.push(bar ? new Bar(bar.firstChild as HTMLElement, H.barQuantum) : null);
@@ -268,7 +356,7 @@ export class Hud {
   private reticle: HTMLElement; private promptEl: HTMLElement; private promptKey: HTMLElement; private promptText: HTMLElement;
   private reviving: HTMLElement; private revivingText: HTMLElement; private revivingBar: Bar;
   private downed: HTMLElement; private ringFg: SVGCircleElement; private downedHits: HTMLElement;
-  private downedWait: HTMLElement; private bleed: HTMLElement; private bleedBar: Bar;
+  private downedTitle: HTMLElement; private downedWait: HTMLElement; private bleed: HTMLElement; private bleedBar: Bar; private ringEl: SVGSVGElement;
   private spectator: HTMLElement; private spectatorName: HTMLElement; private escaped: HTMLElement;
   private abilities: HTMLElement; private abilityRow: HTMLElement; private abilityIds: Array<string | undefined> = [];
   private abilityLabels: Array<string | undefined> = [];
@@ -280,7 +368,7 @@ export class Hud {
   private strikeTimer: ReturnType<typeof setTimeout> | null = null;
   private promptValue: string | null = null;
   // last values written (compare-first)
-  private tClosing: boolean | null = null;
+  private tLabel: TimerLabel | null = null;
   private tSec = -1;
   private flashOn: boolean | null = null;
   private ring = -1;
@@ -291,6 +379,11 @@ export class Hud {
   private revivingName: string | null = null;
   private spectating: string | null = null;
   private fpsShown = -1;
+  /** when the body last walked (walkingNow); null until the first update */
+  private lastMoveS: number | null = null;
+  /** objective lines shown, and whether the player is up (the first fade hint is for them only) */
+  private objShown = false;
+  private lifeShown: HudModel['life'] | null = null;
   private tMin = -1;
   /** non-critical lines that fade out after ui.json hud.fade.holdS without a change */
   private fObj: Fader; private fTimer: Fader; private fFlash: Fader; private fCarry: Fader;
@@ -300,6 +393,12 @@ export class Hud {
   pingKey: () => string = () => 'Q';
   /** label of the key bound to an action, for hunter hints that name a key (asked only when they are rebuilt) */
   keyOf: (action: string) => string = boundKey;
+  /** one survivor in the round (UI.solo); HudModel.solo / downed.solo win over it */
+  solo = false;
+  /** a key bound to ui.json hud.moveActions is held (UI keeps it); null = not tracked (only HudModel.moving counts) */
+  moveHeld: boolean | null = null;
+  /** the objective line of a survivor who is up faded out (the UI shows "Tab: the objective" the first time) */
+  onObjectiveFaded: (() => void) | null = null;
 
   constructor() {
     this.el = el('div.es-hud');
@@ -327,12 +426,14 @@ export class Hud {
     this.reviving = el('div.es-reviving', { hidden: true }, this.revivingText, el('div.es-reviving-bar', null, revivingFill));
     this.ringFg = svg('circle', { class: 'es-ring-fg', cx: 50, cy: 50, r: RING_R, 'stroke-dasharray': RING_C.toFixed(2), 'stroke-dashoffset': RING_C.toFixed(2), transform: 'rotate(-90 50 50)' });
     const ring = svg('svg', { class: 'es-ring', viewBox: '0 0 100 100' }, svg('circle', { class: 'es-ring-bg', cx: 50, cy: 50, r: RING_R }), this.ringFg);
+    this.ringEl = ring as SVGSVGElement;
     this.downedHits = el('div.es-downed-hits');
     this.downedWait = el('div.es-downed-wait');
     const bleedFill = el('i');
     this.bleedBar = new Bar(bleedFill, H.barQuantum);
     this.bleed = el('div.es-bleed', null, bleedFill);
-    this.downed = el('div.es-downed', { hidden: true }, el('div.es-downed-title', { text: t('ui.hud.downed.title') }), ring, this.downedHits, this.bleed, this.downedWait);
+    this.downedTitle = el('div.es-downed-title', { text: t('ui.hud.downed.title') });
+    this.downed = el('div.es-downed', { hidden: true }, this.downedTitle, ring, this.downedHits, this.bleed, this.downedWait);
     this.spectatorName = el('div.es-spectator-name');
     this.spectator = el('div.es-spectator', { hidden: true }, el('div.es-spectator-tag', { text: t('ui.hud.spectator') }), this.spectatorName);
     this.escaped = el('div.es-escaped', { hidden: true, text: t('ui.hud.escaped') });
@@ -350,14 +451,15 @@ export class Hud {
     // the CSS fades run on the same ui.json numbers as the hold
     this.el.style.setProperty('--fade-in', `${H.fade.inS}s`);
     this.el.style.setProperty('--fade-out', `${H.fade.outS}s`);
+    this.el.style.setProperty('--fade-drop', `${H.fade.dropS}s`);
   }
 
   /**
-   * The scoreboard is open (Tab): the faded lines it does not repeat (flashlight cells, carried items) come back and
-   * fade again holdS after it closes. The objective and the time are on the scoreboard itself (no second copy).
+   * The player asked to see where they are (Tab, held or pressed: the scoreboard key): every faded line comes back
+   * (objective, time, flashlight cells, carried items) and fades again after its hold.
    */
   reveal(nowS: number = performance.now() / 1000): void {
-    this.fFlash.touch(nowS); this.fCarry.touch(nowS);
+    this.fObj.touch(nowS); this.fTimer.touch(nowS); this.fFlash.touch(nowS); this.fCarry.touch(nowS);
     this.tickFades(nowS);
   }
 
@@ -375,13 +477,29 @@ export class Hud {
   private tickFades(nowS: number): void {
     const hold = H.fade.holdS;
     // the objective is the most to read (two sentences): it stays up longer
-    this.fObj.tick(nowS, H.fade.objectiveHoldS); this.fTimer.tick(nowS, hold); this.fFlash.tick(nowS, hold); this.fCarry.tick(nowS, hold);
+    const objGone = this.fObj.tick(nowS, H.fade.objectiveHoldS);
+    this.fTimer.tick(nowS, hold); this.fFlash.tick(nowS, hold); this.fCarry.tick(nowS, hold);
+    if (objGone && this.objShown) this.onObjectiveFaded?.();
   }
+
+  /** the objective line is faded out right now (tests, the sandbox) */
+  get objectiveFaded(): boolean { return this.fObj.isFaded; }
 
   /** nowS: seconds on any clock (the fades of non-critical lines run on it); default performance.now() */
   update(m: HudModel, nowS: number = performance.now() / 1000): void {
     this.lastObjective = m.objective;
+    // caught, out, escaped: the catch is its own moment, the to-do list steps aside at once (a later change of the
+    // objective, e.g. a teammate's fuse, still brings it back)
+    if (m.life !== this.lifeShown) {
+      if (this.lifeShown === 'alive' && m.life !== 'alive') { this.fObj.drop(); this.fCarry.drop(); }
+      this.lifeShown = m.life;
+    }
     if (this.obj.update(m.objective)) this.fObj.touch(nowS);
+    // a player who stands still (lost, listening, reading the room) gets the objective back, and keeps it while still
+    if (this.lastMoveS === null) this.lastMoveS = nowS;
+    if (walkingNow(m.moving, this.moveHeld)) this.lastMoveS = nowS;
+    if (stillWakes(nowS, this.lastMoveS, m.life)) this.fObj.touch(nowS);
+    this.objShown = m.objective.length > 0 && m.life === 'alive' && m.role === 'survivor';
     this.updateTimer(m, nowS);
     this.updateVitals(m, nowS);
     if (this.updateCarry(m.life === 'alive' ? m.carrying : NONE)) this.fCarry.touch(nowS);
@@ -394,7 +512,9 @@ export class Hud {
       this.spectating = m.spectating!;
       setText(this.spectatorName, t('ui.hud.spectating', { name: this.spectating }));
     }
-    this.show(this.escaped, m.life === 'escaped');
+    // co-op: "out, wait for the others"; solo: nothing in the middle (the clock says "escaped" and the client's toast
+    // "you got out": a third line would only repeat them)
+    this.show(this.escaped, m.life === 'escaped' && !this.soloOf(m));
     this.updateHunter(m.hunter ?? null);
     this.updateAbilities(m.abilities ?? null);
     setClass(this.reticle, 'is-hidden', m.life !== 'alive');
@@ -424,22 +544,30 @@ export class Hud {
     return true;
   }
 
+  /**
+   * One survivor in the round: the model's flag, the downed panel's, or the UI's own context (UI.isSolo: the lobby
+   * roster). Any one is enough: the Sim plays a host alone as solo (sim solo = RoundStart.solo || one survivor) while
+   * RoundStart.solo is false for a hosted room.
+   */
+  private soloOf(m: HudModel): boolean { return m.solo === true || m.downed?.solo === true || this.solo; }
+
   private updateTimer(m: HudModel, nowS: number): void {
-    const closing = m.phase === 'closing' || m.phase === 'ended';
-    if (closing !== this.tClosing) {
-      this.tClosing = closing;
-      setClass(this.timer, 'is-closing', closing);
-      setText(this.timerLabel, closing ? t('ui.hud.closing') : t('ui.hud.closes_in'));
+    const f = timerFace(m, this.soloOf(m));
+    if (f.label !== this.tLabel) {
+      this.tLabel = f.label;
+      setClass(this.timer, 'is-closing', f.closing);
+      setClass(this.timer, 'is-stopped', f.stopped);
+      this.timer.dataset.label = f.label;
+      setText(this.timerLabel, t(timerLabelKey(f.label)));
+      this.fTimer.touch(nowS);
     }
-    const warn = !closing && m.timeLeft < H.timerWarnBelowS;
-    setClass(this.timer, 'is-warn', warn);
-    const sec = closing ? 0 : wholeSeconds(m.timeLeft);
-    if (sec !== this.tSec) { this.tSec = sec; setText(this.timerValue, tapeCounter(sec)); }
+    setClass(this.timer, 'is-warn', f.warn);
+    if (f.seconds !== this.tSec) { this.tSec = f.seconds; setText(this.timerValue, tapeCounter(f.seconds)); }
     // the time counts every second, so its "change" is the minute: up for holdS at each new minute, always up in
-    // the last ui.json timerWarnBelowS seconds and while the hotel closes
-    const min = Math.floor(sec / 60);
+    // the last ui.json timerWarnBelowS seconds, while the hotel closes and while it says why it stopped
+    const min = Math.floor(f.seconds / 60);
     if (min !== this.tMin) { this.tMin = min; this.fTimer.touch(nowS); }
-    this.fTimer.pinned = closing || warn;
+    this.fTimer.pinned = f.closing || f.warn || f.stopped;
   }
 
   private updateVitals(m: HudModel, nowS: number): void {
@@ -487,13 +615,19 @@ export class Hud {
       setText(this.downedHits, t('ui.hud.downed.hits', { done, needed: d.needed }));
     }
     this.bleedBar.set(d.bleedout);
-    const solo = !!d.solo;
+    const solo = this.soloOf(m);
     if (appeared || solo !== this.waitSolo) {
       this.waitSolo = solo;
-      setText(this.downedWait, solo ? t('ui.hud.downed.solo') : t('ui.hud.downed.wait', { key: this.pingKey() }));
+      // solo: one line, "it caught you" (the round is over; "you fell", the hits and "wait for help" are co-op words)
+      setText(this.downedTitle, t(solo ? 'ui.hud.downed.solo' : 'ui.hud.downed.title'));
+      if (!solo) setText(this.downedWait, t('ui.hud.downed.wait', { key: this.pingKey() }));
     }
+    this.show(this.downedWait, !solo);
     this.show(this.downedHits, !solo);
     this.show(this.bleed, !solo);
+    // solo: nobody can raise you, so no revive ring (BRIEF §7: caught = round over)
+    const ringHidden = this.ringEl.style.display === 'none';
+    if (ringHidden !== solo) this.ringEl.style.display = solo ? 'none' : '';
   }
 
   private updateReviving(r: { name: string; progress: number } | null): void {

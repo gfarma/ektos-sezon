@@ -14,7 +14,7 @@ import {
   CAMCORDER, DIRECTOR, DOWNED_EYE_Y, HIDE_VIEW, HUNT, OBJECTIVES, RULES, SCORING, STATUE, TUNING, gearMultipliers, huntAbilities, monsterConfig,
   noiseRadius,
 } from './params';
-import { clamp, copy, dist2, pathLength, withY, wrap } from './geom';
+import { angleBetween, clamp, copy, dist2, forward, pathLength, sub, withY, wrap } from './geom';
 import {
   closedDoorsCrossed, emptyStats, gearMult, makeDoor, type DoorRuntime, type HideRuntime, type ItemRuntime, type LightRuntime, type NoiseRec, type PlayerState,
   type SimLevel,
@@ -22,7 +22,7 @@ import {
 import { propagate, type HearResult } from './noise';
 import { camView, camViewAny, losSlack, type CamPose, type HideFrame, type OverlayMask } from './camview';
 import { localBoxToWorld, propBoxes } from '../level/catalog';
-import { chooseObjective, findShotTargets, hasShot, type ObjectiveRuntime, type ShotTarget } from './objective';
+import { EXIT_CFG, chooseObjective, findShotTargets, hasShot, type ObjectiveRuntime, type ShotTarget } from './objective';
 import { ClipRecorder, clipPoints, topClips } from './clips';
 import { createBrain, spawnBodies, type MimicBrain } from './ai/brains';
 import type { AIWorld, HeardNoise, MonsterBrain, MonsterDebug, SurvivorView } from './ai/world';
@@ -48,7 +48,11 @@ export interface SimFlags {
   noCatch?: boolean;
 }
 
-export interface SimOptions { start: RoundStart; host: SimHost; level?: SimLevel; flags?: SimFlags }
+/** awaitLoad (DECISIONS 22): the round clock (the arrival grace, the time limit) starts only when every player of the
+ *  roster has loaded the round: its first intent, or markLoaded(pid) (net, when slot.loading clears), or it left; at
+ *  most objectives.json rules.loadWaitMaxS after the Sim starts. Until then the round stays in the arrival (the monster
+ *  dormant: nobody can be caught). class Sim (the game) waits by default; SimCore (tests, bots) does not. */
+export interface SimOptions { start: RoundStart; host: SimHost; level?: SimLevel; flags?: SimFlags; awaitLoad?: boolean }
 
 /** Sim.test: tests and the e2e harness force rule outcomes. Each call is queued and applied at the start of the next
  *  step(), through the same code paths as the real rule (events drain normally). */
@@ -76,6 +80,8 @@ export interface NoiseDebug extends NoiseRec { heard: Record<EntityId, Pick<Hear
 
 export interface SimDebug {
   tick: number; time: number; phase: RoundPhase; timeLeft: number;
+  /** The round clock waits for every player to load (SimOptions.awaitLoad): started, when, who it still waits for. */
+  loading: { started: boolean; roundT0: number | null; waiting: PlayerId[] };
   tension: number;
   director: ReturnType<Director['debug']>;
   monsters: MonsterDebug[];
@@ -139,6 +145,12 @@ export class SimCore {
   private timers: Array<{ at: number; seq: number; fn: () => void }> = [];
   private timerSeq = 0;
   private playStartT = Infinity;
+  /** Sim time at which the round clock started (every player loaded); null while it waits (awaitLoad). */
+  private roundT0: number | null = 0;
+  private readonly awaitIds: PlayerId[] = [];
+  private readonly loadedIds = new Set<PlayerId>();
+  /** The finale's key was taken while the clock still waits: the play phase starts when it starts. */
+  private pendingPlay = false;
   private shotAcc = 0;
   private clipAcc = 0;
   private litAcc = 0;
@@ -167,6 +179,8 @@ export class SimCore {
   /** Monster speeds measured over the last step (m/s), for 'monster_moving' shots and debug. */
   private readonly monsterSpeed = new Map<EntityId, number>();
   private readonly monsterPrev = new Map<EntityId, Vec3>();
+  /** When each body last moved (the Mannequins move in steps: the pauses between steps still read as moving). */
+  private readonly monsterMovedAt = new Map<EntityId, number>();
   /** The finale's exit item was picked up: the monster hunts relentlessly. */
   private finaleRelentless = false;
   private finaleKeyTaken = false;
@@ -252,6 +266,10 @@ export class SimCore {
       this.playerList.push(p);
     });
     this.monsterPlayer = hunterEntry?.id ?? null;
+    if (opts.awaitLoad) {
+      this.roundT0 = null;
+      for (const r of opts.start.roster) this.awaitIds.push(r.id);
+    }
 
     const spawns = spawnBodies({ layout: this.layout, nav: this.nav, collision: this.collision, rng: this.rngMisc, kind: opts.start.monster, first: opts.flags?.monsterSpawn })
       .slice(0, Math.max(1, opts.flags?.monsterCount ?? Infinity));
@@ -277,10 +295,32 @@ export class SimCore {
 
   // ───────────────────────────── public API ─────────────────────────────
 
+  /** Seconds of round clock (0 while it waits for the players to load; see SimOptions.awaitLoad). */
+  get roundTime(): number { return this.roundT0 === null ? 0 : this.time - this.roundT0; }
+  /** The round clock has started (every player loaded, or no wait). */
+  get clockStarted(): boolean { return this.roundT0 !== null; }
+
+  /** Net: this player's game has loaded the round (Slot.loading cleared). Idempotent; a first intent counts too. */
+  markLoaded(pid: PlayerId): void {
+    if (this.loadedIds.has(pid)) return;
+    this.loadedIds.add(pid);
+    const p = this.players.get(pid);
+    if (p) p.loaded = true;
+    this.checkLoaded();
+  }
+
+  private checkLoaded(): void {
+    if (this.roundT0 !== null) return;
+    const waiting = this.awaitIds.filter((id) => !this.loadedIds.has(id));
+    if (waiting.length && this.time < RULES.loadWaitMaxS) return;
+    this.roundT0 = this.time;
+  }
+
   step(dt: number): void {
     if (this.ended) return;
     this.tick++;
     this.time += dt;
+    this.checkLoaded();
     this.runTestQueue();
     if (this.ended) return;
     this.runTimers();
@@ -338,6 +378,7 @@ export class SimCore {
     for (const m of this.monsters) {
       const prev = this.monsterPrev.get(m.id) ?? m.pos;
       this.monsterSpeed.set(m.id, dt > 0 ? dist2(prev, m.pos) / dt : 0);
+      if ((this.monsterSpeed.get(m.id) ?? 0) >= OBJECTIVES.shotEval.movingMinSpeed) this.monsterMovedAt.set(m.id, this.time);
       this.monsterPrev.set(m.id, copy(m.pos));
     }
   }
@@ -347,6 +388,7 @@ export class SimCore {
 
   applyIntent(pid: PlayerId, intent: Intent): void {
     if (this.ended) return;
+    if (!this.loadedIds.has(pid)) this.markLoaded(pid);
     if (pid === this.monsterPlayer) { this.applyMonsterIntent(intent); return; }
     const p = this.players.get(pid);
     if (!p || !p.connected) return;
@@ -358,7 +400,8 @@ export class SimCore {
     if (p.life === 'downed') { p.camcorder = !!intent.camcorder && p.camBattery > 0; p.holdBreath = false; return; }
     if (p.life !== 'alive') { p.camcorder = false; p.holdBreath = false; return; }
     p.holdBreath = !!intent.holdBreath && !!p.hiddenIn && p.stamina > 0;
-    p.flashlight = !!intent.flashlight && p.flashBattery > 0;
+    // hiding turns the flashlight off (enterHide); it comes back as it was on leaving
+    p.flashlight = !p.hiddenIn && !!intent.flashlight && p.flashBattery > 0;
     p.camcorder = !!intent.camcorder && p.camBattery > 0;
     if (p.hiddenIn) return; // frozen in the hide spot
     p.stance = intent.stance === 'crouch' ? 'crouch' : 'stand';
@@ -409,7 +452,7 @@ export class SimCore {
 
   snapshot(): Snapshot {
     return {
-      tick: this.tick, time: round3(this.time), phase: this.phase, timeLeft: round3(Math.max(0, this.start.durationSeconds - this.time)),
+      tick: this.tick, time: round3(this.time), phase: this.phase, timeLeft: round3(Math.max(0, this.start.durationSeconds - this.roundTime)),
       players: this.survivorList().map((p) => this.playerSnap(p)),
       monsters: this.monsters.map((m) => m.snapshot()),
       tension: round3(this.director.tension),
@@ -433,6 +476,8 @@ export class SimCore {
   }
 
   playerLeft(pid: PlayerId): void {
+    // a player who left is not waited for
+    this.markLoaded(pid);
     if (pid === this.monsterPlayer) {
       this.monsterPlayer = null;
       for (const m of this.monsters) if (m.controlledBy === pid) m.controlledBy = null;
@@ -452,7 +497,8 @@ export class SimCore {
     const lc = { on: 0, flicker: 0, dying: 0, off: 0 };
     for (const l of this.lights) lc[l.mode]++;
     return {
-      tick: this.tick, time: round3(this.time), phase: this.phase, timeLeft: round3(Math.max(0, this.start.durationSeconds - this.time)),
+      tick: this.tick, time: round3(this.time), phase: this.phase, timeLeft: round3(Math.max(0, this.start.durationSeconds - this.roundTime)),
+      loading: { started: this.roundT0 !== null, roundT0: this.roundT0, waiting: this.awaitIds.filter((id) => !this.loadedIds.has(id)) },
       tension: round3(this.director.tension), director: this.director.debug(),
       monsters: this.monsters.map((m) => m.debug()),
       noises: this.noiseLog.slice(),
@@ -493,16 +539,23 @@ export class SimCore {
 
   private updatePhase(): void {
     const dur = this.start.durationSeconds;
-    if (this.phase === 'arrival' && this.time >= TUNING.round.arrivalSeconds) this.startPlay();
-    if ((this.phase === 'play' || this.phase === 'escape') && this.time >= dur) this.beginClosing();
-    if (this.phase === 'closing' && this.time >= dur + TUNING.round.closingSeconds) this.endRound();
+    if (this.roundT0 === null) return; // the clock waits for every player to load: the arrival lasts
+    const rt = this.roundTime;
+    if (this.phase === 'arrival' && (rt >= TUNING.round.arrivalSeconds || this.pendingPlay)) this.startPlay();
+    if ((this.phase === 'play' || this.phase === 'escape') && rt >= dur) this.beginClosing();
+    if (this.phase === 'closing' && rt >= dur + TUNING.round.closingSeconds) this.endRound();
   }
 
-  /** The arrival is over (its timer, or the finale's key was taken): the monster wakes, shots start counting. */
+  /** The arrival is over (its timer, or the finale's key was taken): the monster wakes, shots start counting. Not while
+   *  the clock waits for a player still loading (it starts with the clock). */
   private startPlay(): void {
     if (this.phase !== 'arrival') return;
+    if (this.roundT0 === null) { this.pendingPlay = true; return; }
+    this.pendingPlay = false;
     this.setPhase(this.objective.state.exit.open ? 'escape' : 'play');
     this.playStartT = this.time;
+    // the monster wakes: a diegetic cue (the elevator starts, a door slams), not a text
+    if (!this.flags.directorDisabled && !this.flags.monsterDisabled && !this.monsterPlayer) this.director.onPlayStart(this.dirWorld);
   }
 
   private beginClosing(): void {
@@ -613,7 +666,8 @@ export class SimCore {
       p.yawRate = Math.abs(rate1) > Math.abs(rateW) ? rate1 : rateW;
       if (p.posHist.length) { p.posHist[p.posHistI] = { t: this.time, pos: copy(p.pos) }; p.posHistI = (p.posHistI + 1) % p.posHist.length; }
       if (p.life === 'alive') {
-        p.aliveT += dt;
+        // the debrief's time alive counts from the round clock (not while it waits for everyone to load)
+        if (this.roundT0 !== null) p.aliveT += dt;
         // speed = distance travelled over the last speedWindowS (robust to bursty or sparse intents)
         p.moveHist[p.moveHistI] = p.tickMoved;
         p.moveHistI = (p.moveHistI + 1) % p.moveHist.length;
@@ -652,7 +706,7 @@ export class SimCore {
         // breathing while hidden (holding breath = inaudible)
         if (p.hiddenIn && !p.holdBreath) {
           p.breathT += dt;
-          if (p.breathT >= RULES.breathIntervalS) { p.breathT = 0; this.noise('breath', this.hideNoisePos(p), p.id, TUNING.noise.breath); }
+          if (p.breathT >= RULES.breathIntervalS) { p.breathT = 0; this.noise('breath', this.hideNoisePos(p), p.id, TUNING.noise.breath * RULES.hiddenBreathFactor); }
         } else if (p.hiddenIn && p.holdBreath && TUNING.noise.holdBreathFactor > 0) {
           p.breathT += dt;
           if (p.breathT >= RULES.breathIntervalS) { p.breathT = 0; this.noise('breath', this.hideNoisePos(p), p.id, TUNING.noise.breath * TUNING.noise.holdBreathFactor); }
@@ -682,6 +736,10 @@ export class SimCore {
       p.flashBattery = Math.max(0, p.flashBattery - dt / (E.flashBatterySeconds * gearMult(p, 'equipment.flashBatterySeconds')));
       if (p.flashBattery <= 0) p.flashlight = false;
     }
+    // DECISIONS 20: one warning when the flashlight starts to flicker (the client shows a toast); re-armed above it
+    if (p.flashBattery < E.flashFlickerBelow) {
+      if (!p.lowBatteryWarned) { p.lowBatteryWarned = true; this.emit({ e: 'scare', kind: BATTERY_LOW, params: { target: p.id, item: 'flashlight', level: round3(p.flashBattery) } }, p.id); }
+    } else p.lowBatteryWarned = false;
     p.camBattery = Math.max(0, p.camBattery - (p.camcorder ? dt : dt * E.camIdleDrainFactor) / (E.camBatterySeconds * gearMult(p, 'equipment.camBatterySeconds')));
     if (p.camBattery <= 0) p.camcorder = false;
   }
@@ -816,6 +874,7 @@ export class SimCore {
     }
     d.open = open;
     d.by = by;
+    d.changedAt = this.time;
     this.collision.setDoorOpen(d.def.id, open);
     this.nav.setDoorState(d.def.id, open, d.locked);
     this.emit({ e: 'door', door: this.doorMsg(d) });
@@ -925,6 +984,7 @@ export class SimCore {
   private openExit(): void {
     const ex = this.objective.state.exit;
     ex.open = true;
+    this.powerUp();
     const d = this.doorById.get(this.layout.exit.doorId);
     if (d) {
       d.locked = false;
@@ -932,6 +992,20 @@ export class SimCore {
       if (!this.setDoor(d, true, 'world')) this.emit({ e: 'door', door: this.doorMsg(d) });
     }
     if (this.phase === 'play') this.setPhase('escape');
+  }
+
+  /** The exit's target works (the generator starts, the panel has power): a scare 'exit_powered' for the clients (the
+   *  start: rumble, lights) and the dead lights nearest the target come on (objectives.json power: within lightRadiusM,
+   *  at most maxLights, flickering flickerS first). */
+  private powerUp(): void {
+    const ex = this.objective.state.exit;
+    const at = this.exitTargetPos();
+    const W = OBJECTIVES.power;
+    const panelKind = OBJECTIVE_PANEL_KIND(ex.kind);
+    this.emit({ e: 'scare', kind: EXIT_POWERED, id: ex.targetId, pos: copy(at), params: { panel: panelKind } });
+    const dead = this.lights.filter((l) => !l.working && dist2(l.def.pos, at) <= W.lightRadiusM)
+      .sort((a, b) => dist2(a.def.pos, at) - dist2(b.def.pos, at) || (a.def.id < b.def.id ? -1 : 1)).slice(0, W.maxLights);
+    for (const l of dead) { l.working = true; this.setLight(l, 'flicker', W.flickerS, 'on'); }
   }
 
   private useExit(p: PlayerState): void {
@@ -958,6 +1032,8 @@ export class SimCore {
     if (!this.inRange(p, h.def.exit) && !this.inRange(p, h.def.eye)) return;
     h.occupant = p.id;
     p.hiddenIn = h.def.id;
+    p.flashBeforeHide = p.flashlight;
+    p.flashlight = false;
     p.pos = withY(h.def.eye, 0);
     this.stopMotion(p);
     p.breathT = 0;
@@ -971,6 +1047,8 @@ export class SimCore {
     const h = p.hiddenIn ? this.hideById.get(p.hiddenIn) : undefined;
     p.hiddenIn = null;
     p.holdBreath = false;
+    p.flashlight = p.flashBeforeHide && p.flashBattery > 0 && p.life === 'alive';
+    p.flashBeforeHide = false;
     if (!h) return;
     h.occupant = null;
     let out = withY(h.def.exit, 0);
@@ -1080,10 +1158,13 @@ export class SimCore {
     const moved = dist2(m.pos, pos);
     const yaw = Number.isFinite(intent.yaw) ? intent.yaw : m.yaw;
     const pitch = Number.isFinite(intent.pitch) ? clamp(intent.pitch, -P.pitchLimitDeg * Math.PI / 180, P.pitchLimitDeg * Math.PI / 180) : 0;
+    this.hunterPitch = pitch;
     m.setControlled(pos, yaw, pitch, moved > RULES.moveMinSpeed * this.dt, intent.gait === 'run', this.hunterLunging());
     if (this.pendingHunterCorrect) { this.pendingHunterCorrect = false; this.correctHunter(m); }
   }
   private pendingHunterCorrect = false;
+  /** The monster player's look pitch (its last accepted intent): the grab prefers the survivor nearest the crosshair. */
+  private hunterPitch = 0;
 
   /** A grab that downs the last survivor ends the round inside the ability: the end waits until the ability's own
    *  event is out, so nothing follows roundEnd (the wave-1 invariant). */
@@ -1134,12 +1215,15 @@ export class SimCore {
     }
   }
 
-  /** A human hunter's grab: the nearest alive, unhidden survivor within tuning.catch.rangeM with line of sight. */
+  /** A human hunter's grab: among the alive, unhidden survivors within tuning.catch.rangeM with line of sight, the one
+   *  nearest the crosshair (the angle between the hunter's look, intent yaw + pitch, and the survivor's chest; equal
+   *  angles: the nearer one). Two survivors side by side: the one aimed at is grabbed (wave 3 playtest). */
   private hunterGrab(m: MonsterBrain): PlayerId | null {
     const c = monsterConfig(m.kind);
     if (c.behaviour.catchOnlyUnseen && m.frozen()) return null;
     const eye = withY(m.pos, c.height * DIRECTOR.ai.eyeHeightFrac);
-    let best: PlayerState | null = null, bd = Infinity;
+    const look = forward(m.yaw, this.hunterPitch);
+    let best: PlayerState | null = null, bd = Infinity, ba = Infinity;
     for (const p of this.survivorList()) {
       if (p.life !== 'alive' || p.hiddenIn || p.graceT > 0) continue;
       // lag compensation: where the survivor stood up to hunt.json grab.rewindS ago counts too (the hunter's screen
@@ -1149,9 +1233,11 @@ export class SimCore {
       for (const h of p.posHist) if (this.time - h.t <= HUNT.abilities.grab.rewindS + 1e-9) back.push(h.pos);
       for (const q of back) {
         const d = dist2(q, m.pos);
-        if (d > TUNING.catch.rangeM || d >= bd) continue;
+        if (d > TUNING.catch.rangeM) continue;
+        const a = angleBetween(look, sub(withY(q, q.y + chestY), eye));
+        if (a > ba + 1e-9 || (Math.abs(a - ba) <= 1e-9 && d >= bd)) continue;
         if (!this.collision.lineOfSight(eye, withY(q, q.y + chestY)) && !this.collision.lineOfSight(eye, withY(q, q.y + eyeY))) continue;
-        best = p; bd = d;
+        best = p; bd = d; ba = a;
       }
     }
     if (!best) return null;
@@ -1252,7 +1338,7 @@ export class SimCore {
   }
 
   private makeAIWorld(): AIWorld {
-    const base: Omit<AIWorld, 'time' | 'phase' | 'closing' | 'relentless' | 'solo' | 'huntMode' | 'playTime'> = {
+    const base: Omit<AIWorld, 'time' | 'phase' | 'closing' | 'relentless' | 'solo' | 'huntMode' | 'playTime' | 'peaks'> = {
       layout: this.layout,
       collision: this.collision,
       nav: this.nav,
@@ -1260,6 +1346,7 @@ export class SimCore {
       survivors: () => this.survivorViews(),
       doors: () => this.doors,
       hideSpots: () => this.hides,
+      lights: () => this.lights,
       hint: () => (this.flags.directorDisabled || this.flags.monsterNoBias ? null : this.director.hint()),
       roomBias: () => {
         const o = this.objective;
@@ -1298,12 +1385,15 @@ export class SimCore {
       footprint: (by, pos, yaw, side) => {
         this.emit({ e: 'scare', kind: 'wet_print', id: by, pos: withY(pos, 0), params: { yaw: round3(yaw), side } });
       },
+      flickerFlashlight: (pid, seconds) => { const p = this.players.get(pid); if (p) p.flickerUntil = Math.max(p.flickerUntil, this.time + seconds); },
+      cue: (ev, to) => this.emit({ e: 'scare', ...stripUndefined({ kind: ev.kind, id: ev.id, pos: ev.pos ? copy(ev.pos) : undefined, params: ev.params ? { ...ev.params } : undefined }) } as GameEvent, to),
     };
     return this.live(base as AIWorld, {
       time: () => this.time, phase: () => this.phase, closing: () => this.phase === 'closing', solo: () => this.solo,
       relentless: () => this.phase === 'closing' || this.finaleRelentless,
       huntMode: () => !!this.monsterPlayer,
       playTime: () => Math.max(0, this.time - this.playStartT),
+      peaks: () => this.director.peaks,
     });
   }
 
@@ -1321,6 +1411,15 @@ export class SimCore {
       setDoor: (id, open) => { const d = this.doorById.get(id); return !!d && !d.locked && this.setDoor(d, open, null); },
       scare: (ev, to) => this.emit({ e: 'scare', ...stripUndefined(ev) } as GameEvent, to),
       shotWindow: (s: number) => { this.objective.activeUntil = Math.max(this.objective.activeUntil, this.time + s); },
+      callMonster: (pos) => {
+        if (this.flags.monsterDisabled || this.flags.monsterNoBias) return false;
+        const order = this.monsters.slice().sort((a, b) => dist2(a.pos, pos) - dist2(b.pos, pos) || (a.id < b.id ? -1 : 1));
+        return order.some((m) => !m.controlledBy && !!m.call?.(this.aiWorld, pos));
+      },
+      stageSighting: (victim) => {
+        if (this.flags.monsterDisabled || this.flags.monsterNoBias) return false;
+        return this.monsters.some((m) => !m.controlledBy && !!m.stage?.(this.aiWorld, victim));
+      },
     };
     return this.live(base as DirectorWorld, {
       time: () => this.time, playTime: () => Math.max(0, this.time - this.playStartT), phase: () => this.phase, solo: () => this.solo,
@@ -1358,7 +1457,8 @@ export class SimCore {
     const body = this.hunterBody();
     if (!body) return false;
     if (dist2(n.pos, body.pos) <= F.alwaysWithinM) return true;
-    return propagate(n, body.pos, body.hearingMult(this.aiWorld), { collision: this.collision, nav: this.nav, doors: this.doors }).heard;
+    // DECISIONS 21: the monster player hears a little better than the AI body (hunterHearingMult: walking ~8 m)
+    return propagate(n, body.pos, body.hearingMult(this.aiWorld) * (F.hunterHearingMult ?? 1), { collision: this.collision, nav: this.nav, doors: this.doors }).heard;
   }
 
   private updateMonsters(dt: number): void {
@@ -1505,7 +1605,8 @@ export class SimCore {
       case 'monster':
         return this.monsters.some((m) => { const hit = camViewAny(pose, this.monsterPoints(m), this.collision); return hit.inView && hit.dist <= (o.distM ?? CAMCORDER.rangeM); });
       case 'monster_moving':
-        return this.monsters.some((m) => this.monsterSpeedOf(m.id) >= OBJECTIVES.shotEval.movingMinSpeed && camViewAny(pose, this.monsterPoints(m), this.collision).inView);
+        // moving: within shotEval.movingGraceS of its last movement (a Mannequin moves in steps with short pauses)
+        return this.monsters.some((m) => this.time - (this.monsterMovedAt.get(m.id) ?? -Infinity) <= OBJECTIVES.shotEval.movingGraceS + 1e-9 && camViewAny(pose, this.monsterPoints(m), this.collision).inView);
       case 'room':
         return this.monsters.some((m) => this.nav.zoneAt(m.pos)?.room === t.room && camViewAny(pose, this.monsterPoints(m), this.collision).inView);
       case 'elevator':
@@ -1609,6 +1710,7 @@ function newPlayer(id: PlayerId, name: string, slot: number, pos: Vec3, yaw: num
     moveBudget: P.speedRun * TUNING.net.speedTolerance * RULES.moveBudgetStartS, speed: 0, moving: false, lastIntentT: 0, intentSeq: -Infinity,
     reviveProgress: 0, reviveNeeded: 0, bleedout: 1, downs: 0, sinceHit: Infinity, graceT: 0, lastHitAt: {}, pingAt: -Infinity,
     draggedBy: null, lit: false, connected: true, stats: emptyStats(), aliveT: 0, gear: {}, flickerUntil: -Infinity,
+    flashBeforeHide: false, lowBatteryWarned: false, loaded: false,
   };
 }
 
@@ -1641,3 +1743,8 @@ const HUNT_PHANTOM_BELL_Y = OBJECTIVES.shotEval.targetMinY.bell;
 /** Shot finders the director (bell_ring / elevator_move scares) and the hunter's bell use mid-round. */
 const WARM_TARGETS = ['bell', 'elevator'] as const;
 const NO_NOISE: readonly HeardNoise[] = [];
+/** Scare kind of the exit target starting (the generator, the panel): director.json scares.kinds lists it with weight 0. */
+export const EXIT_POWERED = 'exit_powered';
+const OBJECTIVE_PANEL_KIND = (kind: string): string => EXIT_CFG[kind]?.panelKind ?? '';
+/** Scare kind of the one-time low flashlight warning (director.json scares.kinds lists it with weight 0). */
+export const BATTERY_LOW = 'battery_low';

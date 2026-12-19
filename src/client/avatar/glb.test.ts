@@ -9,7 +9,7 @@ interface Report {
   maxWeightErr: number; headTopY: number; headAxisY: number; restMinY: number; restMaxY: number; mats: string[];
 }
 interface RuleModule {
-  check(doc: unknown, cfg: unknown): { checked: number; violations: string[]; reports: Report[] };
+  check(doc: unknown, cfg: unknown): { checked: number; violations: string[]; reports: Report[]; heads: Array<{ node: string; tris: number; uv: boolean; tangent: boolean; badTangents: number; mats: Array<{ name: string; color: number[] | null; normal: number[] | null }> }> };
   configs(): unknown;
   selftest(): Promise<{ checked: number; violations: string[] }>;
 }
@@ -25,6 +25,7 @@ describe('characters.glb read back with gltf-transform', () => {
         `maxWeightErr=${x.maxWeightErr.toExponential(2)} headTopY=${x.headTopY.toFixed(4)} headAxisY=${x.headAxisY.toFixed(4)} ` +
         `restY=[${x.restMinY.toFixed(4)}, ${x.restMaxY.toFixed(4)}] meshes=${x.meshes.join(',')} mats=${x.mats.join(',')}`);
     }
+    for (const h of r.heads) console.log(`[glb] head ${h.node} tris=${h.tris} uv=${h.uv} tangent=${h.tangent} badTangents=${h.badTangents} maps=${h.mats.map((m) => `${m.name}:${m.color?.join('x') ?? '-'}/${m.normal?.join('x') ?? '-'}`).join(' ')}`);
     console.log(`[glb] checked=${r.checked} violations=${r.violations.length}`);
     expect(r.checked).toBeGreaterThan(60);
     expect(r.violations).toEqual([]);
@@ -44,5 +45,10 @@ describe('characters.glb read back with gltf-transform', () => {
     expect(r.violations.some((v) => v.startsWith('CHR_pool_lady: skeleton height'))).toBe(true);
     expect(r.violations.some((v) => v.includes('no ANCHOR_fp_hand_L child'))).toBe(true);
     expect(r.violations.some((v) => v.includes('pool_lady.model') && v.includes('no such node'))).toBe(true);
+    // wave 4 plants: the realistic heads
+    expect(r.violations.some((v) => v.startsWith('CHR_clerk_face_normal: skin material') && v.includes('normal map'))).toBe(true);
+    expect(r.violations.some((v) => v.startsWith('CHR_survivor_face_normal: a primitive without TEXCOORD_0'))).toBe(true);
+    expect(r.violations.some((v) => v.startsWith('CHR_clerk_face_wrong: no eyeball material'))).toBe(true);
+    expect(r.violations.some((v) => v.startsWith('CHR_clerk_face_normal:') && v.includes('tangents not finite'))).toBe(true);
   });
 });

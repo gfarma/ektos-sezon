@@ -125,7 +125,13 @@
     "portrait_eyes": "creak",
     "made_bed": "",
     "light_flicker": "",
-    "light_die": "light_die"
+    "light_die": "light_die",
+    "exit_powered": "breaker"
+  },
+  "echoStep": {
+    "_doc": "The Guest in 214's imitation (scare kind, to the imitated player): a footstep of params.gait at pos on that floor's surface sound, at volume x the gait's step volume.",
+    "kind": "echo_step",
+    "volume": 0.9
   },
   "scareFlicker": {
     "kinds": [
@@ -237,12 +243,21 @@
     "flashS": 0.5,
     "maxTravelM": 1.2,
     "proximity": 0.3,
-    "lightOffset": [
-      0,
-      -0.15,
-      1.5
-    ],
-    "_doc": "snap -> hold (head fills the view, lit from just under the eye by the held flashlight, proximity glitch held at proximity) -> fall to the downed view. flashS = post catch static burst."
+    "cleanS": 0.2,
+    "faceBelowEyeM": 0.05,
+    "lightGear": 0.5,
+    "framing": {
+      "_doc": "Where the camera frames the face (catchcam.ts faceViewDir / frameFace / catchLightPos). It stands faceDistM out along the head's own forward (the drawn head when the catch arrives, held for the catch), looking back at the face, upright (roll 0): that forward's tilt is held within [-elevDownDeg, elevUpDeg] (a head bent over the victim is seen from under it, never from above its crown); a head pointing almost straight up or down (its forward's level part under minLevel) is framed along the body's facing. It needs padM of free room behind it (collision lineOfSight: walls, doors, props, the floor and the ceiling); blocked, it turns around the face by turnsDeg in order, then comes closer along the way straight out (minDistM at least); never under minY (the Lady's head hangs face-down under her hair: from elevDownDeg under it the hair fills the view; from straight under it, her arms and the hair's ends, no face). The flashlight lights the face from light.distM away, light.sideDeg to the framed camera's right and light.downDeg under the face's level (from below and to the side, as a victim holds it; under the camera's own axis, 35 degrees up at a bent head, it shone up past the reaching arms and their shadow fell over the face), aimed at it; where something solid stands between it swings toward the camera's axis (half the angles, then from straight behind the camera), then comes closer (pullIn x distM): the distance sets how bright the face is; on and steady for the catch, its intensity x lightGear x light.level, dimmed by (distance / distM)^2 where it came closer (the same light on the face; render's only steady dimmer is the battery, so the battery stands in: 1 - batteryDim x drain^2, 0.45 at most dimmed). On the face: tuning equipment.flashlight.intensity x lightGear x level / distM^2 (34 x 0.5 x 0.5 / 2.25 = 3.8, as the well-lit wave-4 test catches; 7.6 still washed the pale faces out, at 0.41 m they were white). The monster that caught you is held still (its drawn pose) through the snap and the hold: the grab goes on turning its head after the victim and turned the face away from the camera. Wave 4 review: framed on the line from the victim's eye, real catches (contact range, mid-lunge, the body bent over) showed the inside of the head, a face upside down or rolled at the frame's edge, lit from the floor.",
+      "elevDownDeg": 35,
+      "elevUpDeg": 10,
+      "minLevel": 0.3,
+      "turnsDeg": [0, 30, -30, 60, -60, 90, -90],
+      "padM": 0.12,
+      "minDistM": 0.15,
+      "minY": 0.3,
+      "light": { "distM": 1.5, "sideDeg": 30, "downDeg": 18, "pullIn": [1, 0.85, 0.7, 0.55, 0.4], "level": 0.5 }
+    },
+    "_doc": "snap -> hold (the face fills the view: framed from in front of it, catchCam.framing, faceBelowEyeM under the drawn body's eyes; the snap travels there over snapS when the camera starts in front of the face within maxTravelM along a free line, else it cuts; a monster seen only through the camcorder (monsters.json visibleTo) is caught in the camcorder view) -> fall to the downed view. The first cleanS of the hold is the clean look (wave 4: 150-250 ms, held still, no static, no proximity glitch, the sting plays); then the static burst (render flash 'catch', flashS), the shake, and the sound cut (audio duck to duck over duckS), the proximity glitch held at proximity."
   },
   "spectator": {
     "distM": 2.1,
@@ -293,16 +308,19 @@
     "swayMax": 0.025,
     "swayLerp": 9,
     "bobFactor": 0.6,
-    "ambient": 0.02,
-    "_ambientDoc": "self-light = the textured albedo x ambient (viewmodel.ts patchLift): the hands and tools stay faintly readable in total darkness (no extra light may be added mid-round)",
+    "ambient": 0.004,
+    "ambientUnder": 0.35,
+    "light": 1,
+    "_lightDoc": "the scene's own lights (fixtures, ambient fill) reach the hands and tools at this fraction (viewmodel.ts patchLift, after lights_fragment_end). Wave 4: 0.4 (with the old floor term) left the arm a near-black cut-out over a lit floor (review: forearm 9.9, hand 4.2 luma by a 114 floor; 1: 18.8 / 12.9); with the floor term at ambient 0.004, 1 keeps the hand in a dark room at p90 14 vs the room's 9 (0.4: 5.7). The flashlight bounce is not scaled.",
+    "_ambientDoc": "self-light floor = the textured albedo x ambient x (ambientUnder on faces turned down .. 1 on faces turned up) (viewmodel.ts patchLift): the hands and tools stay just readable in total darkness, with form (no extra light may be added mid-round). Wave 4: 0.02 lifted a pale forearm to ~30 sRGB luma in a black room (measured lobby, flashlight off: hand p90 40 vs room p90 8, 28 of it this floor): a flat pale cut-out. The flashlight's bounce (viewmodel.bounce) keeps them readable in the beam.",
     "camcorderShowAbove": 0.02,
     "raiseEasePow": 3,
     "_raiseDoc": "The camcorder's path from the hip to the eye follows 1 - (1 - t)^raiseEasePow over raiseS (ease-out: it leaves the hip fast and settles at the eye). The view switches to the camcorder once that eased pose passes camcorderViewAt: before, the camcorder is seen coming up.",
     "camcorderViewAt": 0.9,
     "bounce": {
       "_doc": "The beam's light thrown back onto the hands and tools by what it hits (no light may be added mid-round: a shader term on their own textured albedo, viewmodel.ts patchLift). bounce = max x min(1, (refM / d)^2) x the beam's level now (flicker, battery, gear: light intensity / tuning equipment.flashlight.intensity), d = distance along the view ray to the first surface (rayM at most), eased by lerpPerS. It shines from the lit spot d ahead (never nearer than srcMinM, apparent metres: the tools are drawn scaled toward the eye) as a soft diffuse light: (n.l + wrap) / (1 + wrap), so faces toward the spot brighten and faces toward the eye stay in shade.",
-      "refM": 0.6,
-      "max": 0.35,
+      "refM": 0.9,
+      "max": 0.6,
       "rayM": 8,
       "lerpPerS": 10,
       "srcMinM": 0.75,
@@ -317,12 +335,7 @@
     "cooldownS": 0.2
   },
   "proximity": {
-    "nearM": 1.5,
-    "farM": 14,
-    "exponent": 1.6,
-    "noLosFactor": 0.4,
-    "riseLerp": 6,
-    "fallLerp": 1.5,
+    "_doc": "The monster-proximity distortion: the client hands render the monster that matters (distance to its head, seen or not: in line of sight AND drawn in this view, the Lady only through the camcorder) every frame (PostChain.setThreat); the curve, the easing and the no-radar-through-walls cap are render.json post.proximity.threat (wave 4).",
     "disguisedQuietAi": [
       "dormant",
       "patrol",
@@ -441,6 +454,39 @@
     "jumpM": 1.5,
     "moveSounds": { "mannequins": "mannequin_scrape" },
     "nearSounds": { "pool_lady": { "id": "lady_whisper", "distM": 3, "intervalS": [6, 10] } },
-    "spot": { "_doc": "The sting when a monster starts chasing YOU (monsters.json sounds.spot, survivors only, while alive): played when a body's ai turns to one of ais with targetId = the local player, then not again for cooldownS (a chase that drops and resumes does not sting twice).", "ais": ["chase"], "cooldownS": 12, "volume": 0.9 }
+    "spot": { "_doc": "The sting when a monster has SPOTTED you (DECISIONS 17: it warns before it catches; monsters.json sounds.spot, survivors only, while alive): played when a body's ai turns to one of ais with targetId = the local player, or when the Sim sends a scare of one of scareKinds naming the local player (params.target, else id) - whichever comes first - then not again for cooldownS (a chase that drops and resumes does not sting twice). With it: the heartbeat (danger.heartbeat) and the vignette pulse (danger.vignette).", "ais": ["stalk", "chase"], "scareKinds": ["spotted"], "cooldownS": 12, "volume": 0.9 }
+  },
+  "danger": {
+    "_doc": "What comes with the spot sting (monsterCues.spot): stingFallback when the monster has no sounds.spot of its own; the heartbeat: the ambience's own (audio.json ambience.heartbeat: one heart, its rules - the hush silences all but it), its tension held at heartbeat.tension or more for holdS (0.95: about 123 bpm); a client heartbeat on top of it beat doubled and out of step (wave 4 review). Without an ambience, our own: `beats` beats, the first at bpm[0] speeding to bpm[1], volume from volume[0] to volume[1] (sfx bus, no position); the view's edges darken for vignette.seconds at vignette.strength (render PostChain pulse when the render module offers one, else its downed look held for vignette.downedFallbackS: it eases in and out on its own).",
+    "stingFallback": "clerk_spot",
+    "heartbeat": { "tension": 0.95, "holdS": 3.5, "id": "heartbeat", "beats": 6, "bpm": [92, 128], "volume": [0.95, 0.6] },
+    "vignette": { "seconds": 0.9, "strength": 0.8, "downedFallbackS": 0.22 }
+  },
+  "help": {
+    "_doc": "First-round help, WHEN (client/help.ts; the UI draws the card and the lines, persist remembers them per profile). holdS: how long a situation must last before its line shows (hide: chased by a monster - ai in chasedAis, target you - within hideNearM metres walk-free distance of a hide spot's exit; flashlight: the view is dark - no working fixture within darkFixtureFrac of its range with line of sight, checked darkCheckHz times a second - and the flashlight is off; camcorder: the round asks for a shot and shots count). gapS: at least this long between two lines (the chase line does not wait). battery_low: shown each round the battery gets low (the Sim's scare of a kind in batteryLowKinds for this player, else flashBattery <= batteryLowBelow), not stored.",
+    "holdS": { "hide": 0.25, "flashlight": 2.0, "camcorder": 3.0 },
+    "gapS": 6,
+    "darkCheckHz": 2,
+    "darkFixtureFrac": 0.6,
+    "hideNearM": 3.5,
+    "chasedAis": ["stalk", "chase"],
+    "batteryLowBelow": 0.2,
+    "batteryLowKinds": ["battery_low"]
+  },
+  "escape": {
+    "_doc": "DECISIONS 23, the escape payoff: on your own 'escaped' event the camera leaves through the exit to the outside the level builds behind it (LevelView.outside(): door, porch, the steps' edge, then extraM over the terrace at its height + riseM; without it layout.exit.outside and extraM beyond): over seconds, eased in and out, turning to the way out over the first turnFrac of it and tilting up to pitchDeg (sky and sea ahead, the hotel behind); then the spectator view (co-op) or the debrief (solo: tuning round.endScreenDelayS is longer).",
+    "seconds": 2.6,
+    "extraM": 4.5,
+    "riseM": 0.25,
+    "pitchDeg": 6,
+    "turnFrac": 0.45
+  },
+  "roundClock": {
+    "_doc": "The HUD clock (roundclock.ts): a round that ends in its closing phase with the snapshot clock at timeUpS or less ran out of time (the red 'the hotel is closing' face, 0:00:00); ended with more left (a catch, an escape, everyone down in the last seconds) it keeps its reason and the time that was left.",
+    "timeUpS": 0.25
+  },
+  "clickToPlay": {
+    "_doc": "A round that comes up without the pointer lock (the browser only grants it from a click; a menu start loses the click during the load) shows the UI's 'click to play', never the pause menu; solo holds the Sim meanwhile. If the browser refuses the lock even from that click (pointerlockerror), the round runs without it: freeLook turns raw mouse movement into look (sensitivity x freeLookScale), Esc opens the pause menu.",
+    "freeLookScale": 1
   }
 }

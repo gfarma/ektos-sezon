@@ -155,7 +155,10 @@ describe('session with the real Sim through the default lazy loader (real level)
     const seconds = 3;
     for (let f = 1; f <= seconds * TUNING.net.intentHz; f++) {
       all.forEach((s, i) => {
-        const me = snaps[i][snaps[i].length - 1]?.players.find((p) => p.id === s.localId);
+        // every page's game sends intents (the round waits for each one's first, DECISIONS 22); the hunter's body is
+        // the monster it controls
+        const last = snaps[i][snaps[i].length - 1];
+        const me = last?.players.find((p) => p.id === s.localId) ?? last?.monsters.find((m) => m.controlledBy === s.localId);
         if (me) s.sendIntent({ seq: f, pos: me.pos, yaw: 0, pitch: 0, stance: 'stand', gait: 'idle', flashlight: true, camcorder: false, holdBreath: false });
       });
       await vi.advanceTimersByTimeAsync(1000 / TUNING.net.intentHz);

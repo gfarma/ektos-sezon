@@ -14,8 +14,8 @@ import type {
   RoundResult, Snapshot, Vec3,
 } from '../sim/types';
 import {
-  AI_STATES, FLOORS, GAITS, ITEM_KINDS, LIVES, MONSTER_KINDS, NET, NET_ERROR_CODES, PHASES, PING_KINDS, POSES, REEL_OPT, REEL_REV,
-  ROLES, STANCES,
+  AI_STATES, FLOORS, GAITS, ITEM_KINDS, LIVES, MONSTER_KINDS, NET, NET_ERROR_CODES, PHASES, PING_KINDS, PLAYER_ID, POSES, REEL_OPT,
+  REEL_REV, ROLES, STANCES,
   type ClientMsg, type HostMsg, type NetErrorCode, type Profile,
 } from './protocol';
 
@@ -395,7 +395,8 @@ export function encodeHost(m: HostMsg): string {
     case 'ev': return JSON.stringify({ t: 'e', k: m.k, e: m.events.map(encEvent) });
     case 'snap': return JSON.stringify(encSnapshot(m.n, m.k, m.snap));
     case 'pong': return JSON.stringify(['po', m.c, Math.round(m.s * 1e4) / 1e4, m.k, m.l ? 1 : 0]);
-    case 'reject': return JSON.stringify({ t: 'x', c: m.code });
+    case 'reject': return JSON.stringify(m.detail === undefined ? { t: 'x', c: m.code } : { t: 'x', c: m.code, d: m.detail });
+    case 'hold': return JSON.stringify({ t: 'o', k: m.k, w: m.waiting, l: Math.round(m.leftS * 1000) / 1000, s: Math.round(m.s * 1e4) / 1e4 });
     case 'bye': return '{"t":"b"}';
   }
 }
@@ -421,7 +422,15 @@ export function decodeHost(s: string): HostMsg | null {
       case 'w': return { t: 'welcome', yourId: str(o.id), lobby: decLobby(o.l), version: str(o.v), inRound: o.ir === 1, k: int(o.k) };
       case 'l': return { t: 'lobby', lobby: decLobby(o.l), inRound: o.ir === 1 };
       case 'e': return { t: 'ev', k: int(o.k), events: arr(o.e).map(decEvent) };
-      case 'x': return { t: 'reject', code: NET_ERROR_CODES.includes(o.c as NetErrorCode) ? (o.c as NetErrorCode) : fail() };
+      case 'x': {
+        const code = NET_ERROR_CODES.includes(o.c as NetErrorCode) ? (o.c as NetErrorCode) : fail();
+        return o.d === undefined ? { t: 'reject', code } : { t: 'reject', code, detail: str(o.d) };
+      }
+      case 'o': {
+        const leftS = num(o.l), s = num(o.s);
+        if (leftS < 0) fail();
+        return { t: 'hold', k: int(o.k), waiting: arr(o.w).map((v) => { const id = str(v); return PLAYER_ID.test(id) ? id : fail(); }), leftS, s };
+      }
       case 'b': return { t: 'bye' };
       default: return null;
     }

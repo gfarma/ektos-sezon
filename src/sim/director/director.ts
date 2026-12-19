@@ -41,6 +41,10 @@ export interface DirectorWorld {
   setDoor(id: EntityId, open: boolean): boolean;
   scare(ev: { kind: string; id?: EntityId; pos?: Vec3; params?: Record<string, number | string> }, to: 'all' | PlayerId): void;
   shotWindow(seconds: number): void;
+  /** A peak's strike: send a monster body that hunts nobody to this place (its patrol goal). false = none could go. */
+  callMonster(pos: Vec3): boolean;
+  /** A peak's strike: a staged sighting for this survivor (director.json peaks.sighting). false = none could be staged. */
+  stageSighting(victim: PlayerId): boolean;
 }
 
 interface ScarePick { id?: EntityId; pos?: Vec3; victim: PlayerId }
@@ -57,7 +61,13 @@ export class Director {
   private acc = 0;
   private kick = 0;
   private lastThreatT: number | null = null; // set at the first play tick
-  private nextScareAt: number;
+  private nextScareAt = 0;
+  /** Seconds of play of the first beat (director.json scares.firstAfterS, rolled), and when it came. */
+  readonly firstBeatS: number;
+  firstBeatAt: number | null = null;
+  private recentKinds: string[] = [];
+  private pendingStrike = false;
+  readonly strikes: Record<string, number> = {};
   private cooldown: Record<string, number> = {};
   readonly counts: Record<string, number> = {};
   jumpCount = 0;
@@ -81,7 +91,8 @@ export class Director {
     this.rng = opts.rng;
     this.solo = opts.solo;
     this.phaseDur = this.rollPhase('build_up');
-    this.nextScareAt = D.scares.firstAfterS;
+    const f = D.scares.firstAfterS as Range;
+    this.firstBeatS = this.rng.float(f[0], f[1]);
   }
 
   private rollPhase(p: DirectorPhase): number {
@@ -93,7 +104,13 @@ export class Director {
 
   private peakReached = false;
 
-  private enter(p: DirectorPhase): void { this.phase = p; this.phaseT = 0; this.phaseDur = this.rollPhase(p); this.peakReached = false; }
+  /** Peaks entered so far (the Mannequins wake one more body per peak in solo). */
+  peaks = 0;
+
+  private enter(p: DirectorPhase): void {
+    this.phase = p; this.phaseT = 0; this.phaseDur = this.rollPhase(p); this.peakReached = false;
+    if (p === 'peak') { this.peaks++; this.pendingStrike = true; }
+  }
 
   hint(): MonsterHint | null { return this.hintV; }
 
@@ -116,6 +133,7 @@ export class Director {
     this.updateTension(w, alive, h);
     this.updatePhase(w);
     this.updateHint(w, alive);
+    if (this.pendingStrike) { this.pendingStrike = false; this.strike(w, alive); }
     this.shotTriggerTick(w, alive);
     this.roomVisitTick(w, alive);
     this.scareTick(w, alive);
@@ -204,6 +222,7 @@ export class Director {
     w.scare({ kind: name, id: shot.target.id ?? undefined, pos: tp, params: { seconds: S.recordableS } }, 'all');
     this.counts[name] = (this.counts[name] ?? 0) + 1;
     this.cooldown[name] = w.time + scare[1].cooldownS;
+    this.noteRecent(name); // a forced trigger counts in the no-repeat window too
     this.log.push({ t: round2(w.time), kind: name, id: shot.target.id ?? undefined, to: 'all', jump: false, fake: false, forced: true });
     if (this.log.length > 60) this.log.shift();
   }
@@ -233,9 +252,65 @@ export class Director {
     this.nextRoomVisitAt = t + this.rng.float(g[0], g[1]);
   }
 
+  /** The monster wakes (the play phase starts): a diegetic cue for everyone (director.json wake), not a text. */
+  onPlayStart(w: DirectorWorld): void {
+    const W = D.wake;
+    for (const kind of W.kinds) {
+      if (kind === 'elevator_move') {
+        const t = findShotTargets('elevator', w).find((q) => q.pos);
+        if (!t) continue;
+        w.scare({ kind, id: t.id ?? undefined, pos: t.pos!, params: { cue: 'wake', fake: 1, seconds: W.seconds } }, 'all');
+        this.log.push({ t: round2(w.time), kind: 'wake:' + kind, to: 'all', jump: false, fake: true, forced: true });
+        return;
+      }
+      const m = w.monsters()[0];
+      if (!m) return;
+      const d = w.doors().filter((o) => o.def.kind !== 'exit' && o.def.kind !== 'elevator').slice()
+        .sort((a, b) => dist2(a.def.pos, m.pos) - dist2(b.def.pos, m.pos) || (a.def.id < b.def.id ? -1 : 1))[0];
+      if (!d) continue;
+      w.scare({ kind, id: d.def.id, pos: d.def.pos, params: { cue: 'wake', fake: 1 } }, 'all');
+      this.log.push({ t: round2(w.time), kind: 'wake:' + kind, id: d.def.id, to: 'all', jump: false, fake: true, forced: true });
+      return;
+    }
+  }
+
+  /** A peak brings real threat: the monster is sent to the most isolated survivor's area, or a staged sighting
+   *  (director.json peaks; a strike that cannot happen falls back to the other kind). */
+  private strike(w: DirectorWorld, alive: readonly DirectorSurvivor[]): void {
+    const P = D.peaks;
+    const pool = alive.filter((s) => !s.hiddenIn);
+    if (!pool.length) return;
+    let victim = pool[0], bestIso = -1;
+    for (const s of pool) {
+      let iso = Infinity;
+      for (const o of alive) if (o.id !== s.id) iso = Math.min(iso, dist2(o.pos, s.pos));
+      if (!Number.isFinite(iso)) iso = 0;
+      if (iso > bestIso) { bestIso = iso; victim = s; }
+    }
+    // solo: its own weights when given (peaks.strikesSolo: a lone player gets more sightings, fewer calls)
+    const weights = ((this.solo ? (P as { strikesSolo?: Record<string, number> }).strikesSolo : undefined) ?? P.strikes) as Record<string, number>;
+    const kinds = Object.keys(weights).sort();
+    const first = this.rng.weighted(kinds, (k) => weights[k]);
+    const order = [first, ...kinds.filter((k) => k !== first)];
+    for (const k of order) {
+      const ok = k === 'sighting' ? w.stageSighting(victim.id) : w.callMonster(victim.pos);
+      if (!ok) continue;
+      this.strikes[k] = (this.strikes[k] ?? 0) + 1;
+      this.log.push({ t: round2(w.time), kind: 'strike:' + k, to: victim.id, jump: false, fake: false, forced: true });
+      if (this.log.length > 60) this.log.shift();
+      return;
+    }
+  }
+
   private scareTick(w: DirectorWorld, alive: readonly DirectorSurvivor[]): void {
     const S = D.scares;
-    if (w.playTime < S.firstAfterS || w.time < this.nextScareAt) return;
+    if (w.time < this.nextScareAt) return;
+    if (this.firstBeatAt === null) {
+      // the first beat: rolled per round, pulled earlier by tension (stress)
+      const f = S.firstAfterS as Range;
+      const at = Math.max(f[0], this.firstBeatS - S.firstStressPull * this.tension * (f[1] - f[0]));
+      if (w.playTime < at) return;
+    }
     const victims = alive.filter((s) => !s.hiddenIn).slice().sort((a, b) => (a.id < b.id ? -1 : 1));
     if (!victims.length) { this.nextScareAt = w.time + 1 / D.tickHz; return; }
     const victim = this.rng.pick(victims);
@@ -243,6 +318,7 @@ export class Director {
     const options: Array<{ name: string; k: ScareKindConfig; pick: ScarePick }> = [];
     for (const [name, k] of scareKinds()) {
       if (k.weight <= 0 || !k.phases.includes(this.phase) || w.time < (this.cooldown[name] ?? -Infinity)) continue;
+      if (this.recentKinds.includes(name)) continue; // no-repeat window (scares.noRepeatLast)
       if (k.jump && (this.jumpCount >= cap || w.time - this.lastJumpAt < S.jumpMinGapS || this.tension > S.jumpMaxTension
         || w.playTime < S.jumpMinPlayS || this.quietS(w) < S.jumpMinQuietS)) continue;
       const finder = FINDERS[k.target];
@@ -275,10 +351,17 @@ export class Director {
     this.cooldown[name] = w.time + k.cooldownS;
     this.counts[name] = (this.counts[name] ?? 0) + 1;
     if (k.jump) { this.jumpCount++; this.lastJumpAt = w.time; }
+    if (this.firstBeatAt === null) this.firstBeatAt = round2(w.playTime);
+    this.noteRecent(name);
     this.kick = Math.min(D.tension.kickMax, this.kick + D.tension.scareKick);
     this.log.push({ t: round2(w.time), kind: name, id: p.id, to, jump: k.jump, fake: k.fake });
     if (this.log.length > 60) this.log.shift();
     return true;
+  }
+
+  private noteRecent(name: string): void {
+    this.recentKinds.push(name);
+    while (this.recentKinds.length > D.scares.noRepeatLast) this.recentKinds.shift();
   }
 
   isUsed(id: string): boolean { return this.used.has(id); }
@@ -289,6 +372,7 @@ export class Director {
       tension: round3(this.tension), phase: this.phase, phaseT: round2(this.phaseT), phaseDur: round2(this.phaseDur),
       kick: round3(this.kick), hint: this.hintV, nextScareAt: round2(this.nextScareAt), lastThreatT: this.lastThreatT === null ? null : round2(this.lastThreatT),
       jumpCount: this.jumpCount, counts: { ...this.counts }, shotTriggers: this.shotTriggers,
+      peaks: this.peaks, strikes: { ...this.strikes }, firstBeatS: round2(this.firstBeatS), firstBeatAt: this.firstBeatAt,
       room: { due: this.roomVisitDue, calls: this.roomCalls, visits: this.roomVisits, nextAt: round2(this.nextRoomVisitAt) },
       recent: this.log.slice(-10),
     };
@@ -340,6 +424,8 @@ const FINDERS: Record<string, Finder> = {
     return { pos: p, victim: v.id };
   },
   player: (_w, _k, v) => ({ pos: { ...v.pos }, victim: v.id }),
+  /** Kinds the Sim sends itself (weight 0): never picked by the director. */
+  none: () => null,
   global: (_w, _k, v) => ({ victim: v.id }),
   portrait: (w, k, v, d) => {
     const c = w.layout.props.filter((p) => p.kind === 'portrait' && inWindow(dist2(p.pos, v.pos), k)

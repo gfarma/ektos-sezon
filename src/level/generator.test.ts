@@ -18,6 +18,8 @@ const FLOOR_LIST = (ENV.LEVEL_FLOORS ? ENV.LEVEL_FLOORS.split(',') : ALL_FLOORS)
 const FLOOR = resolveFloor('lobby');
 const P = FLOOR.def.params;
 const DIRS: ReadonlyArray<readonly [number, number]> = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+/** The light a floor's fixtures give, at most this share of every fixture at its kind's full strength (lightStates). */
+const MAX_LIGHT_SHARE = 0.17;
 
 /** Objective item kinds and counts of a floor (params.fuses.kinds, default fuses). */
 export function objectiveKindsOf(floor: FloorId): Array<{ item: ItemKind; count: number }> {
@@ -45,6 +47,39 @@ function panelDoorOf(L: LevelLayout): LevelLayout['doors'][number] | null {
   const st = { x: L.panel.pos.x + Math.sin(L.panel.yaw) * 0.6, z: L.panel.pos.z + Math.cos(L.panel.yaw) * 0.6 };
   const room = L.cells[Math.floor(st.z / CELL) * L.w + Math.floor(st.x / CELL)].room;
   return room === 'corridor' ? null : doorBetween(L, room, 'corridor');
+}
+
+/** Items that do not lie where a searching player looks: outside floors.json surfaceBand (every item kind). */
+export function itemsOffSurface(L: LevelLayout): string[] {
+  const [lo, hi] = FLOORS.surfaceBand;
+  return L.items.filter((i) => !(i.pos.y >= lo - 1e-6 && i.pos.y <= hi + 1e-6)).map((i) => `${i.id}:${i.kind}@${i.pos.y}`);
+}
+/** Light states of a layout: fixtures that can die (not 'always' kinds), how many are alive / flicker, the emergency
+ *  boxes alive, and zones with fewer alive than their minLit; light / full = the candela the alive fixtures give over
+ *  what every fixture would give at its kind's full strength (the light the floor really gets: a weak old tube counts
+ *  its share). */
+export function lightStates(L: LevelLayout): { n: number; alive: number; flicker: number; em: number; emAlive: number; minLitShort: string[]; light: number; full: number } {
+  const always = new Set(Object.values(FLOORS.fixtures).filter((f) => f.always).map((f) => f.light));
+  const kindCd = new Map(Object.values(FLOORS.fixtures).map((f) => [f.light, f.intensity] as const));
+  const out = { n: 0, alive: 0, flicker: 0, em: 0, emAlive: 0, minLitShort: [] as string[], light: 0, full: 0 };
+  const zones = resolveFloor(L.floor).def.zones;
+  const aliveByZone = new Map<string, number>(), nByZone = new Map<string, number>();
+  for (const l of L.lights) {
+    if (always.has(l.kind)) continue;
+    if (l.kind === 'emergency') { out.em++; if (l.working) out.emAlive++; continue; }
+    out.n++;
+    out.full += kindCd.get(l.kind) ?? l.intensity;
+    if (l.working) { out.alive++; out.light += l.intensity; if (l.flicker) out.flicker++; }
+    const c = L.cells[Math.floor(l.pos.z / CELL) * L.w + Math.floor(l.pos.x / CELL)];
+    const z = c?.zone ?? '';
+    nByZone.set(z, (nByZone.get(z) ?? 0) + 1);
+    if (l.working) aliveByZone.set(z, (aliveByZone.get(z) ?? 0) + 1);
+  }
+  for (const [z, n] of nByZone) {
+    const min = Math.min(n, zones[z]?.lights?.minLit ?? 0);
+    if ((aliveByZone.get(z) ?? 0) < min) out.minLitShort.push(z);
+  }
+  return out;
 }
 
 function summary(name: string, xs: number[], unit = ''): string {
@@ -664,6 +699,9 @@ for (const floor of FLOOR_LIST) {
       const genMs: number[] = [];
       const skel: SkeletonKind[] = [];
       let fallbacks = 0;
+      const offSurface: string[][] = [];
+      let itemsChecked = 0;
+      const lights: Array<ReturnType<typeof lightStates>> = [];
       for (let seed = 1; seed <= SEEDS; seed++) {
         const t0 = performance.now();
         const L = generateLevel(floor, seed);
@@ -671,6 +709,9 @@ for (const floor of FLOOR_LIST) {
         skel.push(lastGenStats.skeleton);
         if (lastGenStats.fallback) fallbacks++;
         rows.push(measureFairness(L));
+        offSurface.push(itemsOffSurface(L));
+        itemsChecked += L.items.length;
+        lights.push(lightStates(L));
       }
       const col = <K extends keyof Fairness>(k: K): number[] => rows.map((r) => r[k] as unknown as number);
       const fails: string[] = [];
@@ -697,8 +738,24 @@ for (const floor of FLOOR_LIST) {
         if (r.basinClearM < AGENT_RADIUS_M) bad.push(`nav path ${r.basinClearM.toFixed(2)} m from the basin edge`);
         if (r.basinEndClearM < TUNING.player.radius) bad.push(`nav path end ${r.basinEndClearM.toFixed(2)} m from the basin edge`);
         if (r.requiredSkipped.length) bad.push(`required skipped ${r.requiredSkipped.join(',')}`);
+        // items lie where a searching player looks (surfaceBand), never on the floor (wave 3: half of them did)
+        if (offSurface[r.seed - 1].length) bad.push(`items off the surfaces ${offSurface[r.seed - 1].join(',')}`);
+        if (lights[r.seed - 1].minLitShort.length) bad.push(`zones below minLit ${lights[r.seed - 1].minLitShort.join(',')}`);
         if (bad.length) fails.push(`seed ${r.seed} (${skel[r.seed - 1]}): ${bad.join('; ')}`);
       }
+      // real darkness: about 1 in 4 fixtures alive over the seeds (lightStates), most of them flickering
+      const LS = FLOORS.lightStates;
+      const sum = (k: 'n' | 'alive' | 'flicker' | 'em' | 'emAlive' | 'light' | 'full'): number => lights.reduce((a, l) => a + l[k], 0);
+      const aliveShare = sum('alive') / Math.max(1, sum('n')), flickerShare = sum('flicker') / Math.max(1, sum('alive')), emShare = sum('emAlive') / Math.max(1, sum('em'));
+      // the light the floor gets (weak old tubes count their share) over every fixture at full strength: wave 3 and the
+      // first wave-4 pass gave ~0.25 (1 in 4 alive at full) and the pool wing still read 'a working hospital'
+      const lightShare = sum('light') / Math.max(1e-9, sum('full'));
+      const wantAlive = LS.default.working + LS.default.flicker;
+      const lightLine = `lights: alive ${(100 * aliveShare).toFixed(1)} % of ${sum('n')} fixtures (want ${(100 * wantAlive).toFixed(0)} % +-6, zone overrides included), flickering ${(100 * flickerShare).toFixed(1)} % of the alive (want >= 80), light given ${(100 * lightShare).toFixed(1)} % of every fixture at full strength (want <= ${(100 * MAX_LIGHT_SHARE).toFixed(0)}), emergency boxes alive ${(100 * emShare).toFixed(1)} % of ${sum('em')}`;
+      if (!(Math.abs(aliveShare - wantAlive) <= 0.06)) fails.push(`alive share ${aliveShare.toFixed(3)}`);
+      if (!(flickerShare >= 0.8)) fails.push(`flicker share ${flickerShare.toFixed(3)}`);
+      if (!(lightShare <= MAX_LIGHT_SHARE)) fails.push(`light share ${lightShare.toFixed(3)}`);
+      if (sum('em') && !(Math.abs(emShare - (LS.emergency.working + LS.emergency.flicker)) <= 0.08)) fails.push(`emergency alive share ${emShare.toFixed(3)}`);
       const n214 = rows.filter((r) => r.room214 !== null);
       // corridor skeletons: every kind with a weight comes up, and each passes on its own seeds
       const kinds = Object.keys(FP.skeletons?.weights ?? { ring: 1 }).filter((k) => !k.startsWith('_') && (FP.skeletons?.weights[k] ?? 1) > 0).sort();
@@ -731,6 +788,8 @@ for (const floor of FLOOR_LIST) {
         rows.some((r) => r.roomKeyIn214 !== null) ? `room key inside room 214: ${rows.filter((r) => r.roomKeyIn214).length}/${rows.filter((r) => r.roomKeyIn214 !== null).length}` : 'room key in 214: NOT EXERCISED (no room_key on this floor)',
         rows.some((r) => r.bellReachable !== null) ? `reception bell within reach from the spawn: ${rows.filter((r) => r.bellReachable).length}/${rows.filter((r) => r.bellReachable !== null).length}` : 'reception bell: NOT EXERCISED (no bell on this floor)',
         `seeds with item spacing relaxed by the generator: ${rows.filter((r) => r.fuseRelaxed > 0).length}`,
+        itemsChecked ? `items checked for a surface height in [${FLOORS.surfaceBand.join(', ')}] m: ${itemsChecked} over ${rows.length} seeds, off it: ${offSurface.reduce((a, o) => a + o.length, 0)}` : 'item heights: NOT EXERCISED (no items)',
+        lightLine,
         summary('generator attempts per seed', col('attempts')),
         `seeds built from the fallback plan (every attempt missed its self-check): ${fallbacks}`,
         ...perKind.map((p) => `skeleton ${p.k}: ${p.n} seeds, failing ${p.failing}; ${summary('exit walk m', p.exit)}; ${summary('loop cells', p.loop)}; ${summary('dead end', p.dead)}; ${summary('2nd hide m', p.hide2)}`),
@@ -869,6 +928,33 @@ describe('signs stand clear of the wall trims (the hotel name and the signs over
 });
 
 describe('fairness measurements catch planted violations', () => {
+  it('an item dropped on the floor, a fully lit floor and a start room left dark are reported', () => {
+    const L = JSON.parse(JSON.stringify(generateLevel('basement', 3))) as LevelLayout;
+    expect(itemsOffSurface(L)).toEqual([]);
+    const base = lightStates(L);
+    expect(base.minLitShort).toEqual([]);
+    L.items[0].pos.y = 0;
+    expect(itemsOffSurface(L).length).toBe(1);
+    expect(base.light / base.full).toBeLessThanOrEqual(MAX_LIGHT_SHARE);
+    // wave 3's states: 1 in 4 alive, 57 % of them steady, every one at full strength (the 'working hospital')
+    const old = JSON.parse(JSON.stringify(L)) as LevelLayout;
+    const kindCd = new Map(Object.values(FLOORS.fixtures).map((f) => [f.light, f.intensity] as const));
+    old.lights.forEach((l, i) => { l.intensity = kindCd.get(l.kind) ?? l.intensity; l.working = i % 4 === 0; l.flicker = i % 8 === 0; });
+    const ol = lightStates(old);
+    expect(ol.light / ol.full).toBeGreaterThan(MAX_LIGHT_SHARE);
+    expect(ol.flicker / ol.alive).toBeLessThan(0.8);
+    for (const l of L.lights) { l.working = true; l.flicker = false; }
+    const lit = lightStates(L);
+    const want = FLOORS.lightStates.default.working + FLOORS.lightStates.default.flicker;
+    expect(lit.alive / lit.n - want).toBeGreaterThan(0.06);
+    expect(lit.flicker / lit.alive).toBeLessThan(0.6);
+    // the start room's zone (minLit 1) with every fixture dead
+    const sp = L.spawn.players[0];
+    const zone = L.cells[Math.floor(sp.z / CELL) * L.w + Math.floor(sp.x / CELL)].zone;
+    for (const l of L.lights) if (L.cells[Math.floor(l.pos.z / CELL) * L.w + Math.floor(l.pos.x / CELL)]?.zone === zone) l.working = false;
+    expect(lightStates(L).minLitShort).toContain(zone);
+  });
+
   it('a hide spot that stares at a wall (the bar counter\'s old hide block: eye behind the bar, yaw pi) is reported', () => {
     const L = JSON.parse(JSON.stringify(generateLevel('penthouse', 1))) as LevelLayout;
     const before = measureDressing(L);

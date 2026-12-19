@@ -4,6 +4,7 @@
 // action, a 'spectator' when a player leaves, and ends after `endAfterS` with a 'roundEnd' (carrying `reel` if given).
 // Like the real Sim, an ACTION can end the round between two steps (endOnHit: a 'hit' action is a hunter's grab of
 // the last survivor: caught + downed + phase ended + roundEnd at once), and endNow() ends it from outside any call.
+// markLoaded(pid) and startClock() (SimLike, DECISIONS 22) only record what they were told (`loaded`, `clockStarts`).
 // makeTestReel builds a deterministic ReelData of a given JSON size, shaped like the host's reel (src/sim/reel.ts ReelRecorder.build).
 
 import { Rng } from '../core/rng';
@@ -40,6 +41,8 @@ export class FakeSim implements SimLike {
   readonly intentsApplied = new Map<PlayerId, number>(); // pid → last intent seq
   readonly actionsApplied: Array<{ pid: PlayerId; action: Action }> = [];
   readonly left: PlayerId[] = [];
+  /** SimLike.markLoaded calls, in order (each player's game has loaded the round) */
+  readonly loaded: PlayerId[] = [];
   private players = new Map<PlayerId, PlayerSnap>();
   private monster: MonsterSnap;
   private queue: Array<{ to: 'all' | 'hunter' | PlayerId; ev: GameEvent }> = [];
@@ -112,6 +115,11 @@ export class FakeSim implements SimLike {
     p.camcorder = i.camcorder;
     this.intentsApplied.set(pid, i.seq);
   }
+
+  markLoaded(pid: PlayerId): void { if (!this.loaded.includes(pid)) this.loaded.push(pid); }
+  /** SimLike.startClock calls (the session's wait hit net.json loadHoldMaxS), with who was loaded then */
+  readonly clockStarts: PlayerId[][] = [];
+  startClock(): void { this.clockStarts.push([...this.loaded]); }
 
   applyAction(pid: PlayerId, action: Action): void {
     this.actionsApplied.push({ pid, action });

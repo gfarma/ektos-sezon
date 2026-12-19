@@ -1,25 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CLIENT } from './config';
-import { proximity01, smoothProximity, stepSoundFor } from './present';
+import { stepSoundFor } from './present';
 import { parseParams } from './params';
-
-describe('proximity curve', () => {
-  const p = CLIENT.proximity;
-  it('1 at nearM, 0 at farM, monotone, reduced without LOS', () => {
-    expect(proximity01(p.nearM * 0.5, true)).toBe(1);
-    expect(proximity01(p.farM, true)).toBe(0);
-    expect(proximity01(p.farM * 2, true)).toBe(0);
-    let prev = 2;
-    for (let d = 0; d <= p.farM; d += 0.25) { const v = proximity01(d, true); expect(v).toBeLessThanOrEqual(prev); prev = v; }
-    expect(proximity01(p.nearM, false)).toBeCloseTo(p.noLosFactor, 9);
-    expect(proximity01(Infinity, true)).toBe(0);
-  });
-  it('rises faster than it falls', () => {
-    const up = smoothProximity(0, 1, 0.1);
-    const down = 1 - smoothProximity(1, 0, 0.1);
-    expect(up).toBeGreaterThan(down);
-  });
-});
 
 describe('footstep surface', () => {
   it('maps floor materials to step sounds, default otherwise', () => {
@@ -51,9 +33,9 @@ describe('url params', () => {
     expect(parseParams('?hunter=random', '').hunter).toBe('random');
   });
 
-  it('parses the Sim test flags (nodirector, nocatch); absent or 0 = off', () => {
-    expect(parseParams('?nodirector=1&nocatch=1', '')).toMatchObject({ nodirector: true, nocatch: true });
-    expect(parseParams('?nodirector=0', '')).toMatchObject({ nodirector: false, nocatch: false });
+  it('parses the test flags (nodirector, nocatch, nohelp); absent or 0 = off', () => {
+    expect(parseParams('?nodirector=1&nocatch=1&nohelp=1', '')).toMatchObject({ nodirector: true, nocatch: true, nohelp: true });
+    expect(parseParams('?nodirector=0', '')).toMatchObject({ nodirector: false, nocatch: false, nohelp: false });
   });
 
   it('parses ?gear= as a list; absent = null (the profile decides), empty = no gear', () => {

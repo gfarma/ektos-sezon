@@ -2,17 +2,17 @@
 // counter-case that must fail, so a green check is not a broken check.
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
-import { parseGLB, setAvatarAssets } from './assets';
+import { setAvatarAssets } from './assets';
+import { parseGLBFileNoTextures } from './testglb';
 import { HumanoidView, type HumanoidState } from './humanoid';
 import { MonsterView } from './clerk';
-import { LAYER } from '../../render/layers';
+import { cameraModeMask, LAYER, setLayer } from '../../render/layers';
 import ANIM from './anim.json';
 import RIG from './rig.json';
 import type { MonsterPose, MonsterSnap } from '../../sim/types';
 
-const fs = (await import(/* @vite-ignore */ `node:${'fs'}`)) as { readFileSync(p: string): Uint8Array };
-const buf = fs.readFileSync('public/assets/models/characters.glb');
-setAvatarAssets(await parseGLB(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer), null);
+// characters.glb carries the heads' colour/normal/eye maps: parsed here without them (Node has no image decoder)
+setAvatarAssets(await parseGLBFileNoTextures('public/assets/models/characters.glb'), null);
 
 const DT = 1 / 30;
 const BASE: HumanoidState = { gait: 'idle', stance: 'stand', life: 'alive', speed: 0, yaw: 0.3, pitch: 0, flashlight: false, camcorder: false, hidden: false };
@@ -284,31 +284,52 @@ describe('render-facing properties', () => {
     expect(ok.culled).toBe(0);
     expect(bad.culled).toBeGreaterThan(0);
   });
-  it('one Skeleton per instance (disposed), shadows from the body but not from the faces', () => {
+  it('one Skeleton per instance (disposed); every mesh casts, and each camera mode sees exactly one head', () => {
     const count = (root: THREE.Object3D): { sk: number; meshes: number; cast: number } => {
       const sks = new Set<THREE.Skeleton>(); let meshes = 0, cast = 0;
       root.traverse((o) => { const m = o as THREE.SkinnedMesh; if (m.isSkinnedMesh) { sks.add(m.skeleton); meshes++; if (m.castShadow) cast++; } });
       return { sk: sks.size, meshes, cast };
     };
+    // the face meshes are whole heads (wave 4): a head shadow is cast by the head the camera sees. three draws a
+    // shadow caster only when the camera's layers include it, so "one head per camera mode" = one head shadow.
+    const modes = ['eye', 'camcorder', 'hunter'] as const;
+    const headsSeen = (faces: { normal: THREE.Object3D | null; wrong: THREE.Object3D | null }): number[] => modes.map((mode) => {
+      const cam = new THREE.PerspectiveCamera();
+      cam.layers.mask = cameraModeMask(mode);
+      let n = 0;
+      for (const f of [faces.normal, faces.wrong]) {
+        if (!f || !f.visible) continue;
+        let seen = false;
+        f.traverse((o) => { if ((o as THREE.Mesh).isMesh && o.visible && o.castShadow && o.layers.test(cam.layers)) seen = true; });
+        if (seen) n++;
+      }
+      return n;
+    });
     const v = new HumanoidView('winter', 'p1');
     const m = new MonsterView('clerk');
     const a = count(v.root), b = count(m.root);
-    let survFaceMeshes = 0, survFaceCast = 0;
-    for (const f of [v.faces.normal, v.faces.wrong]) f?.traverse((o) => { if ((o as THREE.Mesh).isMesh) { survFaceMeshes++; if (o.castShadow) survFaceCast++; } });
-    let faceCast = 0;
-    for (const f of [m.faces.normal, m.faces.wrong]) f?.traverse((o) => { if ((o as THREE.Mesh).isMesh && o.castShadow) faceCast++; });
+    const survHeads = headsSeen(v.faces);
+    v.setFaceMode('impostor');
+    const guestHeads = headsSeen(v.faces);
+    v.setFaceMode('player');
+    const clerkHeads = headsSeen(m.faces);
+    // PLANTED: both clerk heads on WORLD (two heads, two head shadows in every mode)
+    const p = new MonsterView('clerk');
+    for (const f of [p.faces.normal, p.faces.wrong]) if (f) { setLayer(f, LAYER.WORLD); f.visible = true; }
+    const plantedHeads = headsSeen(p.faces);
     const sk = v.body.skeleton!;
     sk.computeBoneTexture();
     const hadTex = sk.boneTexture !== null;
     v.dispose();
-    console.log(`[behaviour] survivor: ${a.meshes} skinned meshes, ${a.sk} skeleton(s), castShadow ${a.cast}/${a.meshes}; clerk: ${b.meshes} meshes, ${b.sk} skeleton(s), castShadow ${b.cast}/${b.meshes} (faces casting: ${faceCast}); bone texture before dispose ${hadTex}, after ${sk.boneTexture !== null}`);
+    console.log(`[behaviour] survivor: ${a.meshes} skinned meshes, ${a.sk} skeleton(s), castShadow ${a.cast}/${a.meshes}; clerk: ${b.meshes} meshes, ${b.sk} skeleton(s), castShadow ${b.cast}/${b.meshes}; heads seen per mode (eye, camcorder, hunter): survivor ${survHeads}, guest face mode ${guestHeads}, clerk ${clerkHeads}, PLANTED both on WORLD ${plantedHeads}; bone texture before dispose ${hadTex}, after ${sk.boneTexture !== null}`);
     expect(a.sk).toBe(1);
     expect(b.sk).toBe(1);
-    expect(survFaceMeshes).toBeGreaterThan(0);
-    expect(survFaceCast).toBe(0);
-    expect(a.cast).toBe(a.meshes - survFaceMeshes);
-    expect(faceCast).toBe(0);
-    expect(b.cast).toBe(b.meshes - 9);
+    expect(a.cast).toBe(a.meshes);
+    expect(b.cast).toBe(b.meshes);
+    expect(survHeads).toEqual([1, 1, 1]);
+    expect(guestHeads).toEqual([1, 1, 1]);
+    expect(clerkHeads).toEqual([1, 1, 1]);
+    expect(plantedHeads).toEqual([2, 2, 2]);
     expect(hadTex && sk.boneTexture === null).toBe(true);
   });
   it('wave-2 bodies: camcorder-only kind is invisible to the eye, heights follow monsters.json', () => {

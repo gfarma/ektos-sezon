@@ -20,7 +20,8 @@
     "maxFrames": 400
   },
   "post": {
-    "bloom": { "threshold": 1.6, "smoothing": 0.35, "intensity": 0.75, "radius": 0.72, "levels": 6, "hunterScale": 0.3, "camcorderScale": 0.3 },
+    "bloom": { "threshold": 1.6, "smoothing": 0.35, "intensity": 0.75, "radius": 0.72, "levels": 6, "hunterScale": 0.3, "camcorderScale": 0.3, "maxLuminance": 4.0, "nearM": [0.5, 1.0],
+      "_input": "What the bloom sees (PostChain shapeBloomInput): nothing nearer than nearM (smoothstep over view depth: a wall the beam hits from 0.3 m, and the hands in front of it, no longer veil the lower screen; wave-3 client request; fixtures and lamps are always farther than a metre), and at most maxLuminance of linear luminance per pixel (colour kept)." },
     "ao": { "_doc": "Depth-only SSAO for High. enabled=false: measured +2.22 ms (Intel UHD, 1280x720) / +0.31 ms (RTX 4050) and, without a blur pass, a visible dither pattern along creases (worse than none). Kept for a later half-res + bilateral-blur version.", "enabled": false, "radius": 0.45, "intensity": 0.9, "bias": 0.03, "maxDistance": 9.0, "samples": 8 },
     "lens": {
       "_doc": "Vignette on every preset (fairness: Low must not see more). Chromatic aberration and grain follow quality.chromatic (Medium/High). grain: peak-to-peak film-grain amplitude in display (sRGB 0..1) units, zero-mean, applied after the brightness gamma; it scales with display luma up to grainKnee, so black stays black.",
@@ -52,7 +53,11 @@
       "bandPhaseStep": 0.43
     },
     "proximity": {
-      "_doc": "Applied as f^curve of setProximity(f). 0.3 must read 'subtle', 1.0 'strong'.",
+      "_doc": "Applied as f^curve of the amount: setProximity(f) (a raw amount: tests, the reel) or the eased setThreat(distM, visible) (the round, render/threat.ts). 0.3 must read 'subtle', 1.0 'strong'.",
+      "_threat": "setThreat: with a clear line the amount builds from startM to 1 at fullM (smoothstep) at risePerS; with no line of sight it never goes over noLosMax, starts only inside noLosStartM and builds at noLosRisePerS (a faint unease, never radar through walls); it falls at fallPerS.",
+      "threat": { "startM": 6.0, "fullM": 1.5, "noLosStartM": 4.0, "noLosMax": 0.15, "risePerS": 2.5, "noLosRisePerS": 0.05, "fallPerS": 0.8 },
+      "_centre": "The middle of the screen stays clean (the monster you look at must read): the tape glitch (warp, tearing, bands, streaks, chroma split) and the darken flutter are scaled by smoothstep(clearR, fullR, r), r = distance from the centre in screen heights (aspect-corrected; 0.5 = top edge); desaturate and tint keep centreColour of their strength in the middle. The catch burst and the reel's tracking are not masked.",
+      "centre": { "clearR": 0.17, "fullR": 0.5, "centreColour": 0.4 },
       "desaturate": 0.75,
       "darken": 0.25,
       "bandNoise": 0.4,
@@ -68,8 +73,8 @@
       "nvGain": 2.0,
       "nvCurve": 0.45,
       "nvTint": [0.62, 1.0, 0.58],
-      "nvFloor": 0.035,
-      "nvGrain": 0.2,
+      "nvFloor": 0.01,
+      "nvGrain": 0.28,
       "plainGrain": 0.07,
       "plainDesaturate": 0.3,
       "plainLift": 0.025,
@@ -82,10 +87,18 @@
       "blocks": 0.006,
       "blockPx": 12.0,
       "lowBattery": 0.2,
-      "flickerHz": 7.0,
-      "flickerDepth": 0.45,
+      "_battery": "Below lowBattery the picture flickers on the fixtures' shared grid (render/flicker.ts flickerPattern, clock from flickerClock): k = 1 - battery/lowBattery scales how troubled it is (pTroubled / pOut / pBlink x min(1, k x gain)) and its depth (level = 1 - k x (1 - pattern)); batteryFlicker.low = the deepest level at an empty battery.",
+      "batteryFlicker": { "episodeS": 1.1, "pTroubled": 1.0, "pOut": 0.25, "pBlink": 0.6, "low": 0.55, "blinkDepth": [0.5, 1.0], "humDepth": 0.0, "humHz": 1.0, "gain": 1.5 },
+      "_nvRange": "Night vision reach (the camcorder is a tool, not daylight): the NV signal x (1 - smoothstep(nvClearM, nvBlackM, depth))^nvFallPow (clear to ~6 m, murky by ~10, black by ~14), except pixels brighter than nvPierce (display luma range: a lamp far away still shows). Close subjects: the gain falls to nvNearGain x nvGain at nvNearM[0] (an auto-iris by depth, back to full at nvNearM[1]) so a face at 0.4 m keeps its detail. Beyond the reach the grain falls to nvFarGrain of its strength (the sensor's black is dark and noisy, not a grey haze: negative grain clips at 0 and lifted the black to ~57/255 before).",
+      "nvClearM": 6.0,
+      "nvBlackM": 14.0,
+      "nvFallPow": 1.5,
+      "nvPierce": [0.75, 0.98],
+      "nvNearM": [0.35, 1.4],
+      "nvNearGain": 0.55,
+      "nvFarGrain": 0.35,
       "toggleStaticS": 0.14,
-      "_shape": "Grain = fine per-pixel noise (grainFineMix) + coarse 2x2 noise, reseeded at noiseFps. NV grain scales with (nvGrainShape - v): more grain in the dark. NV output clamps at nvMax. Blocks: probability blocks*(1 + blockGlitchGain*glitch), displaced up to blockJitter blocks, reshuffled at blockHz; plain-camcorder chroma bleed mix bleedMix. Low battery: every 1/flickerHz s the picture drops by the full depth with probability flickerDuty, otherwise by flickerPartial of it.",
+      "_shape": "Grain = fine per-pixel noise (grainFineMix) + coarse 2x2 noise, reseeded at noiseFps. NV grain scales with (nvGrainShape - v): more grain in the dark. NV output clamps at nvMax. Blocks: probability blocks*(1 + blockGlitchGain*glitch), displaced up to blockJitter blocks, reshuffled at blockHz; plain-camcorder chroma bleed mix bleedMix. ",
       "noiseFps": 30.0,
       "grainFineMix": 0.65,
       "nvGrainShape": 1.25,
@@ -93,28 +106,30 @@
       "blockGlitchGain": 3.0,
       "blockJitter": 3.0,
       "blockHz": 15.0,
-      "bleedMix": 0.65,
-      "flickerDuty": 0.5,
-      "flickerPartial": 0.3
+      "bleedMix": 0.65
     },
     "hunter": {
-      "_doc": "Hunt-mode monster player view. Sharp inside sharpM, blurry to blurM, black from fadeEndM except pixels brighter than lightPierce (linear luminance range): light (survivors' flashlights) is seen at any distance, shapes are not.",
+      "_doc": "Hunt-mode monster player view (BRIEF 11: blurry and dark). Sharp inside sharpM, blurry to blurM (a fixed 16-tap disc of blurPx: no per-pixel dither, which read as detail), dark from fadeStartM and black from fadeEndM except pixels brighter than lightPierce (linear luminance range): light (survivors' flashlights) is seen at any distance, shapes are not. exposure < 1: the monster's own dim sight (the IR fill lights everything near it).",
       "desaturate": 0.85,
-      "exposure": 2.2,
+      "exposure": 0.8,
       "tint": [1.0, 0.86, 0.8],
-      "sharpM": 1.8,
-      "blurM": 4.5,
-      "blurPx": 5.0,
-      "fadeStartM": 3.0,
-      "fadeEndM": 6.0,
+      "sharpM": 0.7,
+      "blurM": 2.2,
+      "blurPx": 10.0,
+      "fadeStartM": 2.5,
+      "fadeEndM": 7.0,
       "lightPierce": [0.12, 0.5],
-      "vignette": 0.85,
-      "vignetteRadius": 0.8,
-      "blurMinPx": 0.35
+      "vignette": 1.0,
+      "vignetteRadius": 0.62,
+      "blurMinPx": 0.35,
+      "_near": "Near roll-off: the picture x mix(nearGain, 1, smoothstep(nearM[0], nearM[1], depth)). The IR fill blew a wall at 0.7 m out to a near-white oval brighter than a survivor's flashlight view (wave-4 review: hunter luma 122.8 against 104.4).",
+      "nearM": [0.5, 2.0],
+      "nearGain": 0.4
     },
     "downed": { "desaturate": 0.9, "darken": 0.5, "pulseHz": 0.55, "pulseDepth": 0.35, "vignette": 1.0, "tint": [1.0, 0.82, 0.8], "fadePerS": 2.5, "vignetteRadius": 0.95, "pulseRadius": 0.25 },
     "flash": {
-      "_doc": "Envelopes: value = (remaining/seconds)^shape. catch = static burst + full tape glitch; static = noise only; scare = exposure pop (x(1+gain)+lift) + chroma kick.",
+      "_doc": "Envelopes: value = (remaining/seconds)^shape. catch = static burst + full tape glitch; static = noise only; scare = exposure pop (x(1+gain)+lift) + chroma kick. catchCleanS: flash('catch') first holds a CLEAN picture this long (no static, no tape glitch, no proximity distortion: the monster's face is seen), then the burst; flash(kind, s, { cleanS }) overrides it. 0: the client times the clean look itself (client.json catchCam.cleanS after the snap, then flash('catch')); a second default here would double it.",
+      "catchCleanS": 0.0,
       "catchStatic": 0.5,
       "catchGlitch": 1.0,
       "catchShape": 0.5,
@@ -159,6 +174,8 @@
   "lights": {
     "assignIntervalS": 0.25,
     "fadePerS": 3.0,
+    "_minHoldS": "Photosensitivity: a slot keeps the fixture it started serving at least minHoldS (fading in) even if the fixture goes out of sight, so a line of sight that flips at every reassign (a head bob at a door edge) cannot pump a light up and down (lights.test.ts: <= 1 flash/s from fades).",
+    "minHoldS": 0.5,
     "fixtureIntensityScale": 0.85,
     "fixtureDecay": 2.0,
     "fixtureDrop": 0.3,
@@ -171,9 +188,12 @@
     "_minorKinds": "Fixture kinds that only get the pool slots eligible working fixtures leave free (dim, small: exit signs). Their emissive glow is drawn by the level view regardless.",
     "minorKinds": ["exit_sign"],
     "flicker": {
-      "_doc": "Per-fixture deterministic flicker. An episode (episodeS) is calm (steady on) or troubled (pTroubled); inside a troubled episode every cell (cellS) is off / stutter / buzz / on. After an off cell the tube restrikes for restrikeS.",
-      "flicker": { "episodeS": 2.6, "pTroubled": 0.38, "cellS": 0.32, "pOff": 0.22, "pStutter": 0.33, "pBuzz": 0.2, "stutterHz": 13.0, "stutterDuty": 0.55, "buzzHz": 26.0, "buzzMin": 0.45, "offLevel": 0.0, "restrikeS": 0.16, "restrikeHz": 30.0, "restrikeDuty": 0.5 },
-      "dying":   { "episodeS": 1.8, "pTroubled": 1.0,  "cellS": 0.28, "pOff": 0.62, "pStutter": 0.25, "pBuzz": 0.08, "stutterHz": 11.0, "stutterDuty": 0.4, "buzzHz": 24.0, "buzzMin": 0.25, "offLevel": 0.0, "restrikeS": 0.2, "restrikeHz": 28.0, "restrikeDuty": 0.45 }
+      "_doc": "Per-fixture deterministic flicker (render/flicker.ts). An episode (episodeS, whole slots) is calm (steady on) or troubled (pTroubled); in a troubled episode a slot is 'out' (the dim level low, never 0) with chance pOut, else on; a slot whose resting level does not change may blink (pBlink): a dip of blinkDepth of the way down when on, a restrike of blinkDepth of the way up when out. humDepth / humHz: a fast ripple in troubled episodes, under the 10% change that makes a flash.",
+      "_safety": "DECISIONS 18 / WCAG 2.3.1: every change of every flicker (fixtures, flashlights, the camcorder's low battery) happens on ONE shared grid: slots of slotS, an event instant per slot at start + jitter (<= jitterS), a blink back after blinkS (the same for all sources in the slot), each change a smooth ramp of rampS (30-60 ms). The screen changes brightness at most twice per slot: with slotS 0.55, jitterS 0.15 and blinkS in [0.07, 0.2] at most 5 changes in any second (2.5 flashes). Keep jitterS + blinkS[1] + rampS < slotS (a slot's changes end inside it) and 2 x slotS - jitterS + blinkS[0] > 1 (three blinking slots never fit in one second) (tools/rules/render-flicker.mjs).",
+      "grid": { "slotS": 0.55, "jitterS": 0.15, "blinkS": [0.07, 0.2], "rampS": 0.045, "offRampS": 0.2, "seed": 7919 },
+      "_latch": "A personality change (a fixture's mode, a flashlight's flicker amount, the camcorder battery) is latched on the grid (render/flicker.ts FlickerLatch): it takes effect at the next slot event and ramps (rampS; offRampS into and out of a fixture's 'off', 0: a power cut fades over offRampS, never a cut to black). It is one of that slot's changes, so the bound holds (keep jitterS + offRampS < slotS). A fixture newly set to 'flicker' starts troubled (its first episode) with a change in its first slot.",
+      "flicker": { "episodeS": 2.75, "pTroubled": 0.42, "pOut": 0.2, "pBlink": 0.55, "low": 0.22, "blinkDepth": [0.45, 1.0], "humDepth": 0.04, "humHz": 24.0 },
+      "dying":   { "episodeS": 1.65, "pTroubled": 1.0,  "pOut": 0.62, "pBlink": 0.45, "low": 0.12, "blinkDepth": [0.55, 1.0], "humDepth": 0.04, "humHz": 22.0 }
     }
   },
   "flashlight": {
@@ -191,7 +211,10 @@
     "gearRange": [0.5, 2.0],
     "batteryDim": 0.55,
     "batteryWarm": [1.0, 0.78, 0.52],
-    "flicker": { "rateHz": 11.0, "dropChance": 0.55, "minLevel": 0.04, "burstS": 0.9, "pBurst": 0.5, "burstGain": 1.5, "dropDepth": 0.6 },
+    "_flicker": "Low-battery / scare flicker (render/flicker.ts flashlightFlicker) on the fixtures' grid: f (0..1) x gain scales pTroubled / pOut / pBlink; the dim level is 1 - f x (1 - low): 0.15 at the scare flicker (f = 1), never black.",
+    "flicker": { "episodeS": 1.1, "pTroubled": 0.7, "pOut": 0.3, "pBlink": 0.7, "low": 0.15, "blinkDepth": [0.5, 1.0], "humDepth": 0.03, "humHz": 18.0, "gain": 1.5 },
+    "_switchRampS": "Switching the lamp on or off ramps over switchRampS (30-60 ms): a click, never a one-frame cut to dark (DECISIONS 18). The battery running out is the same ramp.",
+    "switchRampS": 0.045,
     "cookie": {
       "_doc": "Beam multipliers by radius (0 = centre, 1 = cone edge): centre 1.0, plateau 'body' to the reflector ring, ring adds 'ringGain', dim 'spill' to the edge.",
       "size": 256,
@@ -245,7 +268,8 @@
     "markerCore": 0.28,
     "markerPulses": 2.0,
     "markerHalo": 0.7,
-    "intensity": 2.2,
+    "intensity": 6.0,
+    "_intensity": "x post.hunter.exposure (0.8) = 4.8 on screen, as wave 3 (2.2 x 2.2): rings stay as visible as before while the hunter's world got darker.",
     "renderOrder": 900,
     "colors": { "default": "#dfe8f0", "step_run": "#ffe0b8", "door_slam": "#ffd0c0", "revive_hit": "#ffd0c0", "help_ping": "#f0d8ff", "breath": "#c8e0ff" }
   },
@@ -270,6 +294,18 @@
       "grime": { "color": "#2a2420", "roughness": 0.9, "metalness": 0.0, "opacity": 0.75 }
     }
   },
+  "glint": {
+    "_doc": "Pickup glint (render/glint.ts applyPickupGlint): objective items read at 3-5 m in the local flashlight's beam. Emissive added on the item's own material: mix(albedo x base, colour x rim, fresnel^rimPow) x cone x falloff x pulse x the lamp's level (face-on its own colour lifted, a pale sheen at the silhouette); cone = smoothstep from the spill edge to the core beam narrowed by edgeSoft; falloff = 1 / (1 + (d/refM)^2), cut from 0.8 x maxM to maxM; pulse = 1 - pulseDepth + pulseDepth x (0.5 + 0.5 sin(2 pi pulseHz t)), a slow breath far under any flash rate. Nothing glints in the dark (no radar).",
+    "color": "#fff0d8",
+    "base": 0.9,
+    "rim": 1.2,
+    "rimPow": 2.0,
+    "pulseHz": 0.45,
+    "pulseDepth": 0.3,
+    "refM": 5.0,
+    "maxM": 9.0,
+    "edgeSoft": 0.25
+  },
   "water": {
     "_doc": "Pool basin water (render/water.ts). Ripple normals: one tileable map (normalPx, `waves` integer-frequency sines up to maxFreq cycles per tile, slope = height-to-normal gain) sampled twice: layer scale = UV multiplier, dir x speed = UV drift per second. UV = world metres / tileM. Fresnel (Schlick f0, power): diffuse x mix(1, grazingDark, F), opacity = mix(opacityNear, 1, F): see into the water looking down, a dark mirror toward grazing. roughness: low = sharp flashlight glints.",
     "color": "#0d2226",
@@ -293,7 +329,10 @@
     "floorMargin": 0.02,
     "dust": { "box": [7.0, 3.2, 7.0], "sizeM": 0.006, "minPx": 1.6, "maxPx": 7.0, "base": 0.015, "beamGain": 0.32, "irGain": 0.22, "drift": [0.018, -0.006, 0.012], "swirl": 0.03, "fogFade": 7.0, "seed": 4242,
       "_shape": "nearFadeM: motes fade in between these view depths (no giant blobs on the lens). Twinkle: brightness between twinkleMin and 1 at twinkleRate rad/s. swirlRate: rad/s of the three swirl axes. blurDimFloor: least brightness of a mote drawn bigger than its size. spotMinDist2: m^2 floor of the inverse-square beam falloff.",
-      "nearFadeM": [0.15, 0.6], "twinkleMin": 0.55, "twinkleRate": 1.3, "swirlRate": [0.31, 0.23, 0.27], "blurDimFloor": 0.35, "spotMinDist2": 0.5 },
+      "nearFadeM": [0.15, 0.6], "twinkleMin": 0.55, "twinkleRate": 1.3, "swirlRate": [0.31, 0.23, 0.27], "blurDimFloor": 0.35, "spotMinDist2": 0.5,
+      "_floorFade": "floorFadeM [from, to] above the floor: motes fade in over it. A beam-lit mote just over the floor reads as a pickup's glint (wave-3 playtest: a player walked to one).", "floorFadeM": [0.25, 0.6],
+      "_beamMax": "A beam-lit mote's brightness saturates softly at beamMax (base + beamMax x (1 - exp(-beam / beamMax))), linear, before fog, twinkle and the size clamp: in the beam the motes stay faint specks, below a pickup's glint (wave-4 review: uncapped motes were the brightest points on screen, 233-255 luma, and read as items).",
+      "beamMax": 0.3 },
     "shafts": { "max": 16, "length": 2.3, "radiusTop": 0.18, "radiusBottom": 0.95, "opacity": 0.08, "edgePower": 1.8, "topFade": 0.08 }
   }
 }

@@ -35,6 +35,12 @@ export interface PlayerState {
   gear: Record<string, number>;
   /** The flashlight flickers until this time (the Clerk's bell in hunt mode), whatever the battery. */
   flickerUntil: number;
+  /** The flashlight was on when it went into hiding (hiding turns it off; it comes back on leaving). */
+  flashBeforeHide: boolean;
+  /** The 'battery_low' warning went out for the current flicker threshold crossing (re-armed above it). */
+  lowBatteryWarned: boolean;
+  /** Its game has loaded the round (first intent, or Sim.markLoaded): the round clock waits for everyone. */
+  loaded: boolean;
 }
 
 /** The player's value of a tuning number after gear (unlocks.json effectTargets). */
@@ -43,7 +49,8 @@ export function gearMult(p: Pick<PlayerState, 'gear'>, path: string): number {
   return typeof m === 'number' && Number.isFinite(m) && m > 0 ? m : 1;
 }
 
-export interface DoorRuntime { def: DoorDef; open: boolean; locked: boolean; by: string | null; a: Vec3; b: Vec3 }
+/** changedAt: sim time of the last open/close (a door shut in a monster's face holds it longer, director.json encounter). */
+export interface DoorRuntime { def: DoorDef; open: boolean; locked: boolean; by: string | null; a: Vec3; b: Vec3; changedAt?: number }
 export interface ItemRuntime { def: ItemSpawnDef; kind: ItemKind; pos: Vec3; heldBy: PlayerId | null; used: boolean; real: boolean }
 export interface LightRuntime { def: LightDef; mode: LightMode; working: boolean; restoreAt: number; restoreMode: LightMode | null }
 export interface HideRuntime { def: HideSpotDef; occupant: PlayerId | null }

@@ -90,7 +90,9 @@ export interface TemplateDef {
   signs: SignRule[];
   anomalies?: Record<string, string>;
 }
-export interface LightStateRule { working: number; flicker: number; minLit?: number }
+/** Fixture states at round start for a group (a zone, or every emergency box): working + flicker = the share alive (the
+ *  rest dead), at least minLit alive; alive fixtures keep minGapM apart while others are left (lightStates.minGapM). */
+export interface LightStateRule { working: number; flicker: number; minLit?: number; minGapM?: number; oldTubeScale?: number }
 export interface ZoneDef {
   floor: string; wall: string; ceiling: string; circulation?: boolean; hideExempt?: string; lights?: LightStateRule;
   /** pool basin cells: not walkable (raster void, barrier collider), drawn with KIT_pool_basin / KIT_pool_side */
@@ -195,7 +197,7 @@ export interface FloorParams {
   selfCheck: { exitFactor: number; exitSlackM: number; hideSlackM: number; coverSlackM: number; coverIters?: number; coverCells?: number; coverRadiusM?: number; planTries?: number; planExitMarginM?: number; itemReachM?: number };
   fuses: SpawnRule & ObjectiveItemsSpec & { count: number; minFromSpawnM: number; minFromPanelM: number; surfaceChance: number; openRoom: boolean; spacingSlackM: number; spacingTries: number; spacingRelax: number };
   batteries: SpawnRule & { count: [number, number]; minSpacingM: number; surfaceChance: number };
-  notes: SpawnRule & { count: [number, number]; minSpacingM: number; pool?: string[] };
+  notes: SpawnRule & { count: [number, number]; minSpacingM: number; pool?: string[]; surfaceChance?: number };
   anomalies: Record<string, { count: [number, number]; camcorderOnly: boolean } | string>;
   spawn: { players: number; spacing: number; fromEntranceM: number };
   /** deterministic re-rolls when the generator's own fairness check misses */
@@ -275,11 +277,13 @@ export interface FloorsFile {
   kitSlots: Record<string, string>;
   floorSteps: Record<string, string>;
   fixtures: Record<string, FixtureDef>;
-  lightStates: { default: LightStateRule; emergency: { chance: number; working: number; flicker: number; liftM: number; sideGapM: number } };
+  lightStates: { default: LightStateRule; minGapM?: number; oldTubeScale?: number; emergency: LightStateRule & { chance: number; liftM: number; sideGapM: number } };
   signDefaults: { y: number; reserveHalfDepth: number; proudM: number; clearM: number; trims: Array<{ y: [number, number]; proudM: number }>; overOpeningProudM: number; casingHeadM: number };
   view: { eyes: { heightFrac: number; faceOffsetM: number } } & Record<string, unknown>;
   flicker: FlickerDef;
   surfaces: Record<string, SurfaceDef>;
+  /** [min, max] height of an item surface above the floor (where a searching player looks) */
+  surfaceBand: [number, number];
   signStyles: Record<string, SignStyleDef>;
   fallbackColors: Record<string, string>;
   floors: Record<string, FloorDef>;

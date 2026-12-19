@@ -1,6 +1,7 @@
 // UI sandbox: every screen with mock models. /sandbox/ui.html?screen=<id>[&bg=dark|lit|nv][&fresh=1]
 // Greek mock text comes from the JSON block in sandbox/ui.html. window.__ui / window.__sandbox for Playwright.
 import { UI } from '../ui/ui';
+import { hasString, t } from '../core/strings';
 import type { AbilityModel, DebriefModel, HudModel, HunterHudModel, LobbyModel, ObjectiveLine, ScoreboardModel, SettingsTab } from '../ui/models';
 import {
   defaultProgress, loadProfile, loadProgress, loadSettings, resetAll, saveProfile, saveProgress, setStorage,
@@ -36,10 +37,15 @@ else if (!q.has('keep')) {
   const p: Progress = { ...defaultProgress(), points: 2450, rounds: 9,
     unlocked: { floors: ['rooms'], monsters: ['mannequins'], outfits: ['tracksuit', 'fisherman'], gear: ['big_battery', 'quiet_shoes'] },
     notes: NOTES.slice(0, Number(q.get('notes') ?? 12)).map((n) => n.id) };
+  // &points=N: a profile with N points and nothing bought (cheaper unlocks, DECISIONS 19: what a new player sees)
+  if (q.get('points') !== null) { p.points = Number(q.get('points')); p.unlocked = { floors: [], monsters: [], outfits: [], gear: [] }; }
   saveProgress(p);
 }
+// &solo=1: the UI's solo context (as after a solo lobby)
+if (q.get('solo') !== null) (globalThis as { __soloCtx?: boolean }).__soloCtx = q.get('solo') === '1';
 
 const ui = new UI(document.body);
+if ((globalThis as { __soloCtx?: boolean }).__soloCtx !== undefined) ui.solo = (globalThis as { __soloCtx?: boolean }).__soloCtx!;
 ui.onSound = (id) => note(`sound:${id}`);
 
 function players(n: number): LobbyState['players'] {
@@ -69,9 +75,21 @@ function lobbyModel(role: LobbyModel['role'], n: number, mode: 'coop' | 'hunt' =
   return m;
 }
 
+/**
+ * The objective as the game words it (the sim's objectives.el.json: found and inserted counted apart) when those
+ * strings exist; &obj=mock keeps the short mock lines.
+ */
+function realObjective(): ObjectiveLine[] {
+  if (q.get('obj') === 'mock' || !hasString('obj.exit.fuses') || !hasString('obj.shot.monster_in_room.clerk')) return MOCK.objective;
+  return [
+    { text: t('obj.exit.fuses', { found: 2, inserted: 1, required: 3 }), done: false },
+    { text: t('obj.shot.monster_in_room.clerk', { room: 214 }), done: false, progress: 0.4 },
+  ];
+}
+
 function hudModel(over: Partial<HudModel> = {}): HudModel {
   return {
-    phase: 'play', life: 'alive', role: 'survivor', objective: MOCK.objective, timeLeft: 252.4, stamina: 0.62,
+    phase: 'play', life: 'alive', role: 'survivor', objective: realObjective(), timeLeft: 252.4, stamina: 0.62,
     flashBattery: 0.71, flashlightOn: true, carrying: MOCK.items, fps: null, ...over,
   };
 }
@@ -93,6 +111,32 @@ function scoreModel(): ScoreboardModel {
     rows: players(4).map((p, i) => ({ id: p.id, name: p.name, outfit: p.outfit, life: lifes[i], role: 'survivor', downs: i, shots: 3 - i, revives: i % 2, connected: p.connected, isLocal: i === 0 })),
     objective: MOCK.objective, timeLeft: 187, floor: 'lobby', monster: 'clerk', mode: 'coop',
   };
+}
+
+/**
+ * Debrief variants: &kind=solo (one survivor escaped without the shot), hunter (&won=0|1: the local player was the
+ * monster), huntsurv (Hunt mode seen by a survivor), afford (&before/&earned: many prices crossed at once).
+ */
+function debriefVariant(base: DebriefModel, kind: string | null): DebriefModel {
+  const won = q.get('won') !== '0';
+  const p4 = players(4);
+  const st = (o: Partial<PlayerRoundStats>): PlayerRoundStats => ({ shots: 0, downs: 0, revives: 0, timeAlive: 200, escaped: false, points: 0, itemsDelivered: 0, ...o });
+  switch (kind) {
+    case 'solo':
+      return { ...base, outcome: 'escaped_no_shot', shotDone: false, players: [{ id: 'p1', name: MOCK.names[0], outfit: 'bomber', role: 'survivor', isLocal: true, stats: st({ shots: 2, escaped: true, timeAlive: 254, points: 380 }) }], clips: base.clips.filter((c) => c.player === 'p1') };
+    case 'hunter':
+    case 'huntsurv': {
+      const hunterLocal = kind === 'hunter';
+      const surv = p4.slice(0, 3).map((p, i) => ({ id: p.id, name: p.name, outfit: p.outfit, role: 'survivor' as const, isLocal: !hunterLocal && i === 0,
+        stats: st(won ? { downs: [1, 2, 1][i], timeAlive: [140, 201, 188][i], points: [120, 90, 60][i] } : { downs: [0, 1, 1][i], escaped: i === 0, timeAlive: [301, 190, 260][i], points: [900, 140, 220][i] }) }));
+      const monster = { id: 'p4', name: MOCK.names[3], outfit: p4[3].outfit, role: 'monster' as const, isLocal: hunterLocal, stats: st({ points: won ? 680 : 120, timeAlive: 0 }) };
+      return { ...base, mode: 'hunt', monsterWon: won, outcome: won ? 'none_escaped' : 'one_escaped', shotDone: false, players: [...surv, monster], clips: base.clips.filter((c) => c.player !== 'p4') };
+    }
+    case 'afford':
+      return { ...base, points: { before: Number(q.get('before') ?? 0), earned: Number(q.get('earned') ?? 900), after: Number(q.get('before') ?? 0) + Number(q.get('earned') ?? 900) }, newNotes: [] };
+    default:
+      return base;
+  }
 }
 
 function debriefModel(): DebriefModel {
@@ -178,6 +222,17 @@ function show(id: string): void {
         },
         closing: () => { ui.hud(hudModel({ phase: 'closing', timeLeft: 0, flashBattery: 0.08, stamina: 0.1, objective: MOCK.objectiveDone, reviving: { name: MOCK.names[2], progress: 0.5 } })); },
         escaped: () => { ui.hud(hudModel({ life: 'escaped', carrying: [] })); },
+        // wave 4: the honest clock and solo wording. caught: a solo catch, the round over with 4:47 left
+        caught: () => { ui.hud(hudModel({ phase: 'ended', life: 'downed', timeLeft: 287.3, solo: true, downed: { progress: 0, needed: 3, bleedout: 1, solo: true } })); },
+        'escaped-solo': () => { ui.hud(hudModel({ phase: 'ended', life: 'escaped', timeLeft: 256.2, solo: true, carrying: [] })); },
+        alldown: () => { ui.hud(hudModel({ phase: 'ended', life: 'downed', timeLeft: 140.6, timerReason: 'all_down', downed: { progress: 0.1, needed: 6, bleedout: 0.4 } })); },
+        timeout: () => { ui.hud(hudModel({ phase: 'ended', life: 'downed', timeLeft: 0, downed: { progress: 0.1, needed: 6, bleedout: 0.4 } })); },
+        // first-round help: the control card, a hint (&hint=id), click to play
+        card: () => { ui.hud(hudModel()); ui.controlCard(true); },
+        hint: () => { ui.hud(hudModel()); ui.hint(q.get('hint') ?? 'flashlight'); },
+        play: () => { ui.hud(hudModel()); ui.clickToPlay({ play: () => note('play') }); },
+        // with a menu handler the veil offers Esc (and Esc opens the menu)
+        'play-menu': () => { ui.hud(hudModel()); ui.clickToPlay({ play: () => note('play'), menu: () => note('menu') }); },
         toasts: () => { ui.hud(hudModel({ fps: 58.6 })); MOCK.toasts.forEach(([text, kind]) => ui.toast(text, kind)); },
       };
       (variants[arg ?? ''] ?? variants[''])();
@@ -197,7 +252,7 @@ function show(id: string): void {
       break;
     case 'debrief': {
       const skip = () => note('skip');
-      const reel = ui.debrief(debriefModel(), arg === 'client' ? { menu: () => note('menu'), skip } : { again: () => note('again'), lobby: () => note('lobby'), menu: () => note('menu'), skip });
+      const reel = ui.debrief(debriefVariant(debriefModel(), q.get('kind')), arg === 'client' ? { menu: () => note('menu'), skip } : { again: () => note('again'), lobby: () => note('lobby'), menu: () => note('menu'), skip });
       reel.append(Object.assign(document.createElement('div'), { id: 'reelstub' }));
       // &tape=0,2: the clips the reel really plays (UI.debriefPlaylist)
       if (q.get('tape') !== null) ui.debriefPlaylist(q.get('tape') ? q.get('tape')!.split(',').map(Number) : []);
@@ -248,6 +303,8 @@ interface SandboxApi {
   hudModel(over?: Partial<HudModel>): HudModel;
   /** ability ids on keys 1..4 for a monster kind (catalog monsterAbilities: what the lobby lists and the client sends) */
   abilities(kind: string): string[];
+  /** the HUD's objective line is faded out right now */
+  objectiveFaded(): boolean;
   /** runs hud(model) n times; returns DOM mutation records observed (0 expected for an unchanged model) */
   hudMutations(n: number, scenario?: 'same' | 'timer' | 'stamina'): Promise<{ calls: number; records: number; ms: number }>;
 }
@@ -256,6 +313,7 @@ const api: SandboxApi = {
   show,
   hudModel,
   abilities: (kind) => monsterAbilities(kind),
+  objectiveFaded: () => !!document.querySelector('.es-hud-obj.is-faded'),
   async hudMutations(n, scenario = 'same') {
     const change = (mm: HudModel, i: number) => {
       if (scenario === 'timer') mm.timeLeft -= i / 60;

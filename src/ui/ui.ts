@@ -11,10 +11,11 @@ import { Hud } from './hud';
 import { CamHud, PingWheel, Scoreboard, Toasts } from './overlays';
 import { keyLabel } from './format';
 import { hasString, t } from '../core/strings';
-import { loadSettings, onSaved } from '../persist/store';
+import { helpSeen, loadSettings, markHelpSeen, onSaved } from '../persist/store';
+import { ClickToPlay, ControlCard, HintLine, hintDef, hintRead } from './help';
 import { abilityReaches } from './catalog';
 import type {
-  AbilityHitAt, ArchiveModel, BackHandler, BrightnessHandlers, CamHudModel, DebriefHandlers, DebriefModel, EndingHandlers, ErrorHandlers,
+  AbilityHitAt, ArchiveModel, BackHandler, BrightnessHandlers, CamHudModel, ClickToPlayHandlers, DebriefHandlers, DebriefModel, EndingHandlers, ErrorHandlers, HintId,
   HudModel, JoinHandlers, LobbyHandlers, LobbyModel, MainMenuHandlers, MainMenuModel, NoteReaderHandlers, PauseHandlers,
   PauseModel, PingWheelModel, ProfileHandlers, ProfileModel, ScoreboardModel, ScreenId, SettingsHandlers, SettingsModel,
   ToastKind, UnlocksHandlers, UnlocksModel,
@@ -35,7 +36,24 @@ import { ArchiveScreen } from './screens/archive';
 
 export type UiSound = 'ui_click' | 'ui_hover';
 
+const INPUT_EVENTS = ['keydown', 'keyup', 'mousedown', 'mouseup'] as const;
+/** actions whose keys walk the body (the HUD's stillness clock: looking around with the mouse is standing still) */
+const MOVE_ACTIONS: readonly string[] = UI_CFG.hud.moveActions;
+
 const NO_LINES: readonly [] = [];
+
+/** ?debug=1 (the same rule as client/params.ts: present and not '0' / 'false'): raw error codes are shown */
+function urlDebug(): boolean {
+  try {
+    const q = new URLSearchParams(globalThis.location?.search ?? '');
+    return q.has('debug') && q.get('debug') !== '0' && q.get('debug') !== 'false';
+  } catch { return false; }
+}
+
+/** One survivor in the lobby's next round (co-op with a single player): the Sim's own solo rule (sim solo = one survivor). */
+export function lobbyIsSolo(m: LobbyModel): boolean {
+  return m.role === 'solo' || (m.lobby.mode !== 'hunt' && m.lobby.players.length === 1);
+}
 
 export class UI {
   readonly root: HTMLElement;
@@ -43,6 +61,13 @@ export class UI {
   onSound: ((id: UiSound) => void) | null = null;
   /** true while the settings screen waits for a key to bind (the game must ignore input) */
   capturingInput = false;
+  /**
+   * One survivor (solo wording: loading steps, HUD lines, no revive ring). null = inferred from the last lobby()
+   * model (lobbyIsSolo). HudModel.solo and DebriefModel.solo still win per call.
+   */
+  solo: boolean | null = null;
+  /** raw error codes under error screens (default: the page's ?debug=1) */
+  debug = urlDebug();
 
   private hudLayer = el('div.es-layer.es-layer-hud');
   private camLayer = el('div.es-layer.es-layer-cam');
@@ -61,6 +86,14 @@ export class UI {
   private board: Scoreboard | null = null;
   private toasts = new Toasts();
   private bindings = loadSettings().bindings;
+  private lobbySolo = false;
+  private card: ControlCard | null = null;
+  private hintLine = new HintLine();
+  private play: ClickToPlay | null = null;
+  /** the UI's own 'once' hint on screen, marked seen in progress only once it stayed up its hold */
+  private onceHint: string | null = null;
+  /** codes held right now that are bound to ui.json hud.moveActions (keyboard or mouse buttons) */
+  private moveCodes = new Set<string>();
   private reader: NoteReader;
   private offSaved: () => void;
   private onKey = (e: KeyboardEvent) => {
@@ -71,6 +104,33 @@ export class UI {
     e.preventDefault();
     e.stopImmediatePropagation();
     s.onEsc();
+  };
+
+  /**
+   * Keys and mouse buttons (capture, passive): which walking keys are held (the HUD's stillness clock: the objective
+   * comes back after the player stands still; the mouse never counts), the control card's dismissal, and the
+   * scoreboard key (Tab) bringing every HUD line back, whatever the client does with that key.
+   */
+  private onInput = (e: Event) => {
+    const key = e.type === 'keydown' || e.type === 'keyup';
+    const code = key ? (e as KeyboardEvent).code : `Mouse${(e as MouseEvent).button}`;
+    const down = e.type === 'keydown' || e.type === 'mousedown';
+    // a release always counts (the key may have been rebound while held); a press only on a walking key
+    if (!down) { if (this.moveCodes.delete(code) && this.hudView) this.hudView.moveHeld = this.moveCodes.size > 0; return; }
+    if (MOVE_ACTIONS.some((a) => (this.bindings[a] ?? []).includes(code))) {
+      this.moveCodes.add(code);
+      if (this.hudView) this.hudView.moveHeld = true;
+    }
+    const now = performance.now() / 1000;
+    this.card?.dismiss(now);
+    if (this.capturingInput || this.current || !this.hudView) return;
+    if ((this.bindings.scoreboard ?? []).includes(code)) this.hudView.reveal(now);
+  };
+
+  /** the window lost the keys (blur, hidden tab): no key-up will come, nothing is held */
+  private onRelease = (e: Event) => {
+    if (e.type === 'blur' || document.visibilityState === 'hidden') this.moveCodes.clear();
+    if (this.hudView) this.hudView.moveHeld = this.moveCodes.size > 0;
   };
 
   constructor(parent: HTMLElement = document.body) {
@@ -85,6 +145,10 @@ export class UI {
     this.overlayLayer.append(this.reader.el);
     parent.append(this.root);
     addEventListener('keydown', this.onKey, true);
+    for (const type of INPUT_EVENTS) addEventListener(type, this.onInput, { capture: true, passive: true });
+    addEventListener('blur', this.onRelease);
+    document.addEventListener('visibilitychange', this.onRelease);
+    this.hudLayer.append(this.hintLine.el);
     // rebound keys: HUD lines that name a key (hunter hints) are rebuilt
     this.offSaved = onSaved('settings', (s) => { this.bindings = s.bindings; this.hudView?.keysChanged(); });
     // UI sounds by delegation: any enabled button in a screen.
@@ -101,6 +165,9 @@ export class UI {
 
   /** id of the open screen, or null when only the HUD (or nothing) is showing */
   get screen(): ScreenId | null { return this.current?.id ?? null; }
+
+  /** solo wording in effect: the explicit flag, else the last lobby's */
+  get isSolo(): boolean { return this.solo ?? this.lobbySolo; }
 
   /** label of the first key bound to an action, for prompts like "[E] ..." (short form) */
   key(action: string, short = true): string { return keyLabel(this.bindings[action]?.[0] ?? '', short); }
@@ -153,7 +220,11 @@ export class UI {
     this.focusSoon(p.s);
   }
 
-  mainMenu(h: MainMenuHandlers, model: MainMenuModel | null = null): void { this.open('menu', mainMenuScreen(h, model)); }
+  /** The main menu: any lobby is left, so the last lobby's solo context goes (a room for friends is not solo). */
+  mainMenu(h: MainMenuHandlers, model: MainMenuModel | null = null): void {
+    this.lobbySolo = false;
+    this.open('menu', mainMenuScreen(h, model));
+  }
 
   /** Name/outfit picker (first launch, menu, lobby). Opened over the lobby it is the lobby's child (see top). */
   profile(model: ProfileModel, h: ProfileHandlers): void {
@@ -173,13 +244,17 @@ export class UI {
     this.parked = parent;
   }
 
-  joinDialog(code: string, h: JoinHandlers): void { this.open('join', joinScreen(code, h)); }
+  joinDialog(code: string, h: JoinHandlers): void {
+    this.lobbySolo = false; // joining someone: never one player
+    this.open('join', joinScreen(code, h));
+  }
 
   /**
    * Called on every lobby change; patches the open lobby in place. While the lobby's child (profile editor) is open,
    * the lobby underneath is updated and the editor stays.
    */
   lobby(model: LobbyModel, h: LobbyHandlers): void {
+    this.lobbySolo = lobbyIsSolo(model);
     if (this.current?.id === 'lobby') { (this.current.s as LobbyScreen).update(model, h); return; }
     if (this.parked?.id === 'lobby') { (this.parked.s as LobbyScreen).update(model, h); return; }
     this.open('lobby', new LobbyScreen(model, h));
@@ -193,8 +268,9 @@ export class UI {
 
   /** Progress 0..1 and a strings key for the current step; repeated calls update in place. */
   loading(f01: number, labelKey: string): void {
-    const s = this.current?.id === 'loading' ? (this.current.s as LoadingScreen) : this.open('loading', new LoadingScreen());
-    s.update(f01, labelKey);
+    const s = this.current?.id === 'loading' ? (this.current.s as LoadingScreen) : this.open('loading', new LoadingScreen(this.isSolo));
+    // one player: a step about "the others" reads its solo variant (<key>.solo) when there is one
+    s.update(f01, this.isSolo && hasString(`${labelKey}.solo`) ? `${labelKey}.solo` : labelKey);
   }
 
   /** In solo the client also pauses the Sim (session.setPaused); the screen says which of the two it is. */
@@ -255,7 +331,7 @@ export class UI {
   credits(h: BackHandler, assets?: readonly LicenceRow[], backLabel?: string): void { this.open('credits', creditsScreen(h, assets, backLabel)); }
 
   /** key: a NetErrorCode ('ice_failed') or a strings key ('err.ice_failed'); unknown codes show err.unknown. */
-  error(key: string, h: ErrorHandlers, params?: Record<string, string | number>): void { this.open('error', errorScreen(key, h, params)); }
+  error(key: string, h: ErrorHandlers, params?: Record<string, string | number>): void { this.open('error', errorScreen(key, h, params, this.debug)); }
 
   // ───────────── in round ─────────────
 
@@ -264,17 +340,37 @@ export class UI {
     if (!model) {
       this.reader.close();
       if (this.hudView) { this.hudView.dispose(); this.hudView.el.remove(); this.hudView = null; }
+      this.controlCard(false);
+      this.hintLine.clear();
+      this.clickToPlay(null);
       return;
     }
-    // downed, caught, out: the paper drops (the catch is its own moment)
-    if (model.life !== 'alive' && this.reader.open) this.reader.close();
+    // downed, caught, out: the paper drops, and the help steps aside (the catch is its own moment)
+    if (model.life !== 'alive') {
+      if (this.reader.open) this.reader.close();
+      if (this.card) this.controlCard(false);
+      if (this.hintLine.id) this.hintLine.clear();
+    }
     if (!this.hudView) {
       this.hudView = new Hud();
       this.hudView.pingKey = () => this.key('ping');
       this.hudView.keyOf = (action) => this.key(action);
+      this.hudView.moveHeld = this.moveCodes.size > 0;
+      // the first time the objective line fades on this profile: "Tab: the objective, whenever you need it"
+      this.hudView.onObjectiveFaded = () => { if (!this.card && !this.hintLine.id) this.hint('objective', { once: true }); };
       this.hudView.prompt(this.promptText);
-      this.hudLayer.append(this.hudView.el);
+      this.hudLayer.prepend(this.hudView.el);
     }
+    this.hudView.solo = this.isSolo;
+    const now = performance.now() / 1000;
+    if (this.card && !this.card.tick(now)) { this.card.el.remove(); this.card = null; }
+    // the UI's own 'once' hint counts as seen only once it stayed up its hold; replaced sooner (a client hint), it is
+    // not marked and comes back at a later fade
+    if (this.onceHint) {
+      if (this.hintLine.id !== this.onceHint) this.onceHint = null;
+      else if (hintRead(now, this.hintLine.since)) { markHelpSeen(`hint.${this.onceHint}`); this.onceHint = null; }
+    }
+    this.hintLine.tick(now);
     // a screen over the round (the pause menu a real round opens behind, settings): the fade clocks do not run
     if (this.current) this.hudView.wake();
     this.hudView.update(model);
@@ -311,6 +407,63 @@ export class UI {
   }
 
   toast(text: string, kind: ToastKind = 'info'): void { this.toasts.add(text, kind); }
+
+  /** Every faded HUD line comes back for its hold (what the scoreboard key does; the client may call it too). */
+  revealHud(): void { this.hudView?.reveal(); }
+
+  /**
+   * The control card (ui.json help.card): a few key caps and what they do, at the left of the view. WHEN is the
+   * caller's call: on=true draws it (opts.once: only if this profile has not seen it, persist progress.seen 'card',
+   * and marks it); it stays help.card.holdS, and after dismissAfterS any key or mouse button sends it away.
+   * on=false removes it now. Returns whether it is showing.
+   */
+  controlCard(on: boolean, opts: { once?: boolean } = {}): boolean {
+    if (!on) { if (this.card) { this.card.el.remove(); this.card = null; } return false; }
+    if (this.card) return true;
+    if (opts.once) { if (helpSeen('card')) return false; markHelpSeen('card'); }
+    this.card = new ControlCard((a) => this.key(a), performance.now() / 1000);
+    this.hudLayer.append(this.card.el);
+    return true;
+  }
+
+  /** the control card is on screen (fading out counts until it is gone) */
+  get controlCardUp(): boolean { return !!this.card; }
+
+  /**
+   * A contextual hint line (ui.json help.hints.list, strings ui.hint.<id>, {key} = the key bound to its keyAction).
+   * WHEN is the caller's call (the client: dark with the torch off, a shot to take, a dying battery, a chase near a
+   * hide spot; it remembers what a profile has seen through persist helpSeen / markHelpSeen, 'hint.<id>').
+   * opts.once: the UI checks progress.seen itself and marks it once the line stayed up its hold (help.hints.holdS;
+   * the UI's own 'objective' hint when the objective line fades). A new hint replaces the one showing (a 'once' hint
+   * replaced sooner is not marked). Returns whether it is showing now.
+   */
+  hint(id: HintId | string, opts: { once?: boolean } = {}): boolean {
+    const d = hintDef(id);
+    if (!d) return false;
+    if (this.hintLine.id === id) return true;
+    if (opts.once && helpSeen(`hint.${id}`)) return false;
+    this.hintLine.show(id, d.keyAction ? t(d.key, { key: this.key(d.keyAction) }) : t(d.key), performance.now() / 1000);
+    this.onceHint = opts.once ? id : null;
+    return true;
+  }
+
+  /** id of the hint on screen, or null */
+  get hintShown(): string | null { return this.hintLine.id; }
+
+  /**
+   * "Click to play" over the round (the mouse is not captured): h.play() runs inside the click that closes it (a user
+   * gesture, where the client may request the pointer lock). With h.menu the veil also offers Esc (it closes the veil
+   * and runs menu()); without it Esc is not mentioned. null closes it. Not a screen: the HUD stays under it.
+   */
+  clickToPlay(h: ClickToPlayHandlers | null): void {
+    if (this.play) { this.play.dispose(); this.play.el.remove(); this.play = null; }
+    if (!h) return;
+    this.play = new ClickToPlay(h, () => this.clickToPlay(null));
+    this.overlayLayer.append(this.play.el);
+  }
+
+  /** the "click to play" veil is up */
+  get clickToPlayOpen(): boolean { return !!this.play; }
 
   /**
    * Survivors: a monster player used an ability (GameEvent 'ability' that is not ours). Shows a short line over the
@@ -354,6 +507,9 @@ export class UI {
     this.clear();
     this.reader.dispose();
     removeEventListener('keydown', this.onKey, true);
+    for (const type of INPUT_EVENTS) removeEventListener(type, this.onInput, { capture: true });
+    removeEventListener('blur', this.onRelease);
+    document.removeEventListener('visibilitychange', this.onRelease);
     this.offSaved();
     this.root.remove();
   }

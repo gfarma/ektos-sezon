@@ -3,11 +3,11 @@
 // Again / Back to lobby / Menu.
 import { hasString, t } from '../../core/strings';
 import { el, setText } from '../dom';
-import { clipTitle, clockMS, points } from '../format';
+import { clipTitle, clockMS, points, tn } from '../format';
 import { newlyAffordable, noteById } from '../catalog';
 import { allNotesFound, isAvailable } from '../../persist/unlocks';
 import type { ClipRef } from '../../sim/types';
-import type { DebriefHandlers, DebriefModel } from '../models';
+import type { DebriefHandlers, DebriefModel, DebriefPlayer } from '../models';
 import { button, screen, type Screen } from './common';
 import UI_CFG from '../ui.json';
 
@@ -55,6 +55,61 @@ export function segmentFractions(clips: readonly Pick<ClipRef, 't0' | 't1'>[], m
     if (!changed) return d.map((_, i) => (fixed[i] ? floor : share(i)));
   }
   return d.map(() => 1 / n);
+}
+
+/** One survivor played: the model's flag, else co-op with a single survivor in the roster (the Sim's own rule). */
+export function debriefSolo(m: Pick<DebriefModel, 'solo' | 'mode' | 'players'>): boolean {
+  return m.solo ?? (m.mode !== 'hunt' && m.players.filter((p) => p.role !== 'monster').length === 1);
+}
+
+/** The local player played the monster (Hunt mode). */
+export function localHunter(m: Pick<DebriefModel, 'mode' | 'players'>): boolean {
+  return m.mode === 'hunt' && m.players.some((p) => p.isLocal && p.role === 'monster');
+}
+
+/** Times the survivors went down this round: in Hunt mode, the monster's catches. */
+export function catchesOf(players: readonly DebriefPlayer[]): number {
+  return players.filter((p) => p.role !== 'monster').reduce((a, p) => a + Math.max(0, p.stats.downs | 0), 0);
+}
+
+/**
+ * Title and the line under it (strings keys + params). Survivors: the outcome (solo: its singular form
+ * outcome.<o>.solo when there is one), plus who won in Hunt mode and the shot line. The monster player: their own
+ * result in the second person ("You won: you caught them all" / "They got away"), no shot line (it was theirs to stop,
+ * not to take), and how many of the survivors they caught at least once.
+ */
+export function debriefHeadline(m: DebriefModel): { title: string; subs: Array<{ key: string; params?: Record<string, string | number> }> } {
+  if (localHunter(m)) {
+    const surv = m.players.filter((p) => p.role !== 'monster');
+    const total = surv.length;
+    const escaped = surv.filter((p) => p.stats.escaped).length;
+    const caught = surv.filter((p) => p.stats.downs > 0).length;
+    if (m.monsterWon) {
+      return { title: 'debrief.hunter.won', subs: [{ key: escaped === 0 && caught === total ? 'debrief.hunter.won.all' : 'debrief.hunter.won.closed' }] };
+    }
+    const title = escaped >= total ? 'debrief.hunter.lost.all' : escaped === 1 ? 'debrief.hunter.lost.one' : 'debrief.hunter.lost';
+    return { title, subs: caught > 0 ? [{ key: 'debrief.hunter.caught', params: { n: caught, total } }] : [] };
+  }
+  const base = `outcome.${m.outcome}`;
+  // outcome.* strings belong to the sim workstream (objectives.el.json); a generic title if they are missing
+  const title = debriefSolo(m) && hasString(`${base}.solo`) ? `${base}.solo` : hasString(base) ? base : 'debrief.title';
+  const subs: Array<{ key: string }> = [];
+  if (m.mode === 'hunt') subs.push({ key: m.monsterWon ? 'debrief.hunt.monster_won' : 'debrief.hunt.survivors_won' });
+  const shot = shotLineKey(m);
+  if (shot) subs.push({ key: shot });
+  return { title, subs };
+}
+
+/** Stat columns of the table (strings debrief.col.<id>). The monster player sees whom they caught; solo has no revives. */
+export function debriefColumns(m: DebriefModel): string[] {
+  if (localHunter(m)) return ['player', 'caught', 'points'];
+  return debriefSolo(m) ? ['player', 'shots', 'downs', 'time', 'points'] : ['player', 'shots', 'downs', 'revives', 'time', 'points'];
+}
+
+/** The first max notices, and how many more there are (a round with many points crosses many prices at once). */
+export function capNotices<T>(list: readonly T[], max: number = UI_CFG.debrief.maxAffordable): { shown: T[]; more: number } {
+  const n = Math.max(0, Math.floor(max));
+  return list.length <= n ? { shown: [...list], more: 0 } : { shown: list.slice(0, Math.max(0, n - 1)), more: list.length - Math.max(0, n - 1) };
 }
 
 type ReelState = 'loading' | 'playing' | 'done';
@@ -121,31 +176,39 @@ export class DebriefScreen implements Screen {
       clips.append(li);
     });
     this.buildStrip();
-    const head = el('tr', null, ...['player', 'shots', 'downs', 'revives', 'time', 'points'].map((k, i) =>
-      el('th', { class: i ? 'is-num' : '', text: t(`debrief.col.${k}`) })));
+    const cols = debriefColumns(m);
+    const head = el('tr', null, ...cols.map((k, i) =>
+      el('th', { class: i ? 'is-num' : '', 'data-col': k, text: t(`debrief.col.${k}`) })));
     const body = el('tbody');
+    const caughtTotal = catchesOf(m.players);
+    const cell: Record<string, (p: DebriefPlayer) => string> = {
+      shots: (p) => String(p.stats.shots), downs: (p) => String(p.stats.downs), revives: (p) => String(p.stats.revives),
+      time: (p) => clockMS(p.stats.timeAlive), points: (p) => points(p.stats.points),
+      // the monster player's own row: every catch; a survivor's row: how often the monster caught them
+      caught: (p) => String(p.role === 'monster' ? caughtTotal : p.stats.downs),
+    };
     for (const p of m.players) {
       const s = p.stats;
       // long names end in an ellipsis (full name in the title), the notes after them stay readable
       const name = el('td', null, el('div.es-namecell', null, el('span.es-pname', { text: p.name, title: p.name }),
         s.escaped ? el('span.es-faded.es-small', { text: `(${t('debrief.escaped')})` }) : null,
         p.role === 'monster' ? el('span.es-role', { text: t('ui.role.monster') }) : null));
-      body.append(el('tr', { class: p.isLocal ? 'is-local' : '', 'data-player': p.id }, name,
-        el('td.is-num', { text: String(s.shots) }), el('td.is-num', { text: String(s.downs) }), el('td.is-num', { text: String(s.revives) }),
-        el('td.is-num', { text: clockMS(s.timeAlive) }), el('td.is-num', { text: points(s.points) })));
+      const row = el('tr', { class: p.isLocal ? 'is-local' : '', 'data-player': p.id }, name);
+      const mid = cols.slice(1, -1);
+      if (p.role === 'monster' && !cols.includes('caught')) {
+        // survivors read the monster's row as its catches (a monster has no shots, falls, revives or time alive)
+        row.append(el('td.is-num.es-monster-cell', { colspan: mid.length, text: tn('debrief.monster_caught', caughtTotal) }));
+      } else for (const c of mid) row.append(el('td.is-num', { 'data-col': c, text: cell[c](p) }));
+      row.append(el('td.is-num', { 'data-col': 'points', text: cell.points(p) }));
+      body.append(row);
     }
     const reelBlock = el('div.es-reel-block', null, this.reel, m.clips.length ? strip : null, m.clips.length ? capRow : null);
     const left = el('div.es-debrief-left', null, reelBlock, clips, el('div.es-debrief-stats.es-scroll', null, el('table.es-table', null, el('thead', null, head), body)));
 
     // ── right: outcome, points, notices, actions ──
-    const outcomeKey = `outcome.${m.outcome}`;
-    // outcome.* strings belong to the sim workstream (objectives.el.json); a generic title if they are missing
-    const title = el('h1.es-outcome', { text: hasString(outcomeKey) ? t(outcomeKey) : t('debrief.title') });
-    const subs: string[] = [];
-    if (m.mode === 'hunt') subs.push(t(m.monsterWon ? 'debrief.hunt.monster_won' : 'debrief.hunt.survivors_won'));
-    const shot = shotLineKey(m);
-    if (shot) subs.push(t(shot));
-    const outcome = el('div', null, title, el('p.es-outcome-sub', { text: subs.join(' ') }));
+    const hl = debriefHeadline(m);
+    const title = el('h1.es-outcome', { text: t(hl.title), 'data-key': hl.title });
+    const outcome = el('div', null, title, el('p.es-outcome-sub', { text: hl.subs.map((x) => t(x.key, x.params)).join(' ') }));
     const pts = el('div.es-points', null,
       el('div.es-faded', { text: t('debrief.points.label') }),
       el('div.es-points-big', { text: t('debrief.points.earned', { n: points(m.points.earned) }) }),
@@ -155,7 +218,10 @@ export class DebriefScreen implements Screen {
     for (const id of newNotes) notices.append(el('li', { text: t('debrief.unlock.note', { title: noteById(id)!.title }) }));
     // this round's notes completed the Archive: the true ending is open
     if (newNotes.length && allNotesFound(m.progress)) notices.append(el('li.is-finale', { text: t(isAvailable('floors', 'finale') ? 'ui.archive.all_found' : 'ui.archive.all_found_soon') }));
-    for (const a of newlyAffordable(m.points.before, m.points.after, m.progress)) notices.append(el('li', { text: t('debrief.unlock.affordable', { name: a.name }) }));
+    // cheaper prices (DECISIONS 19) mean one good round can cross many of them: the first few, then "and n more"
+    const afford = capNotices(newlyAffordable(m.points.before, m.points.after, m.progress));
+    for (const a of afford.shown) notices.append(el('li', { text: t('debrief.unlock.affordable', { name: a.name }) }));
+    if (afford.more > 0) notices.append(el('li.es-faded', { text: tn('debrief.unlock.affordable_more', afford.more) }));
     const actions = el('div.es-debrief-actions');
     const again = h.again ? button(t('debrief.again'), () => h.again?.(), 'is-primary') : null;
     const lobby = h.lobby ? button(t('debrief.lobby'), () => h.lobby?.()) : null;

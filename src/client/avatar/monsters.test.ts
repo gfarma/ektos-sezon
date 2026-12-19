@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import { NodeIO } from '@gltf-transform/core';
 import { cloneHeld, parseGLB, setAvatarAssets } from './assets';
+import { parseGLBFileNoTextures } from './testglb';
 import { HumanoidView, outfitTable, resolveOutfit } from './humanoid';
 import { MonsterView } from './clerk';
 import { MannequinPresenter } from './mannequin';
@@ -15,13 +16,12 @@ import { LAYER } from '../../render/layers';
 import ANIM from './anim.json';
 import type { MonsterKind, MonsterPose, MonsterSnap } from '../../sim/types';
 
-const fs = (await import(/* @vite-ignore */ `node:${'fs'}`)) as { readFileSync(p: string): Uint8Array };
 const toAB = (b: Uint8Array): ArrayBuffer => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
 // held.glb (kit-props) with its textures stripped (GLTFLoader cannot decode the JPEG AO in Node)
 const io = new NodeIO();
 const heldDoc = await io.read('public/assets/models/held.glb');
 for (const t of heldDoc.getRoot().listTextures()) t.dispose();
-setAvatarAssets(await parseGLB(toAB(fs.readFileSync('public/assets/models/characters.glb'))), await parseGLB(toAB(await io.writeBinary(heldDoc))));
+setAvatarAssets(await parseGLBFileNoTextures('public/assets/models/characters.glb'), await parseGLB(toAB(await io.writeBinary(heldDoc))));
 
 const DT = 1 / 30;
 const deg = (r: number): number => (r * 180) / Math.PI;

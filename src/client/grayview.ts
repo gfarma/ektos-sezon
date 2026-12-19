@@ -26,6 +26,14 @@ export interface LevelView {
   compile?(renderer: THREE.WebGLRenderer, camera: THREE.Camera, scene?: THREE.Object3D): void;
   /** real view only: the level's fixed ambient fill (LightPool.setAmbient adds it once per round) */
   ambient?(): { color: number; intensity: number };
+  /** real view only (wave 4): where an entity stands (doors swing away from whoever opens them) */
+  setLocator?(fn: ((id: string) => Vec3 | null) | null): void;
+  /** real view only (wave 4): open door leaves become solids of the client's collision (the camera never enters one) */
+  bindCollision?(c: { setDoorLeaves(id: EntityId, boxes: SolidBox[] | null): void } | null): void;
+  /** real view only (wave 4): the exit objective is done: the panel lights, the fixtures on the way out come on */
+  powerOn?(onFixture?: (id: EntityId, mode: LightMode) => void): void;
+  /** real view only (wave 4, DECISIONS 23): the outside behind the emergency exit, or null */
+  outside?(): { door: Vec3; porch: Vec3; out: Vec3; edge: Vec3; terraceY: number; lookBack: Vec3 } | null;
 }
 export type BuildLevelView = (layout: LevelLayout, ctx: { renderer: THREE.WebGLRenderer; quality: QualityPreset; onProgress?(f: number): void }) => Promise<LevelView>;
 

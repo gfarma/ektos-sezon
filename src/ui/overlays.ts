@@ -165,7 +165,7 @@ export class Scoreboard {
     const head = el('thead', null, el('tr', null,
       el('th', { text: t('ui.score.player') }), el('th', { text: t('ui.score.state') }),
       el('th', { class: 'is-num', text: t('ui.score.shots') }), el('th', { class: 'is-num', text: t('ui.score.downs') }),
-      el('th', { class: 'is-num', text: t('ui.score.revives') })));
+      el('th', { class: 'is-num', 'data-col': 'revives', text: t('ui.score.revives') })));
     this.el = el('div.es-board', null,
       el('div.es-board-head', null, this.meta, this.time),
       this.obj.el,
@@ -181,7 +181,11 @@ export class Scoreboard {
     this.built = true;
     this.meta3 = [m.floor, m.monster, m.mode];
     this.rows = m.rows.map((r) => ({ ...r }));
-    setText(this.meta, `${unlockName('floors', m.floor)}, ${unlockName('monsters', m.monster)}, ${t(`lobby.mode.${m.mode}`)}`);
+    // one survivor (solo): nobody can raise anybody, no revives column (the Sim's solo rule: co-op, one survivor),
+    // and the header says "alone", not "co-op"
+    const solo = m.mode !== 'hunt' && m.rows.filter((r) => r.role !== 'monster').length === 1;
+    setClass(this.el, 'is-solo', solo);
+    setText(this.meta, `${unlockName('floors', m.floor)}, ${unlockName('monsters', m.monster)}, ${t(solo ? 'lobby.title.solo' : `lobby.mode.${m.mode}`)}`);
     this.body.textContent = '';
     for (const r of m.rows) {
       const state = r.role === 'monster'
@@ -192,7 +196,7 @@ export class Scoreboard {
         r.connected ? null : el('span.es-faded.es-small', { text: `(${t('ui.score.offline')})` })));
       const tr = el('tr', { class: r.isLocal ? 'is-local' : '' }, name, el('td', null, state),
         el('td', { class: 'is-num', text: String(r.shots) }), el('td', { class: 'is-num', text: String(r.downs) }),
-        el('td', { class: 'is-num', text: String(r.revives) }));
+        el('td', { class: 'is-num', 'data-col': 'revives', text: String(r.revives) }));
       this.body.append(tr);
     }
   }

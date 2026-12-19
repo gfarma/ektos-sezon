@@ -11,7 +11,7 @@
 import type { EntityId, MonsterSnap, PingKind, PlayerId, Vec3 } from '../types';
 import { AI, MIMIC, TUNING, type Range } from '../params';
 import { dist2, withY } from '../geom';
-import { camViewAny } from '../camview';
+import { camViewAny, losSlack } from '../camview';
 import { HunterBrain, type BrainInit } from './hunter';
 import type { AIWorld, HeardNoise, MonsterDebug, SurvivorView } from './world';
 
@@ -38,11 +38,22 @@ export class MimicBrain extends HunterBrain {
   private placeT = 0;
   private placeFar = false;
   readonly fakePings: Array<{ t: number; from: PlayerId; kind: PingKind }> = [];
+  /** Solo imitation package (director.json mimic.solo): the next beat, when (seconds of play), what played. */
+  private pkgIdx = 0;
+  private pkgAt = -1;
+  readonly beatsPlayed: Array<{ t: number; beat: string }> = [];
+  private echo: { until: number; pid: PlayerId; hist: Array<{ t: number; pos: Vec3; gait: string }>; acc: number; last: Vec3 | null } | null = null;
+  echoSteps = 0;
 
   constructor(init: BrainInit) { super(init); }
 
+  /** The director's peaks do not move the Guest while it imitates (it has its own beats). */
+  override call(w: AIWorld, pos: Vec3): boolean { return this.mode === 'hunt' ? super.call(w, pos) : false; }
+  override stage(w: AIWorld, victim: PlayerId): boolean { return this.mode === 'hunt' ? super.stage(w, victim) : false; }
+
   /** Round start: copy the look of one survivor (roster order, seeded pick). */
   override start(w: AIWorld): void {
+    super.start(w);
     const roster = w.roster();
     if (!roster.length) return;
     const r = this.rng.pick(roster);
@@ -70,6 +81,7 @@ export class MimicBrain extends HunterBrain {
       this.ai = 'dormant'; this.pose = 'still'; this.updateHead(dt); return;
     }
     const survivors = w.survivors();
+    if (this.staged) { this.doStaged(w, dt, survivors); this.updateHead(dt); this.pose = 'still'; this.echoTick(w); return; }
     this.sense(w, dt, survivors, heard);
     if (w.relentless) { this.startHunt(w, null, 'relentless'); return; }
     const reveal = this.checkTriggers(w, dt, survivors);
@@ -77,8 +89,9 @@ export class MimicBrain extends HunterBrain {
     this.ai = 'patrol';
     this.targetId = null;
     this.imitate(w, dt, survivors);
-    this.fakePing(w, survivors);
-    this.openDoorNear(w, survivors);
+    if (this.isSolo(w, survivors)) this.soloPackage(w, survivors);
+    else { this.fakePing(w, survivors); this.openDoorNear(w, survivors); }
+    this.echoTick(w);
     this.updateHead(dt);
     this.pose = this.movedLast > 1e-4 ? (this.speedNow >= AI.runPoseSpeed ? 'run' : 'walk') : 'still';
   }
@@ -96,9 +109,11 @@ export class MimicBrain extends HunterBrain {
       if (this.faceT[s.id] >= MIMIC.faceRevealS && s.life === 'alive') return { pid: s.id, why: 'face' };
     }
     if (w.time - this.huntEndedAt < MIMIC.huntCooldownS) return null;
-    if (w.solo || survivors.length === 1) {
+    if (this.isSolo(w, survivors)) {
+      // solo: it hunts once its imitation package has played and soloGraceS passed (or at latestHuntS anyway)
       const s = alive[0];
-      return s && w.playTime >= MIMIC.soloGraceS ? { pid: s.id, why: 'alone' } : null;
+      const ready = (this.pkgIdx >= MIMIC.solo.beats.length && w.playTime >= MIMIC.soloGraceS) || w.playTime >= MIMIC.solo.latestHuntS;
+      return s && ready ? { pid: s.id, why: 'alone' } : null;
     }
     // Alone: no other alive survivor within aloneM (only when there are at least two alive: the last one standing is
     // hunted like by any other monster, not by this rule alone).
@@ -117,11 +132,12 @@ export class MimicBrain extends HunterBrain {
     this.faceT = {};
     if (pid) {
       const sn = this.cfg.senses;
-      // Revealed by the camera: it knows it was seen, it charges. Alone: it closes in (stalk first).
+      // Revealed by the camera: it knows it was seen, it charges (the spotted moment and its warning first: only a
+      // warned survivor can be caught, DECISIONS 17). Alone: it closes in (stalk first).
       this.notice.set(pid, why === 'face' ? sn.chaseThreshold : sn.stalkThreshold);
       const s = w.survivors().find((q) => q.id === pid);
       if (s) this.lastKnown[pid] = { pos: { ...s.pos }, t: this.t };
-      if (why === 'face') this.enterChase(pid); else this.enterStalk(w, pid);
+      this.enterStalk(w, pid, { charge: why === 'face' });
     }
   }
 
@@ -130,6 +146,77 @@ export class MimicBrain extends HunterBrain {
     this.huntEndedAt = w.time;
     this.trigger = null;
     for (const s of w.survivors()) this.notice.set(s.id, 0);
+  }
+
+  // ───────────────────────────── the solo imitation package ─────────────────────────────
+
+  private isSolo(w: AIWorld, survivors: readonly SurvivorView[]): boolean { return w.solo || survivors.length === 1; }
+
+  /** One beat at a time (director.json mimic.solo): echo, door, ping, figure. A beat that cannot happen now waits retryS. */
+  private soloPackage(w: AIWorld, survivors: readonly SurvivorView[]): void {
+    const S = MIMIC.solo;
+    const v = survivors.find((s) => s.life === 'alive' && !s.hiddenIn);
+    if (!v) return;
+    if (this.pkgAt < 0) this.pkgAt = this.rand(S.firstBeatS as Range);
+    if (this.pkgIdx >= S.beats.length || w.playTime < this.pkgAt) return;
+    const beat = S.beats[this.pkgIdx];
+    let ok: boolean;
+    if (beat === 'echo') { this.echo = { until: w.time + S.echoS, pid: v.id, hist: [], acc: 0, last: null }; ok = true; }
+    else if (beat === 'door') ok = this.doorFoundOpen(w, v);
+    else if (beat === 'ping') ok = this.pingWhereNobodyIs(w, v);
+    else if (beat === 'figure') ok = super.stage(w, v.id);
+    else ok = true;
+    if (ok) { this.beatsPlayed.push({ t: Math.round(w.playTime * 10) / 10, beat }); this.pkgIdx++; this.pkgAt = w.playTime + this.rand(S.gapS as Range); }
+    else this.pkgAt = w.playTime + S.retryS;
+  }
+
+  /** Echo: each stride the survivor walks or runs comes back delayS later, from where they were then (behind them). */
+  private echoTick(w: AIWorld): void {
+    const e = this.echo;
+    if (!e) return;
+    const v = w.survivors().find((s) => s.id === e.pid);
+    if (!v || v.life !== 'alive' || w.time > e.until + MIMIC.solo.delayS) { this.echo = null; return; }
+    if (w.time <= e.until) e.hist.push({ t: w.time, pos: { ...v.pos }, gait: v.hiddenIn ? 'idle' : v.gait });
+    while (e.hist.length && e.hist[0].t <= w.time - MIMIC.solo.delayS) {
+      const h = e.hist.shift()!;
+      if (e.last) e.acc += dist2(e.last, h.pos);
+      e.last = h.pos;
+      const P = TUNING.player;
+      const stride = h.gait === 'run' ? P.speedRun * P.stepIntervalRun : h.gait === 'walk' ? P.speedWalk * P.stepIntervalWalk : Infinity;
+      if (e.acc >= stride) {
+        e.acc = 0;
+        this.echoSteps++;
+        w.cue({ kind: ECHO_STEP, pos: { ...h.pos, y: 0 }, params: { target: e.pid, gait: h.gait } }, e.pid);
+      } else if (!Number.isFinite(stride)) e.acc = 0;
+    }
+  }
+
+  /** A door the survivor closed (else one near their way), out of their sight and at least doorMinM away, is opened. */
+  private doorFoundOpen(w: AIWorld, v: SurvivorView): boolean {
+    const S = MIMIC.solo;
+    const cands = w.doors().filter((d) => !d.open && !d.locked && d.def.kind !== 'exit' && d.def.kind !== 'elevator'
+      && dist2(d.def.pos, v.pos) >= S.doorMinM && dist2(d.def.pos, v.pos) <= S.doorNearM
+      && !losSlack(w.collision, v.eye, withY(d.def.pos, AI.earHeight), TUNING.player.radius))
+      .sort((a, b) => Number(b.by === v.id) - Number(a.by === v.id) || dist2(a.def.pos, v.pos) - dist2(b.def.pos, v.pos) || (a.def.id < b.def.id ? -1 : 1));
+    const d = cands[0];
+    if (!d) return false;
+    w.openDoor(d.def.id, this.id);
+    return d.open;
+  }
+
+  /** A ping 'from' the survivor where nobody is: out of their sight, pingM away. */
+  private pingWhereNobodyIs(w: AIWorld, v: SurvivorView): boolean {
+    const [lo, hi] = MIMIC.solo.pingM as Range;
+    for (let k = 0; k < 20; k++) {
+      const p = w.nav.randomPoint(this.rng, (q) => { const d = dist2(q, v.pos); return d >= lo && d <= hi; });
+      const d = dist2(p, v.pos);
+      if (d < lo || d > hi || w.collision.lineOfSight(v.eye, withY(p, AI.earHeight))) continue;
+      const kind = this.rng.pick(MIMIC.pingKinds as PingKind[]);
+      this.fakePings.push({ t: w.time, from: v.id, kind });
+      w.fakePing(v.id, kind, p);
+      return true;
+    }
+    return false;
   }
 
   // ───────────────────────────── imitation ─────────────────────────────
@@ -275,14 +362,18 @@ export class MimicBrain extends HunterBrain {
   /** Seconds it has walked with a group (inside followDistM), reset when it leaves the band. */
   get groupT(): number { return this.withGroupT; }
 
-  override snapshot(): MonsterSnap { return { ...super.snapshot(), disguise: this.disguise ? { ...this.disguise } : null }; }
+  /** disguise.of: whose look it wears (net carries it since wave 3). */
+  override snapshot(): MonsterSnap { return { ...super.snapshot(), disguise: this.disguise ? { ...this.disguise, ...(this.disguiseOf ? { of: this.disguiseOf } : {}) } : null }; }
 
   override debug(): MonsterDebug {
     const d = super.debug();
-    d.detail = { ...d.detail, mode: this.mode, trigger: this.trigger, disguise: this.disguise, disguiseOf: this.disguiseOf, pingAt: this.pingAt, withGroupT: Math.round(this.withGroupT * 100) / 100, fakePings: this.fakePings.length };
+    d.detail = { ...d.detail, mode: this.mode, trigger: this.trigger, disguise: this.disguise, disguiseOf: this.disguiseOf, pingAt: this.pingAt, withGroupT: Math.round(this.withGroupT * 100) / 100, fakePings: this.fakePings.length, beats: this.beatsPlayed.slice(), echoSteps: this.echoSteps };
     return d;
   }
 }
+
+/** Scare kind of one echoed footstep (director.json scares.kinds lists it with weight 0). */
+export const ECHO_STEP = 'echo_step';
 
 function centre(g: readonly SurvivorView[]): Vec3 {
   let x = 0, z = 0;

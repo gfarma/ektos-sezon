@@ -33,10 +33,12 @@ function record(s: Session): Rec {
   return r;
 }
 
+// loadHoldMaxS 0 (here and below): these rounds' players never send a first intent, so a round would wait for them
+// (DECISIONS 22, tested in session.wave4.test.ts); here it starts at once, as in wave 2.
 async function room(players: number, opts: FakeSimOptions = {}, cond = {}) {
   const hub = new LoopbackHub();
   const sim = fakeSimFactory(opts);
-  const host = await createHostSession(prof('Host'), { transport: new LoopbackTransport(hub, cond), simFactory: sim, simHost: memoryAIHost(), ticker: 'interval' });
+  const host = await createHostSession(prof('Host'), { transport: new LoopbackTransport(hub, cond), simFactory: sim, simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
   const id = host.netStats().roomId!;
   const clients: Session[] = [];
   for (let i = 0; i < players - 1; i++) {
@@ -80,7 +82,7 @@ describe('hostStart options', () => {
 
   it('a hostStart queued before the Sim module is ready keeps its options; seeds are coerced to uint32', async () => {
     const sim = fakeSimFactory();
-    const solo = createSoloSession(prof('Solo'), { simFactory: sim, simHost: memoryAIHost(), ticker: 'interval' });
+    const solo = createSoloSession(prof('Solo'), { simFactory: sim, simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
     const rec = record(solo);
     solo.hostStart({ seed: -1, floor: 'basement' }); // synchronously after creation: queued
     await flush(100);
@@ -93,7 +95,7 @@ describe('hostStart options', () => {
 describe('setPaused (solo)', () => {
   it('stops sim steps, snapshots and the host clock; resumes exactly where it stopped, no catch-up burst', async () => {
     const sim = fakeSimFactory();
-    const solo = createSoloSession(prof('Solo'), { simFactory: sim, simHost: memoryAIHost(), ticker: 'interval' });
+    const solo = createSoloSession(prof('Solo'), { simFactory: sim, simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
     const rec = record(solo);
     solo.hostStart();
     await flush(1000);
@@ -303,7 +305,7 @@ describe('broker notices (host)', () => {
     const hub = new LoopbackHub();
     const inner = new LoopbackTransport(hub);
     const transport = Object.assign(inner, { onBroker: null as ((up: boolean) => void) | null });
-    const host = await createHostSession(prof('Host'), { transport, simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval' });
+    const host = await createHostSession(prof('Host'), { transport, simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
     const rec = record(host);
     expect(typeof transport.onBroker).toBe('function');
     transport.onBroker!(false);
@@ -317,7 +319,7 @@ describe('broker notices (host)', () => {
 });
 
 describe('createHostSession({ roomCode }) (tests, scripted runs)', () => {
-  const hostOpts = { simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval' as const };
+  const hostOpts = { simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval' as const, loadHoldMaxS: 0 };
   /** a LoopbackTransport that records every listen() and whether it was closed */
   function counting(hub: LoopbackHub, takenFirst = false) {
     const t = new LoopbackTransport(hub);
@@ -430,7 +432,7 @@ describe('host leaving on purpose: transport.farewell() before the links close',
     t.farewell = () => { log.push(`${who}:farewell`); return 0; };
     return t;
   }
-  const opts = { simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval' as const };
+  const opts = { simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval' as const, loadHoldMaxS: 0 };
 
   it('Session.close() and the tab going away (pagehide) both tell the players first; a client never calls it (planted: no farewell)', async () => {
     for (const how of ['close', 'pagehide'] as const) {

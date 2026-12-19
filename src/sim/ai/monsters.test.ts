@@ -177,17 +177,25 @@ describe('statue brain (the Mannequins)', () => {
     expect(criterion(planted)).toBe(false);
   });
 
-  it('every time it starts moving it takes a new pose variant (never the same twice in a row)', () => {
-    // a survivor who looks at it for 1.5 s, then away for 0.5 s, six times
+  it('every time it starts moving it takes a new pose variant (never the same twice in a row); a glance back within statue.moveAfterUnseenS keeps it still (planted: 0.5 s away, it never moves)', () => {
+    // wave 4: it moves only after statue.moveAfterUnseenS unobserved, in steps. A survivor who looks at it for 1.5 s, then
+    // away for moveAfterUnseenS + 0.6 s, six times
     const look = { x: CORRIDOR_E.x, y: 1.1, z: CORRIDOR_E.z };
-    const steps: unknown[] = [];
-    for (let i = 0; i < 6; i++) steps.push({ set: { lookAt: look } }, { wait: 1.5 }, { set: { lookAt: null, yaw: Math.PI / 2 } }, { wait: 0.5 });
-    const bot = new ScriptBot(steps as never);
+    const pattern = (away: number) => {
+      const steps: unknown[] = [];
+      for (let i = 0; i < 6; i++) steps.push({ set: { lookAt: look } }, { wait: 1.5 }, { set: { lookAt: null, yaw: Math.PI / 2 } }, { wait: away });
+      return new ScriptBot(steps as never);
+    };
+    const quick = statueScene(pattern(0.5));
+    const q0 = quick.run(12);
+    log(`glances back every 0.5 s: path ${q0.path.toFixed(3)} m`);
+    expect(q0.path).toBe(0);
+    const bot = pattern(STATUE.moveAfterUnseenS + 0.6);
     const sc = statueScene(bot);
     const seen: number[] = [];
     let wasMoving = false;
     runRound(sc.s, { p1: bot }, {
-      maxSeconds: 12,
+      maxSeconds: 18,
       onTick: () => {
         const moving = sc.s.monsterSpeedOf(sc.m.id) > 0;
         if (moving && !wasMoving) seen.push(sc.m.variant);
@@ -381,7 +389,7 @@ describe('the Guest in 214 (mimic brain)', () => {
     const snap = s.snapshot().monsters[0];
     const src = s.start.roster.find((r) => r.id === m.disguiseOf)!;
     log(`disguise ${JSON.stringify(snap.disguise)} copied from ${m.disguiseOf} (${src.name}, ${src.outfit})`);
-    expect(snap.disguise).toEqual({ outfit: src.outfit, name: src.name });
+    expect(snap.disguise).toEqual({ outfit: src.outfit, name: src.name, of: src.id }); // of: whose look (net carries it)
     // walk the three together around the corridor ring for 3 minutes, collect pings
     const loop = [{ x: 11.25, y: 0, z: 6.25 }, { x: 31.25, y: 0, z: 6.25 }, { x: 31.25, y: 0, z: 13.75 }, { x: 11.25, y: 0, z: 13.75 }];
     const route = [] as Array<{ goto: Vec3 }>;

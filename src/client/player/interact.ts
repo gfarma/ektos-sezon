@@ -73,6 +73,10 @@ export interface PromptContext {
   hidden: boolean;
   /** layout.panel.kind: what the exit's target is (fuse panel, card reader, generator) */
   panelKind?: string;
+  /** every item kind the exit takes (objectives.json exits.<kind>.items): one E puts in all of them that are carried */
+  exitItemKinds?: readonly ItemKind[];
+  /** the target's own label from the Sim (sim/objective.ts panelText: what it still takes; 'running' once open) */
+  panelLabel?: { key: string; params: Record<string, string | number> } | null;
   /** a locked door gives way to this player's E (the monster player while the hotel closes: director.json
    *  ai.monsterOpensLockedInClosing, simcore hunterUse) */
   forceLocked?: boolean;
@@ -95,11 +99,15 @@ export function promptKey(aim: Aim | null, ctx: PromptContext): { key: string; p
     }
     case 'note': return { key: 'client.prompt.note' };
     case 'hide': return { key: 'client.prompt.hide' };
-    case 'panel':
-      // the insert prompt names the carried item; the waiting text names what the target is (a fuse panel needs
-      // fuses, a card reader cards, the generator a key and fuel): client.prompt.panel.<panelKind>
-      if (ctx.exitItemKind && ctx.carrying.includes(ctx.exitItemKind)) return { key: 'client.prompt.panel_insert', params: { item: ctx.exitItemKind } };
-      return { key: ctx.panelKind ? `client.prompt.panel.${ctx.panelKind}` : 'client.prompt.panel' };
+    case 'panel': {
+      // the insert prompt names every carried item the exit takes (one E puts them all in: the generator's key AND its
+      // fuel); the waiting text is the target's own label from the Sim (what it still takes; 'running' once open)
+      const kinds = ctx.exitItemKinds?.length ? ctx.exitItemKinds : ctx.exitItemKind ? [ctx.exitItemKind] : [];
+      const carried = kinds.filter((k, i) => kinds.indexOf(k) === i && ctx.carrying.includes(k));
+      if (carried.length && !ctx.exitOpen) return { key: 'client.prompt.panel_insert', params: { item: carried[0], items: carried.join(',') } };
+      if (ctx.panelLabel) return { key: ctx.panelLabel.key, params: ctx.panelLabel.params };
+      return { key: 'client.prompt.panel' };
+    }
     case 'exit': return { key: ctx.exitOpen ? 'client.prompt.exit_open' : 'client.prompt.exit_locked' };
     case 'elevator': return { key: 'client.prompt.elevator' };
     case 'bell': return { key: 'client.prompt.bell' };

@@ -40,6 +40,10 @@ export class ClockSync {
     if (this.rtts.length > this.size) this.rtts.shift();
   }
 
+  /** Forget the offset samples of the current epoch (the host clock stood still while they were taken: a round that
+   *  waited for its players); the next pong starts the window again. Round trips (rttMs) are kept. */
+  reset(): void { this.offsets = []; this.sampleRtts = []; }
+
   get samples(): number { return this.offsets.length; }
   get currentEpoch(): number { return this.epoch; }
 

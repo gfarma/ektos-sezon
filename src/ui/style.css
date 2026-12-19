@@ -424,8 +424,12 @@
    last change and come back on the next one or on Tab (hud.ts Fader); the durations are set on .es-hud from ui.json */
 .es-hud .is-fadeable { transition: opacity var(--fade-in, 0.3s) ease-out; }
 .es-hud .is-fadeable.is-faded { opacity: 0; transition-duration: var(--fade-out, 1.6s); transition-timing-function: ease-in; }
+/* the player was caught (or is out): the lines step aside at once, the catch is its own moment */
+.es-hud .is-fadeable.is-faded.is-quick { transition-duration: var(--fade-drop, 0.25s); }
 .es-hud-obj { position: absolute; left: 2.6vw; top: 3.4vh; display: grid; gap: calc(var(--u) * 0.15); max-width: 36vw; }
 .es-obj-line { font-size: calc(var(--u) * 1.125); line-height: 1.3; }
+/* the counts of a line ("found 2/3 · in 1/3") never break in the middle */
+.es-obj-tail { white-space: nowrap; }
 .es-obj-line.is-done { color: var(--faded); text-decoration: line-through; text-decoration-color: rgba(139, 131, 116, 0.7); }
 .es-obj-line.is-done::before { content: "\2713\00a0"; text-decoration: none; display: inline-block; color: var(--ok); }
 .es-obj-prog { display: block; height: 2px; width: calc(var(--u) * 9); margin: calc(var(--u) * 0.25) 0 calc(var(--u) * 0.1); background: rgba(231, 224, 207, 0.2); }
@@ -444,6 +448,9 @@
 .es-hud-timer.is-warn .es-timer-value { color: var(--warn); }
 .es-hud-timer.is-closing .es-timer-label { color: var(--rec); font-style: normal; font-size: calc(var(--u) * 1); animation: es-blink 1.4s steps(2, start) infinite; }
 .es-hud-timer.is-closing .es-timer-value { color: var(--rec); }
+/* the clock stopped for this player (caught, out, everyone down): the reason in plain type, the time it stopped at, dimmed */
+.es-hud-timer.is-stopped .es-timer-label { font-style: normal; font-size: calc(var(--u) * 1); color: var(--paper); }
+.es-hud-timer.is-stopped .es-timer-value { color: var(--paper-2); opacity: 0.8; }
 /* the monster player sees a lit hotel (hunter vision): the timer and the objective lines get the same plate as the hunt HUD */
 .es-hud.is-hunter .es-timer-face { background: var(--plate); padding: calc(var(--u) * 0.3) calc(var(--u) * 0.6); border-radius: 2px; }
 .es-hud.is-hunter .es-hud-obj { justify-items: start; background: none; box-shadow: none; }
@@ -565,6 +572,44 @@
 @keyframes es-strike-in { from { opacity: 0; letter-spacing: 0.08em; } to { opacity: 1; letter-spacing: 0; } }
 @keyframes es-strike-out { from { opacity: 1; } to { opacity: 0; } }
 
+/* ───────────── first-round help: control card, hints, click to play ───────────── */
+
+/* the control card: key caps and what they do, left of the view, on the same soft plate as the objective */
+.es-help-card {
+  position: absolute; left: 2.6vw; top: 50%; transform: translateY(-50%);
+  display: grid; gap: calc(var(--u) * 0.55); max-width: 46vw;
+  font-size: calc(var(--u) * 1); line-height: 1.3;
+  background: var(--plate-soft); box-shadow: 0 0 calc(var(--u) * 0.9) calc(var(--u) * 0.45) var(--plate-soft); border-radius: calc(var(--u) * 0.6);
+  animation: es-help-in var(--help-in, 0.6s) ease-out both;
+  transition: opacity var(--help-out, 1.2s) ease-in;
+}
+.es-help-card.is-out { opacity: 0; }
+.es-help-row { display: flex; flex-wrap: wrap; gap: calc(var(--u) * 0.4) calc(var(--u) * 1.4); }
+.es-help-pair { display: inline-flex; align-items: baseline; gap: 0.5em; white-space: nowrap; }
+.es-help-pair .es-keycap { font-size: calc(var(--u) * 0.8); }
+@keyframes es-help-in { from { opacity: 0; } to { opacity: 1; } }
+
+/* one hint line, low in the view (clear of the prompt, the revive bar and the abilities) */
+.es-help-hint {
+  position: absolute; left: 50%; bottom: 15vh; transform: translateX(-50%);
+  max-width: 70vw; text-align: center; font-size: calc(var(--u) * 1.125);
+  background: var(--plate); padding: 0.2em 0.8em; border-radius: 2px;
+  opacity: 0; transition: opacity var(--help-out, 1s) ease-in;
+}
+.es-help-hint.is-on { opacity: 1; transition-duration: var(--help-in, 0.4s); transition-timing-function: ease-out; }
+.es-help-hint.is-on.is-out { opacity: 0; transition-duration: var(--help-out, 1s); transition-timing-function: ease-in; }
+.es-root.is-cam .es-help-card { visibility: hidden; }
+
+/* the mouse is not captured yet: a quiet veil, one line, the round visible under it */
+.es-play {
+  position: absolute; inset: 0; display: grid; place-items: center; cursor: pointer;
+  background: radial-gradient(ellipse at 50% 50%, rgba(0, 0, 0, 0.25) 0%, rgba(0, 0, 0, 0.55) 100%);
+  outline: none;
+}
+.es-play-box { display: grid; justify-items: center; gap: calc(var(--u) * 0.35); text-shadow: var(--shadow-hud); }
+.es-play-title { font-size: calc(var(--u) * 1.6); letter-spacing: 0.02em; }
+.es-play-sub { font-size: calc(var(--u) * 0.875); color: var(--paper-2); font-style: italic; }
+
 /* ───────────── camcorder OSD ───────────── */
 
 .es-cam {
@@ -628,11 +673,14 @@
 }
 .es-board-head { display: flex; justify-content: space-between; align-items: baseline; gap: calc(var(--u) * 1); }
 .es-board-meta { color: var(--paper-2); }
+.es-board.is-solo [data-col="revives"] { display: none; }
 .es-table { width: 100%; border-collapse: collapse; }
 .es-table th { font-weight: normal; text-align: left; color: var(--faded); font-size: calc(var(--u) * 0.875); padding: 0 0.6em 0.35em 0; border-bottom: 1px solid var(--rule); }
 .es-table td { padding: 0.4em 0.6em 0.4em 0; border-bottom: 1px solid var(--rule); vertical-align: middle; }
 .es-table tr:last-child td { border-bottom: 0; }
 .es-table .is-num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+/* survivors read the monster's row as its catches, one cell across the survivor columns */
+.es-table td.es-monster-cell { font-family: var(--serif); font-style: italic; color: var(--paper-2); }
 .es-table th.is-num { font-family: var(--serif); }
 .es-table tr.is-local td:first-child { color: var(--paper); }
 .es-table td:first-child { color: var(--paper-2); }
@@ -916,4 +964,5 @@
   .es-ledger-item::before { transition: none; }
   .es-ab.is-ready .es-ab-dial, .es-reader-overlay.is-on .es-reader-hold, .es-inround-dot, .es-hunt-observed .es-eye, .es-ending-name .is-dead { animation: none; }
   .es-strike.is-on { animation: none; opacity: 1; }
+  .es-help-card { animation: none; }
 }

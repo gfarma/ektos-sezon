@@ -151,13 +151,43 @@ export interface HunterHudModel {
   observed?: boolean;
 }
 
+/**
+ * Why the round clock stopped for this player; the time's label says it instead of "closes in" (strings
+ * ui.hud.timer.<reason>), drawn plain (never the red "the hotel is closing", which means the time ran out).
+ * downed: you are down (co-op) · caught: solo, the monster caught you · escaped · spectator: you are out (bled out,
+ * dragged away) · all_down: every survivor is down (the round is lost) · ended: the round is over for another reason.
+ */
+export type TimerReason = 'downed' | 'caught' | 'escaped' | 'spectator' | 'all_down' | 'ended';
+
 export interface HudModel {
   phase: RoundPhase;
   life: PlayerLife;
   role: Role;
   objective: ObjectiveLine[];
-  /** seconds until the hotel closes (Snapshot.timeLeft) */
+  /**
+   * seconds until the hotel closes (Snapshot.timeLeft). The client freezes it when the clock stops for this player
+   * (timerReason); the UI draws what it is given.
+   */
   timeLeft: number;
+  /**
+   * The clock stopped for this player and why (see TimerReason). Absent: the UI works it out only once the round is
+   * over (phase 'ended' with time left: escaped / caught (solo) / all_down / ended); during the round it says
+   * "closes in". A round that ended with no time left (ui.json hud.endedTimeEpsS) shows the closing face.
+   */
+  timerReason?: TimerReason | null;
+  /**
+   * true: one survivor in the round (RoundStart.solo): singular texts, no revive ring, no centre line on escape. The UI
+   * also counts its own context (UI.isSolo: the lobby roster at the start; the Sim plays a host alone as solo), so
+   * false or absent does not turn solo wording off.
+   */
+  solo?: boolean;
+  /**
+   * the local BODY is walking right now (walk, run, crouch-walk), never the view turning: a lost player stands and
+   * looks around, and that is standing still. The objective line comes back after the player has stood still for
+   * ui.json hud.fade.stillWakeS. The UI also needs a key bound to ui.json hud.moveActions to be held (hud.ts
+   * walkingNow); absent: those keys alone decide.
+   */
+  moving?: boolean;
   stamina: number; // 0..1
   flashBattery: number; // 0..1
   flashlightOn: boolean;
@@ -227,6 +257,24 @@ export interface PauseHandlers {
   leave(): void;
 }
 
+/**
+ * The round is up but the mouse is not captured yet (the browser refused a pointer lock that was not asked for from a
+ * click): a quiet "click to play" over the round, never the pause menu. play() runs inside the click (a user gesture),
+ * where Input.requestLock() is allowed; the overlay closes itself on that click.
+ */
+export interface ClickToPlayHandlers {
+  play(): void;
+  /**
+   * Esc on the veil (the pointer is not captured, so the browser sends Esc to the page): the veil closes and this
+   * runs (the client opens its pause menu, and puts the veil back if the round resumes without the lock). Absent:
+   * the veil does not mention Esc, and Esc does nothing there.
+   */
+  menu?(): void;
+}
+
+/** Contextual hints (ui.json help.hints.list keys): shown when the client says the moment came (it keeps what a profile has seen). */
+export type HintId = 'flashlight' | 'camcorder' | 'battery_low' | 'hide' | 'objective';
+
 export interface PauseModel {
   /** solo: the game is paused (the client calls session.setPaused); otherwise the round goes on */
   solo: boolean;
@@ -255,6 +303,11 @@ export interface DebriefModel {
    * finale does not say "the shot was not taken"; outcome 'finale_complete' never shows the shot line either
    */
   shotAsked?: boolean;
+  /**
+   * one survivor played (solo): singular outcome (strings outcome.<outcome>.solo), no revives column. Absent: derived
+   * from players (co-op with a single survivor, the Sim's own rule)
+   */
+  solo?: boolean;
   players: DebriefPlayer[];
   clips: ClipRef[];
   /** persist/store addRoundResult() for the local player */

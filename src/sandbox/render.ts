@@ -11,6 +11,7 @@
 //   tuning: tm=agx|aces  exp=<exposure>  shadow=vsm  ao=0|1  vol=0|1
 //   wave 2: view=rings (hunter + noise rings through walls; rt=<ring clock>)  view=decals (wet footprints, drips, a
 //   CAM_ONLY handprint; da=<decal age s>)  view=hands (facing the wall with the CAM_ONLY handprints)  view=water (pool room: water in the basin)  amb=<ambient intensity>
+//   wave 4: td=<m> tv=0..1 (PostChain.setThreat: monster distance and line of sight, eased; replaces prox)
 //   play=1 (camcorder PLAYBACK look; pt=<s since the clip cue>)  reel=view|chain|canvas (the highlight-reel paths:
 //   retarget this chain / a second chain / a second canvas, rendering a second scene through a second camera)
 // window.__RS exposes the state and measurement hooks for Playwright.
@@ -26,7 +27,7 @@ import { DecalPool } from '../render/decals';
 import { WaterSurface, setWaterTime, updateWater } from '../render/water';
 import { Atmosphere } from '../render/atmosphere';
 import { LAYER, setLayer, cameraModeOf } from '../render/layers';
-import { fixtureFlicker, flickerSeed } from '../render/flicker';
+import { fixtureFlicker, fixturePattern, flickerSeed } from '../render/flicker';
 
 const params = new URLSearchParams(location.search);
 const num = (k: string, d: number): number => (params.has(k) ? Number(params.get(k)) : d);
@@ -378,7 +379,8 @@ function applyState(): void {
   // Camcorder NV: the IR illuminator. Hunt mode: the same IR spot is the monster player's dark sight (the
   // depth fade in HunterVisionEffect limits it to the short sharp range).
   pool.setIR((state.cam && state.nv) || state.hunter);
-  post.setProximity(state.prox);
+  if (params.has('td')) post.setThreat(num('td', Infinity), num('tv', 1)); // wave 4: the round's eased path
+  else post.setProximity(state.prox);
   post.setHunterVision(state.hunter);
   post.setDowned(state.downed);
   post.setBrightness(state.gamma);
@@ -614,7 +616,7 @@ window.__RS = {
   flickerTrace: (id: number, seconds: number, hz: number) => {
     const t = tubes[id];
     const out: number[] = [];
-    for (let i = 0; i < seconds * hz; i++) out.push(fixtureFlicker(t.seed, t.f.mode, i / hz));
+    for (let i = 0; i < seconds * hz; i++) out.push(fixturePattern(t.seed, t.f.mode, i / hz)); // pure: the live latches keep their state
     return { mode: t.f.mode, values: out };
   },
 };

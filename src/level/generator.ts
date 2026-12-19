@@ -24,7 +24,7 @@ import {
   WINDOW_W, architectureBoxes, basinBarrierBoxes, boxesOverlapXZ, datan2, dcos, dhypot, dlog, doorSlab, dsin, edgeFrame, edgeKey, edgeMid, floodRaster, hideSpotWorld, interactWorld,
   isBasinZone, lightAnchorWorld, localBoxToWorld, localToWorld, opposite, openingWidth, parseColor, portraitFaceWorld, propBoxes, propLocalBounds,
   resolveFloor, rotXZ, round3, rv, sideFromDir, sideYaw, cameraYaw, stampGates, wrap,
-  type BandSpec, type FixtureDef, type FloorParams, type LightRule, type PanelSpec, type PropRule, type ResolvedFloor, type SignRule, type SolidBox,
+  type BandSpec, type FixtureDef, type FloorParams, type LightRule, type LightStateRule, type PanelSpec, type PropRule, type ResolvedFloor, type SignRule, type SolidBox,
   type SkeletonKind, type TemplateDef, type ZoneDef,
 } from './catalog';
 
@@ -287,6 +287,8 @@ class HotelGen {
           if (dhypot(c.x - it.pos.x, c.z - it.pos.z) <= reachM && r.isFree(i) && Number.isFinite(dSpawn[i])) ok = true;
         }
         if (!ok) out.push(`item ${it.id} out of reach`);
+        // where a searching player looks (surfaceBand): an objective item left on the floor (its last resort) re-rolls
+        if (!(it.pos.y >= FLOORS.surfaceBand[0] - 1e-6 && it.pos.y <= FLOORS.surfaceBand[1] + 1e-6)) out.push(`item ${it.id} off the surfaces`);
       }
     }
     const req = this.stats.skipped.filter((x) => x.includes('REQUIRED'));
@@ -1942,7 +1944,8 @@ class HotelGen {
       const rr = rng.fork(room.id);
       for (const rule of room.tpl.lights) this.applyLightRule(room, rule, rr, fx[rule.fixture]);
     }
-    // states
+    // states: per zone, a quota of the fixtures stays alive (lightStates.default or zones.<id>.lights), spread apart, the
+    // rest dead (below, after the emergency boxes)
     const def = FLOORS.lightStates.default;
     const byZone = new Map<string, LightDef[]>();
     for (const l of this.lights) {
@@ -1950,28 +1953,20 @@ class HotelGen {
       if (fd.always) { l.working = true; l.flicker = false; continue; }
       const zc = this.cellIndexAt(l.pos.x, l.pos.z);
       const zone = zc >= 0 ? this.cells[zc].zone : '';
-      const st = this.Z[zone]?.lights ?? def;
-      const u = rng.next();
-      l.working = u < st.working + st.flicker;
-      l.flicker = u >= st.working && u < st.working + st.flicker;
       let list = byZone.get(zone);
       if (!list) { list = []; byZone.set(zone, list); }
       list.push(l);
-    }
-    for (const [zone, list] of [...byZone.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
-      const min = this.Z[zone]?.lights?.minLit ?? 0;
-      let lit = list.filter((l) => l.working).length;
-      for (const l of list) { if (lit >= min) break; if (!l.working) { l.working = true; l.flicker = true; lit++; } }
     }
     // emergency lights above corridor doors (beside the door when a sign holds the spot above it)
     const em = FLOORS.lightStates.emergency;
     const efx = Object.values(fx).find((f) => f.light === 'emergency')!;
     const [ew, eh, ed] = efx.size!;
+    const emergency: LightDef[] = [];
     for (const d of this.doors) {
       if (d.kind === 'elevator' || !rng.chance(em.chance)) continue;
       const s = this.corridorSideOf(d);
       if (!s) continue;
-      const u = rng.next();
+      rng.next(); // was the box's state draw (states are picked below): kept so the boxes land where they did
       const f = edgeFrame(s.cx, s.cz, s.side);
       const ow = openingWidth(this.cells[this.idx(s.cx, s.cz)].edges[s.side], d);
       const y = DOOR_H + em.liftM;
@@ -1982,14 +1977,56 @@ class HotelGen {
         const box: SolidBox = { cx: c.x, cy: y, cz: c.z, hx: ew / 2, hy: eh / 2, hz: ed / 2, yaw: sideYaw(s.side), tag: 'prop', ref: 'emergency' };
         if (!this.wallSlotFree(box)) continue;
         this.reserve(box, 'corridor');
-        this.lights.push({
+        const l: LightDef = {
           id: `light:${this.lights.length + 1}`, kind: 'emergency', pos: rv({ x: c.x, y, z: c.z }),
-          room: 'corridor', working: u < em.working + em.flicker, flicker: u >= em.working && u < em.working + em.flicker,
+          room: 'corridor', working: false, flicker: false,
           color: parseColor(efx.color), intensity: efx.intensity, range: efx.range,
-        });
+        };
+        this.lights.push(l);
+        emergency.push(l);
         break;
       }
     }
+    const rStates = rng.fork('states');
+    for (const [zone, list] of [...byZone.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+      this.pickAlive(list, this.Z[zone]?.lights ?? def, rStates.fork(`zone:${zone}`));
+    }
+    this.pickAlive(emergency, em, rStates.fork('emergency'));
+  }
+
+  /**
+   * Which fixtures of a group stay alive: (working + flicker) of them (stochastic rounding, at least minLit), picked
+   * in seed order but no two alive within minGapM while a farther one is left (pools of light with dark between:
+   * "darkness has edges"); flicker / (working + flicker) of the alive ones flicker, the rest burn steady. Dead = off.
+   * Every fixture but the steady ones is a weak old tube: its intensity x oldTubeScale (the rule's, else
+   * lightStates.oldTubeScale; the range, which the Sim's 'lit' reads, is kept), so a flickering tube glows softly and a
+   * dead one the power brings back is no brighter (wave-3 judge: the pool wing lit like a working hospital).
+   */
+  private pickAlive(list: LightDef[], st: LightStateRule, rng: Rng): void {
+    for (const l of list) { l.working = false; l.flicker = false; }
+    const frac = st.working + st.flicker;
+    const dim = st.oldTubeScale ?? FLOORS.lightStates.oldTubeScale ?? 1;
+    const weaken = (): void => { if (dim !== 1) for (const l of list) if (!l.working || l.flicker) l.intensity = Math.round(l.intensity * dim * 1e4) / 1e4; };
+    if (!list.length || frac <= 0) { weaken(); return; }
+    const want = list.length * frac;
+    let k = Math.floor(want);
+    if (rng.next() < want - k) k++;
+    k = Math.min(list.length, Math.max(st.minLit ?? 0, k));
+    if (!k) { weaken(); return; }
+    const order = rng.shuffle(list.slice());
+    const gap = st.minGapM ?? FLOORS.lightStates.minGapM ?? 0;
+    const alive: LightDef[] = [];
+    for (let pass = 0; pass < 2 && alive.length < k; pass++) {
+      for (const l of order) {
+        if (alive.length >= k) break;
+        if (alive.includes(l)) continue;
+        if (pass === 0 && alive.some((a) => dhypot(a.pos.x - l.pos.x, a.pos.z - l.pos.z) < gap)) continue;
+        alive.push(l);
+      }
+    }
+    const nFlicker = Math.round(k * st.flicker / frac);
+    alive.forEach((l, i) => { l.working = true; l.flicker = i < nFlicker; });
+    weaken();
   }
 
   /** A wall-mounted box (sign, fixture) touches no placed body and no sign. */
@@ -2445,10 +2482,14 @@ class HotelGen {
       const w = zones[zone];
       if (!w) continue;
       const y = s.y === 'top' ? propConfig(p.def.kind).size[1] : s.y;
+      // only where a searching player looks (floors.json surfaceBand; the level-floors rule checks the table too)
+      if (y < FLOORS.surfaceBand[0] || y > FLOORS.surfaceBand[1]) continue;
       const lx = s.offset[0] + rng.float(-s.area[0], s.area[0]), lz = s.offset[1] + rng.float(-s.area[1], s.area[1]);
       const pos = localToWorld(p.def, [lx, y, lz]);
       const stand = this.nearestFree(pos.x, pos.z, 1.6, room);
       if (!this.raster.isFree(this.raster.at(stand.x, stand.z))) continue;
+      // within pick-up reach (the self-check's rule; nearestFree searches a square, its corners are farther)
+      if (dhypot(stand.x - pos.x, stand.z - pos.z) > (this.P.selfCheck.itemReachM ?? Infinity)) continue;
       out.push({ pos, stand, room, zone, surface: true, propId: p.def.id, w: w * surfaceChance });
     }
     for (const room of this.rooms) {
@@ -2520,7 +2561,10 @@ class HotelGen {
     });
     // batteries
     const nb = rng.int(P.batteries.count[0], P.batteries.count[1]);
-    const bc = weightedOrder(this.spotCandidates(P.batteries.zones, rng, P.batteries.surfaceChance).filter((c) => at(distSpawn, c.stand) < Infinity));
+    // batteries and notes lie only where a searching player looks (surfaceChance 1: never on the floor; a floor with too
+    // few surfaces gets fewer); objective items keep the floor spots as a last resort (their count is a fairness rule)
+    const onSurface = (c: SpotCand, chance: number): boolean => c.surface || chance < 1;
+    const bc = weightedOrder(this.spotCandidates(P.batteries.zones, rng, P.batteries.surfaceChance).filter((c) => at(distSpawn, c.stand) < Infinity && onSurface(c, P.batteries.surfaceChance)));
     const taken: Vec3[] = this.items.map((i) => i.pos);
     let placedB = 0;
     for (const c of bc) {
@@ -2535,7 +2579,7 @@ class HotelGen {
     const notesOf = (f: string): string[] => NOTES.notes.filter((n) => n.floor === f).map((n) => n.id).sort();
     const own = notesOf(this.rf.id);
     const pool = rng.shuffle((P.notes.pool ?? (own.length ? own : notesOf(this.rf.source))).slice());
-    const ncands = weightedOrder(this.spotCandidates(P.notes.zones, rng, 0.85).filter((c) => at(distSpawn, c.stand) < Infinity));
+    const ncands = weightedOrder(this.spotCandidates(P.notes.zones, rng, P.notes.surfaceChance ?? 1).filter((c) => at(distSpawn, c.stand) < Infinity && onSurface(c, P.notes.surfaceChance ?? 1)));
     let placedN = 0;
     for (const c of ncands) {
       if (placedN >= nn || placedN >= pool.length) break;

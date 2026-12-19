@@ -17,6 +17,7 @@ import { Rng, hashString } from '../core/rng';
 import { t } from '../core/strings';
 import type { DoorStateMsg, EntityId, ItemKind, ItemStateMsg, LightMode, LightStateMsg, Vec3 } from '../sim/types';
 import type { DoorDef, LevelLayout, LightDef, SignDef } from './layout';
+import { buildOutside, type OutsideInfo } from './outside';
 import {
   CELL, DOOR_H, DOOR_W, DOUBLE_W, ELEVATOR_W, FLOORS, PILLAR, POOL_DEPTH, POOL_WATER_Y, WALL_H, WALL_T, WINDOW_H, WINDOW_SILL, WINDOW_W,
   SIDE_DIR, edgeKey, halfWallBoxes, opposite, interactWorld, isBasinZone, lightAnchorWorld, parseColor, pillarVertices, portraitFaceWorld, propLocalBounds, propLocalColBoxes, resolveFloor, sideYaw,
@@ -55,8 +56,9 @@ export interface LevelView {
   /** which scare objects are showing: portrait eyes (prop ids, wide open) and made beds (bed prop ids) (debug / tests) */
   debugScares(): { eyes: string[]; beds: string[] };
   /** lowest world-space vertex over every visible instance of every level mesh (floor rule; debug / tests). The pool
-   *  basin pieces (KIT_pool_basin, KIT_pool_side) are below the floor on purpose: counted in `basin`, not in minY. */
-  debugMinY(): { minY: number; mesh: string; checked: number; basin: number };
+   *  basin pieces (KIT_pool_basin, KIT_pool_side) are below the floor on purpose: counted in `basin`, not in minY; so is
+   *  the ground outside the emergency exit (steps, terrace, parapet, the sky dome): vertices below y = 0 in `outside`. */
+  debugMinY(): { minY: number; mesh: string; checked: number; basin: number; outside: number };
   /** Compile every material of the scene (the level's and everything else in it: avatars, monsters, held items) with
    *  all render layers visible, into an offscreen render target: the game renders into the post chain's targets,
    *  whose program variant (linear output) differs from the screen's, so compiling for the screen leaves every
@@ -74,7 +76,28 @@ export interface LevelView {
   /** What a hidden player sees from a hide spot's eye: the fraction of rays in a cone (half angles in degrees) around
    *  the hide yaw that leave the hiding prop's own geometry within maxM (debug / tests; null for an unknown id). */
   debugHideView(id: EntityId, opts?: { yawDeg?: number; pitchDeg?: number; maxM?: number; n?: number }): { open: number; rays: number; prop: string; fallback: boolean } | null;
+  /** Where the opener of a door stands (DoorStateMsg.by: a player or monster id): doors swing AWAY from them. The client
+   *  passes its entity lookup once per round; without one (or for an unknown id) the last camera position is used. */
+  setLocator(fn: ((id: string) => Vec3 | null) | null): void;
+  /** The client's collision world: the view puts every door's open leaves into it (CollisionWorld.setDoorLeaves), so
+   *  the local body is stopped by a standing leaf and the camera never enters one. The host never binds one. */
+  bindCollision(c: DoorLeafSink | null): void;
+  /** The exit objective is complete (call on the Sim's objective event, exit.open turning true): the panel's indicator
+   *  lamp lights, a generator shakes, and the dead fixtures along the walk from the panel to the exit come on in a wave
+   *  (flicker, then steady). onFixture(id, mode) is called from update() for every fixture whose mode the view changes:
+   *  hand it to LightPool.setFixtureMode (and Atmosphere.setFixtures(view.fixtures())). Calling it again does nothing. */
+  powerOn(onFixture?: (id: EntityId, mode: LightMode) => void): void;
+  /** The outside behind the emergency exit (door, porch, the way out, terrace height, a point to look back at the
+   *  hotel), or null when the floor has no exit porch. The escape camera can fly here: it is built and drawn there. */
+  outside(): OutsideInfo | null;
+  /** debug / tests: the way a door's leaves swing (1 or -1, the sign of the door normal's side they rest on), the leaf
+   *  boxes given to the bound collision, the glints, the power-on state */
+  debugDoor(id: EntityId): { dir: number; restSide: number; angle: number; target: number; boxes: SolidBox[] } | null;
+  debugGlint(): { items: number; shown: number; uniforms: Record<string, number> };
+  debugPower(): { on: boolean; routeCells: number; changed: string[]; indicator: number };
 }
+/** Where the view puts the open leaves of doors (level/collision.ts CollisionWorld.setDoorLeaves). */
+export interface DoorLeafSink { setDoorLeaves(id: EntityId, boxes: SolidBox[] | null): void }
 export interface ViewStats {
   batchedMeshes: number; instancedMeshes: number; meshes: number; drawObjects: number; materials: number; instances: number; triangles: number;
   /** current fog cull distance (m, Infinity = no fog) */
@@ -135,8 +158,21 @@ interface ViewCfg {
   madeBed: { color: string; overhangM: number; sheetM: number; sinkM: number; pillow: number[]; pillowGapM: number; pillowFromHeadM: number };
   handprint: { color: string; size: number[] };
   chain: { material: string; links: number; linkR: number; wireR: number; spanM: number; sagM: number; yM: number; offsetM: number; padlock: number[]; padlockMaterial: string };
+  interact: { door: { y: number; radius: number }; double: { y: number; radius: number }; exit: { y: number; radius: number }; panel: number; hide: number; item: number; elevator: number; bell: number };
+  doorLeafPadM: number;
+  glint: {
+    sizeM: number; refM: number; minScale: number; liftM: number; pushM: number; maxPushFrac: number; gain: number; knee: number; floor: number; ambientMargin: number;
+    pulseHz: number; pulseDepth: number; phase: [number, number]; falloff: { core: number; corePow: number; halo: number; haloPow: number }; color: string;
+  };
+  power: {
+    delayS: number; cellS: number; flickerS: number; steadyShare: number; routeShare: number; maxCells: number; localCells: number; shakeS: number;
+    indicator: { size: number; color: string; dead: number; at: Record<string, number[]> };
+    shake: Record<string, { ampM: number; hz: number }>;
+  };
 }
 const VIEW = (FLOORS as unknown as { view: ViewCfg }).view;
+/** the generator's corridor room id (one room: every corridor cell of the floor) */
+const CORRIDOR_ROOM = 'corridor';
 
 // ───────────────────────────── piece library ─────────────────────────────
 
@@ -621,6 +657,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   const ITEM_CFG = PROPS.items as Record<string, { mats: string[] }>;
   for (const it of layout.items) for (const m of ITEM_CFG[it.kind]?.mats ?? []) needIds.add(m);
   if (layout.doors.some((d) => d.id === 'door:entrance')) { needIds.add(VIEW.chain.material); needIds.add(VIEW.chain.padlockMaterial); }
+  const OUT = (FLOORS as unknown as { view: { outside: { steps: { material: string }; terrace: { material: string }; parapet: { material: string } } } }).view.outside;
+  if (layout.rooms.some((r) => r.id === 'exit_porch')) for (const id of [OUT.steps.material, OUT.terrace.material, OUT.parapet.material]) needIds.add(id);
   if (MATS) await MATS.preloadMaterials([...needIds].filter((id) => id && MATS.materialDef(id)), q, (f) => progress(0.35 + 0.45 * f));
   progress(0.82);
 
@@ -681,6 +719,11 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   const zonePiece = (zone: string | undefined, key: string): string | undefined => (zone ? (zones[zone]?.pieces as Record<string, string> | undefined)?.[key] : undefined);
   const cellAtXZ = (cx: number, cz: number) => (cx >= 0 && cz >= 0 && cx < layout.w && cz < layout.h ? layout.cells[cz * layout.w + cx] : null);
 
+  // ── the outside behind the emergency exit (built before the kit: the exit porch's back edge stays open) ──
+  const outsideOwned = new Set<THREE.Material | THREE.Texture>();
+  const outside = buildOutside(layout, (id) => stdMat(id, null), outsideOwned);
+  const openEdge = outside?.openEdge ?? null;
+
   // ── kit: floors (pool basins), ceilings, half-walls (pool edges), pillars ──
   const elevatorRefs = new Map<EntityId, ElevatorRt>();
   const doorByEdge = new Map(layout.doors.map((d) => [edgeKey(d.cx, d.cz, d.side), d]));
@@ -707,6 +750,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
         }
         continue;
       }
+      // the exit porch opens onto the outside (view only: the collision keeps this wall)
+      if (openEdge && c.cx === openEdge.cx && c.cz === openEdge.cz && s === openEdge.side) continue;
       const door = doorByEdge.get(edgeKey(c.cx, c.cz, s as 0 | 1 | 2 | 3));
       let name = k === 'wall' ? 'KIT_wall' : k === 'window' ? 'KIT_wall_window' : k === 'damaged' ? 'KIT_wall_damaged'
         : k === 'elevator' ? 'KIT_wall_elevator' : k === 'arch' ? 'KIT_wall_arch' : k === 'exit' ? 'KIT_wall_exit'
@@ -738,7 +783,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   progress(0.86);
 
   // ── doors ──
-  interface DoorRt { def: DoorDef; leaves: Array<{ refs: Ref[]; base: THREE.Matrix4; sign: number }>; angle: number; target: number; locked: boolean; proxy: THREE.Object3D; glazed: boolean }
+  /** dir: which way the leaves swing (+1: the hinge anchor's own way, -1: the other), chosen at each opening */
+  interface DoorRt { def: DoorDef; leaves: Array<{ refs: Ref[]; base: THREE.Matrix4; sign: number; box: THREE.Box3 }>; angle: number; target: number; locked: boolean; proxy: THREE.Object3D; glazed: boolean; dir: number }
   const doors = new Map<EntityId, DoorRt>();
   const plaqueJobs: Array<{ door: DoorDef; base: THREE.Matrix4; leafW: number; leafT: number }> = [];
   for (const d of layout.doors) {
@@ -758,14 +804,14 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     const sides: Array<'L' | 'R'> = d.kind === 'double' ? ['L', 'R'] : [d.hinge === 'right' ? 'R' : 'L'];
     // a leaf with glass (a fire door's vision panel) does not hide what is behind it: the cell flood passes it shut
     const glazed = leafPc.parts.some((p) => p.slot === 'M_glass');
-    const rt: DoorRt = { def: d, leaves: [], angle: d.openAtStart ? 1 : 0, target: d.openAtStart ? 1 : 0, locked: d.lockedAtStart, proxy: new THREE.Object3D(), glazed };
+    const rt: DoorRt = { def: d, leaves: [], angle: d.openAtStart ? 1 : 0, target: d.openAtStart ? 1 : 0, locked: d.lockedAtStart, proxy: new THREE.Object3D(), glazed, dir: 1 };
     for (const sd of sides) {
       const w = tag === 'double' ? DOUBLE_W : DOOR_W;
       const anchor = findAnchor(sd) ?? (sd === 'L' ? new THREE.Matrix4().makeTranslation(-w / 2 + 0.02, 0, 0) : new THREE.Matrix4().makeRotationY(Math.PI).setPosition(w / 2 - 0.02, 0, 0));
       const base = new THREE.Matrix4().multiplyMatrices(placed.world, anchor);
       const sign = sd === 'L' ? -1 : 1;
       const refs = [...placePiece('kit', leafPc, base, (sl) => stdMat(slotId(sl), leafPc.ao), { dynamic: true }).values()].flat();
-      rt.leaves.push({ refs, base, sign });
+      rt.leaves.push({ refs, base, sign, box: leafPc.box.clone() });
       if (d.label && leafName === 'KIT_door_leaf') {
         plaqueJobs.push({ door: d, base, leafW: leafPc.box.max.x - leafPc.box.min.x, leafT: leafPc.box.max.z - leafPc.box.min.z });
       }
@@ -774,13 +820,39 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     rt.proxy.position.set(d.pos.x, 1.0, d.pos.z);
     doors.set(d.id, rt);
   }
-  const leafAngle = (rt: DoorRt, sign: number): number => sign * rt.angle * Math.PI / 2 * (rt.def.kind === 'double' ? VIEW.doubleDoorAngle : 1);
+  const leafAngleAt = (rt: DoorRt, sign: number, angle: number, dir: number): number => dir * sign * angle * Math.PI / 2 * (rt.def.kind === 'double' ? VIEW.doubleDoorAngle : 1);
+  const leafAngle = (rt: DoorRt, sign: number): number => leafAngleAt(rt, sign, rt.angle, rt.dir);
   const setLeafMatrices = (rt: DoorRt): void => {
     for (const lf of rt.leaves) {
       _m.multiplyMatrices(lf.base, _m2.makeRotationY(leafAngle(rt, lf.sign)));
       for (const r of lf.refs) setRef(r, _m);
     }
   };
+  /** which side of the door (the sign along its normal, + = into the owner cell) a point is on */
+  const doorSide = (d: DoorDef, x: number, z: number): number => (x - d.pos.x) * Math.sin(d.yaw) + (z - d.pos.z) * Math.cos(d.yaw);
+  /** the side the first leaf rests on when fully open with this dir */
+  const restSide = (rt: DoorRt, dir: number): number => {
+    const lf = rt.leaves[0];
+    if (!lf) return 0;
+    _m.multiplyMatrices(lf.base, _m2.makeRotationY(leafAngleAt(rt, lf.sign, 1, dir)));
+    lf.box.getCenter(_v).applyMatrix4(_m);
+    return Math.sign(doorSide(rt.def, _v.x, _v.z));
+  };
+  /** the dir whose open leaves rest on the side `want` (sign) */
+  const dirFor = (rt: DoorRt, want: number): number => (restSide(rt, 1) === want ? 1 : -1);
+  /** the open leaves as solid boxes (padded on both faces), where they rest with the current dir */
+  const leafBoxes = (rt: DoorRt): SolidBox[] => rt.leaves.map((lf) => {
+    _m.multiplyMatrices(lf.base, _m2.makeRotationY(leafAngleAt(rt, lf.sign, 1, rt.dir)));
+    lf.box.getCenter(_v).applyMatrix4(_m);
+    const e = _m.elements;
+    return {
+      cx: _v.x, cy: _v.y, cz: _v.z,
+      hx: (lf.box.max.x - lf.box.min.x) / 2, hy: (lf.box.max.y - lf.box.min.y) / 2, hz: (lf.box.max.z - lf.box.min.z) / 2 + VIEW.doorLeafPadM,
+      yaw: Math.atan2(-e[2], e[0]), tag: 'door', ref: rt.def.id,
+    };
+  });
+  // the emergency exit opens outward (away from the building: the side opposite its owner cell, the corridor)
+  for (const rt of doors.values()) if (rt.def.id === layout.exit.doorId) rt.dir = dirFor(rt, -1);
   for (const rt of doors.values()) setLeafMatrices(rt);
 
   // ── chained main entrance (dressing on the inside face of the closed double door) ──
@@ -827,11 +899,13 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       if (l) fixtureByProp.set(p.id, l);
     }
   }
-  interface FixRt { def: LightDef; mode: LightMode; seed: number; refs: Ref[]; always: boolean }
+  /** glow: the tube's emissive x its intensity over its kind's (a weak old tube, lightStates.oldTubeScale, glows softly) */
+  interface FixRt { def: LightDef; mode: LightMode; seed: number; refs: Ref[]; always: boolean; glow: number }
   const fixRt = new Map<EntityId, FixRt>();
   for (const l of layout.lights) {
     const fd = Object.values(FLOORS.fixtures).find((f) => f.light === l.kind);
-    fixRt.set(l.id, { def: l, mode: l.working ? (l.flicker ? 'flicker' : 'on') : 'off', seed: FLICK ? FLICK.flickerSeed(l.id) : hashString(l.id), refs: [], always: !!fd?.always });
+    const glow = fd && fd.intensity > 0 ? Math.min(1, Math.max(0, l.intensity / fd.intensity)) : 1;
+    fixRt.set(l.id, { def: l, mode: l.working ? (l.flicker ? 'flicker' : 'on') : 'off', seed: FLICK ? FLICK.flickerSeed(l.id) : hashString(l.id), refs: [], always: !!fd?.always, glow });
   }
   const propRefs = new Map<EntityId, Map<string, Ref[]>>();
   for (const p of layout.props) {
@@ -870,11 +944,144 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       fixRt.get(l.id)!.refs.push(r);
     }
   }
+  // ── power (floors.json view.power): the exit target's indicator lamp, its shake, and the fixtures along the walk from
+  //    it to the exit, in the order they come on ──
+  const PW = VIEW.power;
+  const panelProp = layout.props.filter((p) => p.kind === layout.panel.kind).sort((a, b) => Math.hypot(a.pos.x - layout.panel.pos.x, a.pos.z - layout.panel.pos.z) - Math.hypot(b.pos.x - layout.panel.pos.x, b.pos.z - layout.panel.pos.z))[0] ?? null;
+  let indicator: Ref | null = null;
+  {
+    const at = PW.indicator.at[layout.panel.kind];
+    if (panelProp && at) {
+      const h = PW.indicator.size / 2;
+      const geo = boxGeo([-h, -h, -h * 0.6], [h, h, h * 0.6]);
+      indicator = add('indicator', geo, emitMat('indicator', parseColor(PW.indicator.color)), poseMatrix(panelProp.pos, panelProp.yaw).multiply(new THREE.Matrix4().makeTranslation(at[0], at[1], at[2])), { cast: false, emit: PW.indicator.dead });
+    }
+  }
+  /** cells from the panel to the exit door's cell (breadth-first over open edges, arches and doorways), the panel's
+   *  room first; a fixture comes on at its cell's step along it */
+  const powerStep = new Map<EntityId, number>();
+  let powerRouteCells = 0;
+  {
+    const W = layout.w, H = layout.h;
+    const cellOf = (x: number, z: number): number => { const cx = Math.floor(x / CELL), cz = Math.floor(z / CELL); return cx >= 0 && cz >= 0 && cx < W && cz < H ? cz * W + cx : -1; };
+    const exitDoor = layout.doors.find((d) => d.id === layout.exit.doorId);
+    const from = cellOf(layout.panel.pos.x, layout.panel.pos.z), to = exitDoor ? exitDoor.cz * W + exitDoor.cx : -1;
+    if (from >= 0 && to >= 0) {
+      const prev = new Int32Array(W * H).fill(-2);
+      prev[from] = -1;
+      const q = [from];
+      for (let k = 0; k < q.length && prev[to] === -2; k++) {
+        const i = q[k], c = layout.cells[i];
+        for (let sd = 0; sd < 4; sd++) {
+          const e = c.edges[sd];
+          if (e !== 'open' && e !== 'arch' && e !== 'doorway') continue;
+          const nx = c.cx + SIDE_DIR[sd][0], nz = c.cz + SIDE_DIR[sd][1];
+          if (nx < 0 || nz < 0 || nx >= W || nz >= H) continue;
+          const j = nz * W + nx;
+          if (prev[j] !== -2 || layout.cells[j].zone === 'void') continue;
+          prev[j] = i;
+          q.push(j);
+        }
+      }
+      const route: number[] = [];
+      if (prev[to] !== -2) for (let i = to; i >= 0 && route.length <= W * H; i = prev[i]) route.unshift(i);
+      const stepOf = new Map<number, number>();
+      route.slice(0, PW.maxCells).forEach((ci, k) => stepOf.set(ci, k));
+      const panelRoom = layout.cells[from].room;
+      if (panelRoom !== CORRIDOR_ROOM) layout.cells.forEach((c, i) => { if (c.room === panelRoom && !stepOf.has(i)) stepOf.set(i, 0); });
+      else {
+        // a target in the corridor (the card reader beside the exit): not the whole corridor at once, the corridor
+        // around the target, localCells steps out from it
+        const depth = new Map<number, number>([[from, 0]]);
+        const q = [from];
+        for (let k = 0; k < q.length; k++) {
+          const i = q[k], c = layout.cells[i], dd = depth.get(i)!;
+          if (dd >= PW.localCells) continue;
+          for (let sd = 0; sd < 4; sd++) {
+            const e = c.edges[sd];
+            if (e !== 'open' && e !== 'arch' && e !== 'doorway') continue;
+            const nx = c.cx + SIDE_DIR[sd][0], nz = c.cz + SIDE_DIR[sd][1];
+            if (nx < 0 || nz < 0 || nx >= W || nz >= H) continue;
+            const j = nz * W + nx;
+            if (depth.has(j) || layout.cells[j].room !== CORRIDOR_ROOM) continue;
+            depth.set(j, dd + 1);
+            q.push(j);
+          }
+        }
+        for (const [i, dd] of depth) if (!stepOf.has(i)) stepOf.set(i, dd);
+      }
+      powerRouteCells = stepOf.size;
+      for (const l of layout.lights) {
+        const st = stepOf.get(cellOf(l.pos.x, l.pos.z));
+        if (st === undefined || fixRt.get(l.id)?.always) continue;
+        // the panel's room comes on whole; along the way only routeShare of the fixtures (pools of light, dark between)
+        if (st > 0 && (hashString(`${l.id}:route`) % 1000) / 1000 >= PW.routeShare) continue;
+        powerStep.set(l.id, st);
+      }
+    }
+  }
   progress(0.9);
 
   // ── items ──
-  interface ItemRt { id: EntityId; kind: ItemKind; refs: Ref[]; yaw: number; pos: Vec3; visible: boolean; proxy: THREE.Object3D }
+  interface ItemRt { id: EntityId; kind: ItemKind; refs: Ref[]; yaw: number; pos: Vec3; visible: boolean; proxy: THREE.Object3D; glint: Ref | null; glintY: number; glintOut: number }
+  /** a glint's instance matrix: at the item's centre, scaled by how far it comes out toward the camera (the shader) */
+  const glintMatrix = (p: Vec3, y: number, out: number, m = new THREE.Matrix4()): THREE.Matrix4 => m.makeScale(out, out, out).setPosition(p.x, p.y + y, p.z);
   const items = new Map<EntityId, ItemRt>();
+  // the pickup glint (floors.json view.glint): a camera-facing soft spot lit by the scene's lights like a shiny object,
+  // added to the frame; nothing in the dark (the faint ambient fill is subtracted), a slow breathing per item
+  const G = VIEW.glint;
+  const glintU = {
+    esTime: { value: 0 }, esSize: { value: new THREE.Vector3(G.sizeM, G.refM, G.minScale) }, esPush: { value: G.pushM }, esGain: { value: G.gain },
+    esKnee: { value: G.knee }, esFloor: { value: G.floor }, esPulseV: { value: new THREE.Vector2(G.pulseHz * Math.PI * 2, G.pulseDepth) },
+    esPhase: { value: new THREE.Vector2(G.phase[0], G.phase[1]) }, esMaxPush: { value: G.maxPushFrac },
+    esFall: { value: new THREE.Vector4(G.falloff.core, G.falloff.corePow, G.falloff.halo, G.falloff.haloPow) },
+  };
+  // the ambient fill's own share of a lit glint (subtracted with the floor: in the dark it shows nothing, whatever the
+  // eye adaptation does to the fill); set in update()
+  const glintAlbedo = new THREE.Color(G.color).getHSL({ h: 0, s: 0, l: 0 }).l;
+  const glintAmb = (lum: number): number => G.floor + lum * glintAlbedo / Math.PI * G.ambientMargin;
+  const glintMat = new THREE.MeshStandardMaterial({ color: G.color, roughness: 1, metalness: 0, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending });
+  glintMat.defines = { USE_UV: '' };
+  glintMat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, glintU);
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform vec3 esSize;\nuniform float esPush;\nuniform vec2 esPhase;\nuniform float esMaxPush;\nvarying float vEsPhase;')
+      .replace('#include <defaultnormal_vertex>', '#include <defaultnormal_vertex>\ntransformedNormal = vec3(0.0, 0.0, 1.0);')
+      .replace('#include <project_vertex>', [
+        // the instance matrix: translation = the item's centre, uniform scale = how far toward the camera the spot
+        // comes out of the item (its half diagonal + pushM: it is never inside the item, the surface or the wall)
+        'vec4 esC = vec4(0.0, 0.0, 0.0, 1.0);',
+        'float esOut = esPush;',
+        '#ifdef USE_INSTANCING',
+        'esC = instanceMatrix * esC;',
+        'esOut = length(instanceMatrix[0].xyz);',
+        '#endif',
+        'vec4 mvPosition = modelViewMatrix * esC;',
+        'float esDist = length(mvPosition.xyz);',
+        'mvPosition.xyz += normalize(-mvPosition.xyz) * min(esOut, esDist * esMaxPush);',
+        // nearly constant on screen: full size from refM away, smaller up close (the item itself shows there)
+        'mvPosition.xy += position.xy * esSize.x * clamp(esDist / esSize.y, esSize.z, 1.0);',
+        'gl_Position = projectionMatrix * mvPosition;',
+        'vEsPhase = esC.x * esPhase.x + esC.z * esPhase.y;',
+      ].join('\n'))
+      .replace('#include <worldpos_vertex>', 'vec4 worldPosition = vec4((inverse(viewMatrix) * mvPosition).xyz, 1.0);');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform float esTime;\nuniform float esGain;\nuniform float esKnee;\nuniform float esFloor;\nuniform vec2 esPulseV;\nuniform vec4 esFall;\nvarying float vEsPhase;')
+      .replace('#include <opaque_fragment>', [
+        'float esR = length(vUv * 2.0 - 1.0);',
+        'float esQ = clamp(1.0 - esR, 0.0, 1.0);',
+        // a tight catch-light with a faint halo
+        'float esF = esFall.x * pow(esQ, esFall.y) + esFall.z * pow(esQ, esFall.w);',
+        'float esBreath = 1.0 - esPulseV.y * (0.5 + 0.5 * sin(esTime * esPulseV.x + vEsPhase));',
+        // the light it gets above the ambient share, compressed (bright in a beam at 4 m, not a blinding orb at 1 m)
+        'vec3 esL = max(outgoingLight - vec3(esFloor), vec3(0.0));',
+        'gl_FragColor = vec4(esGain * (vec3(1.0) - exp(-esKnee * esL)) * esF * esBreath, 1.0);',
+      ].join('\n'));
+  };
+  glintMat.customProgramCacheKey = () => 'es-pickup-glint';
+  ownedMats.add(glintMat);
+  const glintGeo = new THREE.PlaneGeometry(2, 2).toNonIndexed();
+  glintGeo.setAttribute('uv1', (glintGeo.attributes.uv as THREE.BufferAttribute).clone());
   {
     const ITEMS = PROPS.items as Record<string, { node: string; size: number[]; mats: string[] }>;
     const glow = new Map<string, THREE.Material>();
@@ -904,7 +1111,10 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       const proxy = new THREE.Object3D();
       proxy.name = it.id;
       proxy.position.set(it.pos.x, it.pos.y + 0.05, it.pos.z);
-      items.set(it.id, { id: it.id, kind: it.kind, refs, yaw, pos: { ...it.pos }, visible: true, proxy });
+      const glintY = ic.size[1] / 2 + G.liftM;
+      const glintOut = Math.hypot(ic.size[0], ic.size[1], ic.size[2]) / 2 + G.pushM;
+      const glint = add('glint', glintGeo, glintMat, glintMatrix(it.pos, glintY, glintOut), { instanced: true, cast: false, dynamic: true });
+      items.set(it.id, { id: it.id, kind: it.kind, refs, yaw, pos: { ...it.pos }, visible: true, proxy, glint, glintY, glintOut });
     }
   }
 
@@ -1125,6 +1335,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
   root.name = `level:${layout.floor}:${layout.seed}`;
   const ambientDef = ambientOf(layout.floor);
   const ambientColor = parseColor(ambientDef.color);
+  const ambLum = new THREE.Color(ambientColor).getHSL({ h: 0, s: 0, l: 0 }).l;
   // the factor of every room (by its kind), looked up by the camera's cell
   const [fLo, fHi] = VIEW.ambient.factorRange;
   const roomAmb = new Float32Array(layout.rooms.length + 1).fill(1);
@@ -1249,6 +1460,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     }
   }
   if (plaqueMesh) { plaqueJobs.forEach((_, i) => updatePlaque(i)); root.add(plaqueMesh); }
+  if (outside) root.add(outside.group);
   const proxies = new THREE.Group();
   proxies.name = 'level:proxies';
   root.add(proxies);
@@ -1258,31 +1470,56 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
 
   // ── interactables ──
   const inter: Interactable[] = [];
+  const IA = VIEW.interact;
   const mkProxy = (id: string, p: Vec3): THREE.Object3D => { const o = new THREE.Object3D(); o.name = id; o.position.set(p.x, p.y, p.z); proxies.add(o); return o; };
   for (const rt of doors.values()) {
     if (rt.def.kind === 'exit') continue;
-    inter.push({ id: rt.def.id, kind: 'door', pos: { x: rt.def.pos.x, y: 1.0, z: rt.def.pos.z }, radius: rt.def.kind === 'double' ? 0.95 : 0.6, object: rt.proxy });
+    const ia = rt.def.kind === 'double' ? IA.double : IA.door;
+    inter.push({ id: rt.def.id, kind: 'door', pos: { x: rt.def.pos.x, y: ia.y, z: rt.def.pos.z }, radius: ia.radius, object: rt.proxy });
   }
-  inter.push({ id: layout.exit.id, kind: 'exit', pos: { ...layout.exit.pos, y: 1.0 }, radius: 0.6, object: doors.get(layout.exit.doorId)?.proxy ?? mkProxy(layout.exit.id, layout.exit.pos) });
+  inter.push({ id: layout.exit.id, kind: 'exit', pos: { ...layout.exit.pos, y: IA.exit.y }, radius: IA.exit.radius, object: doors.get(layout.exit.doorId)?.proxy ?? mkProxy(layout.exit.id, layout.exit.pos) });
   // a panel that IS a prop (the finale's bell: floors.json panel.useProp) is used through that prop's own interactable
-  if (!layout.props.some((p) => p.id === layout.panel.id)) inter.push({ id: layout.panel.id, kind: 'panel', pos: layout.panel.pos, radius: 0.45, object: mkProxy(layout.panel.id, layout.panel.pos) });
+  if (!layout.props.some((p) => p.id === layout.panel.id)) inter.push({ id: layout.panel.id, kind: 'panel', pos: layout.panel.pos, radius: IA.panel, object: mkProxy(layout.panel.id, layout.panel.pos) });
   const propById = new Map(layout.props.map((p) => [p.id, p]));
   for (const h of layout.hideSpots) {
     const prop = propById.get(h.propId);
     const ip = (prop && interactWorld(prop)) ?? { x: (h.eye.x + h.exit.x) / 2, y: Math.max(0.5, h.eye.y), z: (h.eye.z + h.exit.z) / 2 };
-    inter.push({ id: h.id, kind: 'hide', pos: ip, radius: 0.5, object: mkProxy(h.id, ip) });
+    inter.push({ id: h.id, kind: 'hide', pos: ip, radius: IA.hide, object: mkProxy(h.id, ip) });
   }
-  for (const it of items.values()) inter.push({ id: it.id, kind: it.kind === 'note' ? 'note' : 'item', pos: { ...it.pos, y: it.pos.y + 0.05 }, radius: 0.3, object: it.proxy });
+  for (const it of items.values()) inter.push({ id: it.id, kind: it.kind === 'note' ? 'note' : 'item', pos: { ...it.pos, y: it.pos.y + 0.05 }, radius: IA.item, object: it.proxy });
   for (const [id, e] of elevatorRefs) {
     const f = e.world.elements;
     const n = { x: f[8], z: f[10] };
     const p = { x: f[12] + n.x * 0.35 + f[0] * (ELEVATOR_W / 2 + 0.2), y: 1.2, z: f[14] + n.z * 0.35 + f[2] * (ELEVATOR_W / 2 + 0.2) };
-    inter.push({ id, kind: 'elevator', pos: p, radius: 0.35, object: mkProxy(`${id}:call`, p) });
+    inter.push({ id, kind: 'elevator', pos: p, radius: IA.elevator, object: mkProxy(`${id}:call`, p) });
   }
   const bellProp = layout.props.find((p) => p.kind === 'bell');
-  if (bellProp) inter.push({ id: bellProp.id, kind: 'bell', pos: { ...bellProp.pos, y: bellProp.pos.y + 0.05 }, radius: 0.25, object: mkProxy(bellProp.id, bellProp.pos) });
+  if (bellProp) inter.push({ id: bellProp.id, kind: 'bell', pos: { ...bellProp.pos, y: bellProp.pos.y + 0.05 }, radius: IA.bell, object: mkProxy(bellProp.id, bellProp.pos) });
 
   // ── runtime state ──
+  let locator: ((id: string) => Vec3 | null) | null = null;
+  let leafSink: DoorLeafSink | null = null;
+  const lastCam = { x: 0, z: 0, ok: false };
+  /** power-on: when it started (-1: not yet), the fixtures it changed (0 = waiting, 1 = flickering, 2 = steady) */
+  let powerT0 = -1;
+  let powerCb: ((id: EntityId, mode: LightMode) => void) | null = null;
+  const powerState = new Map<EntityId, number>();
+  const powerChanged: string[] = [];
+  const shake = PW.shake[layout.panel.kind] ?? null;
+  const shakeRefs = panelProp ? [...(propRefs.get(panelProp.id)?.values() ?? [])].flat() : [];
+  const shakeBase = panelProp ? poseMatrix(panelProp.pos, panelProp.yaw) : null;
+  const setEmit = (r: Ref, b: number): void => {
+    const attr = r.g.im?.geometry.getAttribute('aEmit') as THREE.InstancedBufferAttribute | undefined;
+    if (attr && attr.getX(r.i) !== b) { attr.setX(r.i, b); attr.needsUpdate = true; }
+  };
+  /** where the opener of a door stands: the locator's answer, else the last camera position */
+  const openerPos = (by: string | null): { x: number; z: number } | null => {
+    if (!by || by === 'world') return null;
+    const p = locator?.(by) ?? null;
+    if (p) return p;
+    return lastCam.ok ? lastCam : null;
+  };
+  const pushLeaves = (rt: DoorRt): void => { leafSink?.setDoorLeaves(rt.def.id, rt.leaves.length ? leafBoxes(rt) : null); };
   let bellUntil = -1, bellStart = 0;
   let lastTime = 0;
   const bellWorld = bellProp ? poseMatrix(bellProp.pos, bellProp.yaw) : null;
@@ -1564,6 +1801,40 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       let top: THREE.Object3D = root;
       while (top.parent) top = top.parent;
       updateInstanceCull(camera, top === root ? null : top);
+      camera.getWorldPosition(_v);
+      lastCam.x = _v.x; lastCam.z = _v.z; lastCam.ok = true;
+      glintU.esTime.value = time;
+      glintU.esFloor.value = glintAmb(ambientDef.intensity * ambNow * ambLum);
+      // the outside: drawn when the camera is out of the building, or its cell flood reaches the exit porch
+      if (outside) {
+        const vis = cullBypass || !VIEW.cull.portals || !viewers[0].cells || (cellBits[outside.porchCell] & 1) !== 0;
+        outside.group.visible = vis;
+        if (vis) outside.update(time);
+      }
+      // power-on: the wave of fixtures, the indicator, the shake
+      if (powerT0 >= 0) {
+        const t = time - powerT0;
+        for (const [id, step] of powerStep) {
+          const st = powerState.get(id) ?? 0;
+          if (st >= 2) continue;
+          const f = fixRt.get(id);
+          if (!f) continue;
+          const tOn = PW.delayS + step * PW.cellS;
+          if (st === 0 && t >= tOn) {
+            powerState.set(id, 1);
+            if (f.mode === 'off' || f.mode === 'dying') { f.mode = 'flicker'; powerChanged.push(id); powerCb?.(id, 'flicker'); } else powerState.set(id, 2);
+          } else if (st === 1 && t >= tOn + PW.flickerS) {
+            powerState.set(id, 2);
+            // steadyShare of them settle; the rest keep flickering (old wiring: the escape stays dark at its edges)
+            if (f.mode === 'flicker' && (hashString(id) % 1000) / 1000 < PW.steadyShare) { f.mode = 'on'; powerCb?.(id, 'on'); }
+          }
+        }
+        if (shake && shakeBase && shakeRefs.length && t <= PW.shakeS + dt) {
+          const a = t < PW.shakeS ? shake.ampM * (1 - t / PW.shakeS) : 0;
+          _m.copy(shakeBase).multiply(_m2.makeTranslation(Math.sin(t * shake.hz * Math.PI * 2) * a, Math.abs(Math.sin(t * shake.hz * 1.7 * Math.PI * 2)) * a * 0.5, Math.cos(t * shake.hz * 1.3 * Math.PI * 2) * a));
+          for (const r of shakeRefs) setRef(r, _m);
+        }
+      }
       // eye adaptation: the ambient factor eases toward the camera's room's (log space; outside every room it stays)
       camera.getWorldPosition(_v);
       const fT = ambFactorAt(_v.x, _v.z);
@@ -1646,7 +1917,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       // fixture emissives
       for (const f of fixRt.values()) {
         if (!f.refs.length) continue;
-        const b = f.always ? 1 : f.mode === 'off' ? FLOORS.flicker.deadEmissive : FLICK ? FLICK.fixtureFlicker(f.seed, f.mode, time) : f.mode === 'on' ? 1 : (Math.sin(time * 37 + f.seed) > 0 ? 1 : 0.1);
+        const b = f.always ? 1 : f.mode === 'off' ? FLOORS.flicker.deadEmissive : f.glow * (FLICK ? FLICK.fixtureFlicker(f.seed, f.mode, time) : f.mode === 'on' ? 1 : (Math.sin(time * 37 + f.seed) > 0 ? 1 : 0.1));
         for (const r of f.refs) {
           const attr = r.g.im?.geometry.getAttribute('aEmit') as THREE.InstancedBufferAttribute | undefined;
           if (!attr) continue;
@@ -1656,11 +1927,26 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     },
     setDoor(msg) {
       const rt = doors.get(msg.id);
-      if (rt) { rt.target = msg.open ? 1 : 0; rt.locked = msg.locked; }
+      if (!rt) return;
+      if (msg.open && rt.target === 0 && rt.angle < 1e-3) {
+        // opening a shut door: the leaves swing away from whoever opens it (the exit always outward); one standing in
+        // the doorway's plane, or the director's 'world', leaves the way it last swung
+        if (rt.def.id === layout.exit.doorId) rt.dir = dirFor(rt, -1);
+        else {
+          const p = openerPos(msg.by);
+          const side = p ? doorSide(rt.def, p.x, p.z) : 0;
+          if (Math.abs(side) > 0.05) rt.dir = dirFor(rt, -Math.sign(side));
+        }
+        pushLeaves(rt);
+      }
+      rt.target = msg.open ? 1 : 0;
+      rt.locked = msg.locked;
     },
     setLight(msg) {
       const f = fixRt.get(msg.id);
       if (f) f.mode = msg.mode;
+      // the Sim's word on a fixture ends the power wave's say over it
+      if (powerT0 >= 0 && powerStep.has(msg.id)) powerState.set(msg.id, 2);
     },
     setItem(msg) {
       const it = items.get(msg.id);
@@ -1669,6 +1955,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       it.pos = { ...msg.pos };
       poseMatrix(it.pos, it.yaw, _m);
       for (const r of it.refs) { setRef(r, _m); showRef(r, it.visible); }
+      if (it.glint) { setRef(it.glint, glintMatrix(it.pos, it.glintY, it.glintOut, _m)); showRef(it.glint, it.visible); }
       it.proxy.position.set(it.pos.x, it.pos.y + 0.05, it.pos.z);
       it.proxy.visible = it.visible;
     },
@@ -1696,6 +1983,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
         const secs = typeof params?.seconds === 'number' ? params.seconds : VIEW.eyes.seconds;
         const targets = id ? [eyesByAnom.get(id) ?? eyesByProp.get(id)].filter((e): e is EyesRt => !!e) : eyes.filter((e) => e.anomId);
         for (const e of targets) e.until = lastTime + secs;
+      } else if (kind === 'exit_powered') {
+        view.powerOn();
       } else if (kind === 'made_bed') {
         const bed = id ? bedByAnom.get(id) ?? bedByProp.get(id) : madeBeds.find((b) => b.anomId);
         if (bed && !bed.shown) { bed.shown = true; for (const r of bed.refs) showRef(r, true); }
@@ -1709,6 +1998,9 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       plaqueMesh?.geometry.dispose();
       plaqueMesh?.dispose();
       for (const w of waters) w.dispose();
+      outside?.dispose();
+      for (const m of outsideOwned) m.dispose();
+      glintGeo.dispose();
       for (const m of ownedMats) m.dispose();
       for (const m of depthMats) m.dispose();
       atlas.dispose();
@@ -1719,6 +2011,8 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       compiled = true;
       const mask = camera.layers.mask;
       camera.layers.enableAll();
+      // the outside compiles with everything else (it is shown only when the exit porch can be seen)
+      if (outside) outside.group.visible = true;
       // A render target, not the screen: the post chain renders the scene into targets, and three picks the program
       // variant by target (outputColorSpace linear there, sRGB on the screen). Compiling for the screen left every
       // object off-screen at prewarm (the entrance chain, the monster) to compile when it first came into view.
@@ -1757,6 +2051,32 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       }
     },
     ambient() { return { color: ambientColor, intensity: ambientDef.intensity * ambNow }; },
+    setLocator(fn) { locator = fn; },
+    bindCollision(c) {
+      leafSink = c;
+      if (c) for (const rt of doors.values()) pushLeaves(rt);
+    },
+    powerOn(onFixture) {
+      if (onFixture) powerCb = onFixture;
+      if (powerT0 >= 0) return;
+      powerT0 = lastTime;
+      if (indicator) setEmit(indicator, 1);
+    },
+    outside() { return outside ? { ...outside.info } : null; },
+    debugDoor(id) {
+      const rt = doors.get(id);
+      if (!rt) return null;
+      return { dir: rt.dir, restSide: restSide(rt, rt.dir), angle: rt.angle, target: rt.target, boxes: leafBoxes(rt) };
+    },
+    debugGlint() {
+      let shown = 0;
+      for (const it of items.values()) if (it.glint && it.visible) shown++;
+      return { items: items.size, shown, uniforms: { size: glintU.esSize.value.x, gain: glintU.esGain.value, knee: glintU.esKnee.value, floor: glintU.esFloor.value, time: glintU.esTime.value } };
+    },
+    debugPower() {
+      const attr = indicator?.g.im?.geometry.getAttribute('aEmit') as THREE.InstancedBufferAttribute | undefined;
+      return { on: powerT0 >= 0, routeCells: powerRouteCells, changed: powerChanged.slice(), indicator: indicator && attr ? attr.getX(indicator.i) : -1 };
+    },
     debugSigns() { return [...signFits.entries()].map(([id, f]) => ({ id, ...f })); },
     debugCullBypass(on) { setCullBypass(on); },
     debugHideView(id, o = {}) {
@@ -1802,6 +2122,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
           if (!it.visible) continue;
           const pos = g.parts.get(it.part)!.attributes.position;
           if (BELOW_FLOOR.test(it.part)) { basin += pos.count; continue; }
+          if (it.part === 'glint') continue; // a camera-facing spot drawn above its item, not standing geometry
           for (let i = 0; i < pos.count; i++) {
             _v.fromBufferAttribute(pos, i).applyMatrix4(it.m);
             checked++;
@@ -1814,7 +2135,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
         for (let i = 0; i < pos.count; i++) { checked++; if (pos.getY(i) < minY) { minY = pos.getY(i); mesh = m.name; } }
       }
       for (const w of waters) basin += w.mesh.geometry.attributes.position.count;
-      return { minY, mesh, checked, basin };
+      return { minY, mesh, checked, basin, outside: outside ? outside.partsBelowFloor() : 0 };
     },
     stats() {
       let instances = 0, triangles = 0;
@@ -1826,9 +2147,10 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       for (const m of signMeshes) { triangles += m.geometry.attributes.position.count / 3; mats.add((m.material as THREE.Material).uuid); }
       for (const w of waters) { triangles += (w.mesh.geometry.index?.count ?? w.mesh.geometry.attributes.position.count) / 3; mats.add((w.mesh.material as THREE.Material).uuid); }
       if (plaqueMesh) { instances += plaqueMesh.count; triangles += 2 * plaqueMesh.count; mats.add((plaqueMesh.material as THREE.Material).uuid); }
+      if (outside) { const os = outside.stats(); triangles += os.triangles; }
       const instanced = ims.length + (plaqueMesh ? 1 : 0);
       return {
-        batchedMeshes: bms.length, instancedMeshes: instanced, meshes: signMeshes.length + waters.length, drawObjects: bms.length + instanced + signMeshes.length + waters.length,
+        batchedMeshes: bms.length, instancedMeshes: instanced, meshes: signMeshes.length + waters.length + (outside?.stats().meshes ?? 0), drawObjects: bms.length + instanced + signMeshes.length + waters.length + (outside?.stats().meshes ?? 0),
         materials: mats.size, instances, triangles: Math.round(triangles), cullDistance: cull.dist, fallbackNodes: [...new Set(fallbackNodes)].sort(),
         cull: { ...cullStats },
       };

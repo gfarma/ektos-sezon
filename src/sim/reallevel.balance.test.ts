@@ -2,12 +2,19 @@
 // other real-level files (the 100-round baseline alone took up to 900 s under load inside reallevel.test.ts).
 // NOT EXERCISED (skipped with the reason) when the level modules are missing or throw.
 //   (h) random-bot rounds on the lobby: SIM_LONG=1 runs 100 (default 24, 6 per player count)
-//   careful solo bot vs the Clerk on the lobby: SIM_LONG=1 runs 100 (default 40); the wave-3 target band is 20-45 %
+//   wave 4: careful human bots (testing/human.ts) vs the Clerk on the lobby, solo (SIM_LONG=1: 50 seeds, default 30) and
+//   four in co-op (SIM_LONG=1: 50 seeds, default 12), with the encounter meter (testing/encounter.ts). ONE bot model for
+//   both (wave 4 review): a careful human who does not know where the items are (it finds them by looking, room by room);
+//   in co-op the four keep together, share what they find and where they looked, and slap a caught teammate up. The bot
+//   that knows where every item lies (the wave-3 CarefulBot's knowledge) is reported beside it, never asserted.
 import { describe, expect, it } from 'vitest';
 import type { FloorId, PlayerId } from './types';
 import { SimCore } from './simcore';
 import { realLevel } from './testing/level';
-import { CarefulBot, FuseBot, makeStart, memoryHost, runRound, type Bot } from './testing/bots';
+import { makeStart, memoryHost, runRound, type Bot } from './testing/bots';
+import { HumanBot } from './testing/human';
+import { HunterBrain } from './ai/hunter';
+import { EncounterMeter, summarizeEncounters, type EncounterSummary } from './testing/encounter';
 import { runBaselineRound, summarize, type RoundStats } from './testing/baseline';
 import type { SimLevel } from './state';
 
@@ -24,28 +31,33 @@ async function lvl(seed: number): Promise<SimLevel> {
   return r.level;
 }
 
-/** The careful solo escape band the wave-3 brief asks for (a scripted careful bot vs the Clerk on the lobby). */
-const CAREFUL_BAND = { min: 0.2, max: 0.45 };
-
-/** One careful-bot round per seed; players = 1 (solo) or more (co-op, every player careful). */
-async function carefulRounds(seeds: number[], players: number): Promise<{ escaped: number; downed: number; exitOpened: number; outcomes: Record<string, number>; hides: number; firstDownS: number[] }> {
-  const out = { escaped: 0, downed: 0, exitOpened: 0, outcomes: {} as Record<string, number>, hides: 0, firstDownS: [] as number[] };
+/** One careful-human round per seed (testing/human.ts HumanBot: perceives the monster only on screen and lit, or by its
+ *  steps; reacts 0.4-0.7 s later; looks around; hides or runs along the nav graph; closes doors behind it), measured
+ *  with the encounter meter (testing/encounter.ts). knowsItems: it knows where the items lie (the wave-3 CarefulBot did
+ *  too); false: it finds them by looking room by room. */
+async function humanRounds(seeds: number[], players: number, o: { floor?: FloorId; knowsItems?: boolean; plant?: (s: SimCore) => void } = {}): Promise<EncounterSummary & { allOut: number }> {
+  const rows = [];
   for (const seed of seeds) {
-    const s = new SimCore({ start: makeStart({ seed, players, monster: 'clerk', floor: 'lobby' }), host: memoryHost(), level: await lvl(seed) });
+    const floor = o.floor ?? 'lobby';
+    const r = await realLevel(floor, seed, 'clerk');
+    if (!r.level) throw new Error(r.reason);
+    const s = new SimCore({ start: makeStart({ seed, players, monster: 'clerk', floor }), host: memoryHost(), level: r.level });
+    o.plant?.(s);
     const bots: Record<PlayerId, Bot> = {};
-    const cb: CarefulBot[] = [];
-    for (let k = 1; k <= players; k++) { const b = new CarefulBot(); cb.push(b); bots[`p${k}`] = b; }
-    let first = -1;
-    runRound(s, bots, { onTick: (q, evs) => { if (first < 0 && evs.some((e) => e.e === 'downed')) first = q.time; } });
-    const r = s.result!;
-    out.outcomes[r.outcome] = (out.outcomes[r.outcome] ?? 0) + 1;
-    if (Object.values(r.stats).some((x) => x.escaped)) out.escaped++;
-    if (first >= 0) { out.downed++; out.firstDownS.push(first); }
-    if (s.objective.state.exit.open) out.exitOpened++;
-    out.hides += cb.reduce((a, b) => a + b.stats.hides, 0);
+    for (let k = 1; k <= players; k++) bots[`p${k}`] = new HumanBot({ knowsItems: o.knowsItems ?? false });
+    const meter = new EncounterMeter();
+    runRound(s, bots, { seed, onTick: (q, evs) => meter.tick(q, evs) });
+    meter.finish(s);
+    const res = s.result!;
+    rows.push({ episodes: meter.episodes, won: Object.values(res.stats).some((x) => x.escaped) || !!res.finale, outcome: res.outcome, seconds: s.time, firstEncounterS: null, all: Object.values(res.stats).every((x) => x.escaped) });
   }
-  return out;
+  return { ...summarizeEncounters(rows), allOut: rows.filter((r) => r.all).length };
 }
+
+/** Wave 4 acceptance (DECISIONS 17), careful human solo vs the Clerk. */
+const SOLO = { win: [0.2, 0.45], startToCatchS: 6, inView: 0.8, escape: [0.25, 0.6] };
+const COOP = { win: [0.45, 0.75] };
+const fmt = (x: EncounterSummary & { allOut?: number }) => `win (someone out) ${x.wins}/${x.rounds} (${(x.winRate * 100).toFixed(0)} %)${x.allOut !== undefined ? `, everyone out ${x.allOut}` : ''}, catches ${x.catches} (from a hiding place ${x.spotCatches}), median first stalk/chase -> catch ${x.medianStartToCatchS} s, on the victim's screen >= 1 s of the last 5 s in ${x.inViewCatches}/${x.catches} (${(x.inViewRate * 100).toFixed(0)} %; caught in the open ${(x.openInViewRate * 100).toFixed(0)} %), escaped ${x.chaseEscapes} of ${x.chaseEpisodes} chases (${(x.escapeFromChaseRate * 100).toFixed(0)} %), outcomes ${JSON.stringify(x.outcomes)}`;
 
 live('balance on the real lobby', () => {
   it(`(h) ${LONG ? 100 : 24} random-bot rounds on the real level without exceptions (balance baseline, 1-4 players)`, async () => {
@@ -64,34 +76,35 @@ live('balance on the real lobby', () => {
     expect(bad.length).toBe(0);
   }, 1_800_000);
 
-  it(`a careful solo bot (CarefulBot: the objective, hides when the Clerk comes close) escapes the Clerk on the lobby in ${CAREFUL_BAND.min * 100}-${CAREFUL_BAND.max * 100} % of rounds (${LONG ? 100 : 40} seeds); planted reckless twin (FuseBot: never hides, runs with the light on) escapes less`, async () => {
-    const N = LONG ? 100 : 40;
-    const seeds = Array.from({ length: N }, (_, i) => 5000 + i);
-    const r = await carefulRounds(seeds, 1);
-    const rate = r.escaped / N;
-    // the contrast: the same objective with no care at all (FuseBot: never hides, runs, flashlight on)
-    let reckless = 0;
-    for (const seed of seeds.slice(0, 20)) {
-      const s = new SimCore({ start: makeStart({ seed, players: 1, monster: 'clerk', floor: 'lobby' }), host: memoryHost(), level: await lvl(seed) });
-      runRound(s, { p1: new FuseBot({ gait: 'run', flashlight: true }) });
-      if (s.result!.stats.p1.escaped) reckless++;
+  it(`wave 4 (DECISIONS 17): careful human, solo, the Clerk on the lobby, ${LONG ? 50 : 30} seeds: an encounter has a middle (median first stalk/chase -> catch >= ${SOLO.startToCatchS} s), the victim saw it coming (>= ${SOLO.inView * 100} % of catches with it on screen >= 1 s of the last 5 s); SIM_LONG: chases can be escaped (${SOLO.escape[0] * 100}-${SOLO.escape[1] * 100} %) and the round is winnable (${SOLO.win[0] * 100}-${SOLO.win[1] * 100} %)`, async () => {
+    const x = await humanRounds(Array.from({ length: LONG ? 50 : 30 }, (_, i) => 5000 + i), 1);
+    log(`careful human (searching) solo vs the Clerk, real lobby: ${fmt(x)}`);
+    if (LONG) {
+      const know = await humanRounds(Array.from({ length: 50 }, (_, i) => 5000 + i), 1, { knowsItems: true });
+      log(`  reference, knowing where the items lie (not asserted): ${fmt(know)}`);
     }
-    const med = r.firstDownS.slice().sort((a, b) => a - b)[Math.floor(r.firstDownS.length / 2)];
-    log(`careful solo vs the Clerk, real lobby, ${N} seeds: escaped ${r.escaped}/${N} (${(rate * 100).toFixed(0)} %, band ${CAREFUL_BAND.min * 100}-${CAREFUL_BAND.max * 100} %), downed ${r.downed}, exit opened ${r.exitOpened}, outcomes ${JSON.stringify(r.outcomes)}, hides/round ${(r.hides / N).toFixed(2)}, median first down at ${med?.toFixed(0)} s | reckless twin (never takes cover, runs): escaped ${reckless}/20`);
-    expect(rate).toBeGreaterThanOrEqual(CAREFUL_BAND.min);
-    expect(rate).toBeLessThanOrEqual(CAREFUL_BAND.max);
-    expect(reckless / 20).toBeLessThan(rate);
+    expect(x.medianStartToCatchS).not.toBeNull();
+    expect(x.medianStartToCatchS!).toBeGreaterThanOrEqual(SOLO.startToCatchS);
+    expect(x.inViewRate).toBeGreaterThanOrEqual(SOLO.inView);
+    // the rates of a handful of rounds swing with the level (the generator's plans): the bands are asserted on 50 seeds
+    if (LONG) {
+      expect(x.escapeFromChaseRate).toBeGreaterThanOrEqual(SOLO.escape[0]);
+      expect(x.escapeFromChaseRate).toBeLessThanOrEqual(SOLO.escape[1]);
+      expect(x.winRate).toBeGreaterThanOrEqual(SOLO.win[0]);
+      expect(x.winRate).toBeLessThanOrEqual(SOLO.win[1]);
+    }
+    // planted: the wave-3 encounter (no spotted hold, no approach, no wind-up, no catch rule): the meter must see it fail
+    const old = await humanRounds(Array.from({ length: 20 }, (_, i) => 5000 + i), 1, { plant: (s) => { for (const m of s.monsters) if (m instanceof HunterBrain) m.enc = { ...m.enc, spotHoldS: [0, 0], reSpotHoldS: 0, stalkS: [0, 0], lungeMinChaseS: 0, windupS: 0, catchWarnS: 0, seenS: 0, ignoredWarnS: 0 }; } });
+    log(`planted (the wave-3 encounter): ${fmt(old)}`);
+    expect(old.medianStartToCatchS! >= SOLO.startToCatchS && old.inViewRate >= SOLO.inView).toBe(false);
   }, 1_800_000);
 
-  it(`co-op stays tense: careful bots (2${LONG ? '-4' : ''} players, ${LONG ? 40 : 10} seeds each, they never revive): someone is downed in most rounds, yet someone gets out in some`, async () => {
-    const N = LONG ? 40 : 10;
-    const rows: string[] = [];
-    for (const players of LONG ? [2, 3, 4] : [2]) {
-      const r = await carefulRounds(Array.from({ length: N }, (_, i) => 5000 + i), players);
-      rows.push(`${players}p: someone escaped ${r.escaped}/${N}, someone downed ${r.downed}/${N}, exit opened ${r.exitOpened}/${N}, outcomes ${JSON.stringify(r.outcomes)}`);
-      expect(r.downed / N).toBeGreaterThanOrEqual(0.5);
-      expect(r.escaped / N).toBeGreaterThanOrEqual(0.2);
-    }
-    log(`careful co-op vs the Clerk, real lobby:\n  ${rows.join('\n  ')}`);
+  it(`wave 4: four careful humans in co-op on the lobby (${LONG ? 50 : 12} seeds), the same bot model as solo: asserted (${COOP.win[0] * 100}-${COOP.win[1] * 100} % someone gets out, SIM_LONG); the bots that know where the items lie reported (not asserted)`, async () => {
+    const seeds = Array.from({ length: LONG ? 50 : 12 }, (_, i) => 5000 + i);
+    const search = await humanRounds(seeds, 4, { knowsItems: false });
+    const know = LONG ? await humanRounds(seeds, 4, { knowsItems: true }) : null;
+    log(`careful humans x4 vs the Clerk, real lobby, searching for the items: ${fmt(search)}${know ? `\n  reference, knowing where the items lie (not asserted): ${fmt(know)}` : ''}`);
+    expect(search.catches).toBeGreaterThan(0);
+    if (LONG) { expect(search.winRate).toBeGreaterThanOrEqual(COOP.win[0]); expect(search.winRate).toBeLessThanOrEqual(COOP.win[1]); }
   }, 3_600_000);
 });

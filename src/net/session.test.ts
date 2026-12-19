@@ -28,9 +28,11 @@ function record(s: Session): Rec {
   return r;
 }
 
+// loadHoldMaxS 0: these rounds' players never send a first intent, so a round would wait for them (DECISIONS 22,
+// tested in session.wave4.test.ts); here it starts at once, as before wave 4.
 async function room(players: number, sim = fakeSimFactory()) {
   const hub = new LoopbackHub();
-  const host = await createHostSession(prof('Host'), { transport: new LoopbackTransport(hub), simFactory: sim, simHost: memoryAIHost(), ticker: 'interval' });
+  const host = await createHostSession(prof('Host'), { transport: new LoopbackTransport(hub), simFactory: sim, simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
   const id = host.netStats().roomId!;
   const clients: Session[] = [];
   for (let i = 0; i < players - 1; i++) clients.push(await joinSession(i === 0 ? displayRoomCode(id) : id, prof(`C${i + 2}`), { transport: new LoopbackTransport(hub) }));
@@ -142,7 +144,7 @@ describe('session: host + 3 clients over the in-memory transport', () => {
     expect(host.lobby().players.map((p) => `${p.id}:${p.ready}`)).toEqual(['p1:false', 'p2:false', 'p3:false']);
     expect(clients[0].inRound()).toBe(false);
     const late = await joinSession(id, prof('Late'), { transport: new LoopbackTransport(hub) });
-    expect(late.localId).toBe('p4');
+    expect(late.localId).toBe('p5'); // wave 4: ids are never handed out twice in a room (p4 left)
     host.close();
   });
 
@@ -188,6 +190,7 @@ describe('session: host + 3 clients over the in-memory transport', () => {
     host.hostStart();
     await flush(100);
     host.sendIntent(intent(1, 2)); // the host's own game has loaded the round (wave 3: until then the host may be silent longer)
+    for (const c of clients) c.sendIntent(intent(1, 3)); // and so have the players' (wave 4: a page loading its round, too)
     const recs = clients.map(record);
     // 20 s of normal play first: heartbeats must keep everyone connected (a timeout that always fires is caught here)
     await flush(20000);
@@ -218,7 +221,7 @@ describe('session: host + 3 clients over the in-memory transport', () => {
 
   it('version mismatch is refused with reject{version_mismatch}', async () => {
     const hub = new LoopbackHub();
-    const host = await createHostSession(prof('Host'), { transport: new LoopbackTransport(hub), simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval' });
+    const host = await createHostSession(prof('Host'), { transport: new LoopbackTransport(hub), simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
     const link = await new LoopbackTransport(hub).connect(host.netStats().roomId!);
     const got: string[] = [];
     link.attach((_c, d) => { const m = decodeHost(d); if (m?.t === 'reject') got.push(m.code); }, () => got.push('closed'));
@@ -273,7 +276,7 @@ describe('session: host + 3 clients over the in-memory transport', () => {
 
   it('solo: same host code, no transport; snapshots at snapshotHz, intents applied, exact server time', async () => {
     const sim = fakeSimFactory();
-    const solo = createSoloSession(prof('Solo'), { simFactory: sim, simHost: memoryAIHost(), ticker: 'interval' });
+    const solo = createSoloSession(prof('Solo'), { simFactory: sim, simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
     const rec = record(solo);
     expect(solo.role).toBe('solo');
     expect(solo.localId).toBe('p1');

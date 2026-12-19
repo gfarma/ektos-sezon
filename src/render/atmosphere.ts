@@ -7,7 +7,7 @@
 import * as THREE from 'three';
 import { QUALITY, type QualityPreset } from '../core/config';
 import { Rng } from '../core/rng';
-import { fixtureFlicker, flickerSeed } from './flicker';
+import { fixtureDark, fixtureFlicker, flickerSeed } from './flicker';
 import type { FixtureLike } from './lights';
 import RCFG from './render.json';
 import { glslFloat as f } from './effects/glsl';
@@ -40,18 +40,23 @@ void main() {
   vec3 world = uCam + rel;
   // vertical: anchored to the floor, not the camera (motes never go below it)
   world.y = ${f(A.floorY + A.floorMargin)} + mod(p.y, uBox.y - ${f(A.floorMargin)});
-  float b = uBase;
+  float beam = 0.0;
   for (int i = 0; i < 2; i++) {
     vec3 d = world - uSpotPos[i];
     float dist = length(d);
     float cosA = dot(d / max(dist, 1e-4), uSpotDir[i]);
     float cone = smoothstep(uSpotCfg[i].x, uSpotCfg[i].y, cosA);
     float rangeF = clamp(1.0 - pow(dist / uSpotCfg[i].z, 4.0), 0.0, 1.0);
-    b += cone * rangeF * rangeF * uSpotCfg[i].w / max(dist * dist, ${f(DU.spotMinDist2)});
+    beam += cone * rangeF * rangeF * uSpotCfg[i].w / max(dist * dist, ${f(DU.spotMinDist2)});
   }
+  // a beam-lit mote saturates softly at beamMax: a faint speck in the beam, never a white sparkle brighter than a
+  // pickup's glint (wave-4 review: motes at 233-255 luma beside a fuse at 193-225)
+  float b = uBase + ${f(DU.beamMax)} * (1.0 - exp(-beam / ${f(DU.beamMax)}));
   vec4 mv = viewMatrix * vec4(world, 1.0);
   float depth = -mv.z;
   b *= exp(-depth / uFogFade) * smoothstep(${f(DU.nearFadeM[0])}, ${f(DU.nearFadeM[1])}, depth);
+  // a mote low over the floor, lit by the beam, read as an item's glint (wave-3 playtest): they fade out near it
+  b *= smoothstep(${f(A.floorY + DU.floorFadeM[0])}, ${f(A.floorY + DU.floorFadeM[1])}, world.y);
   float size = uSizeM * uPxPerM / max(depth, 0.05);
   float sz = clamp(size, uMinPx, uMaxPx);
   // energy-conserving clamp: a mote drawn bigger than it is gets dimmer (out-of-focus near motes)
@@ -258,7 +263,7 @@ export class Atmosphere {
       camera.getWorldPosition(this.tmp);
       const c = this.tmp;
       this.shaftList = this.fixtures
-        .filter((s) => s.f.mode !== 'off')
+        .filter((s) => !fixtureDark(s.seed, s.f.mode)) // a fixture switched off keeps its shaft while it fades
         .map((s) => ({ s, d: (s.f.pos.x - c.x) ** 2 + (s.f.pos.y - c.y) ** 2 + (s.f.pos.z - c.z) ** 2 }))
         .sort((a, b) => a.d - b.d || (a.s.f.id < b.s.f.id ? -1 : 1))
         .slice(0, A.shafts.max)

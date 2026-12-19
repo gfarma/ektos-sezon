@@ -19,13 +19,16 @@ export interface Profile { name: string; outfit: string; gear: string[] }
  *  'reel_lost' (beyond docs/API.md): the host went away after this client saw the round end but before the round's
  *  result (RoundResult, with the reel and the points) arrived; only in closed.code.
  *  'hunt_needs_players' (DECISIONS 14): hostStart refused a hunt round with fewer connected players than hunt.json
- *  minPlayers; nothing started, the lobby stays as it was (host session only, an 'error' event, not fatal). */
+ *  minPlayers; nothing started, the lobby stays as it was (host session only, an 'error' event, not fatal).
+ *  'dropped' (wave 4): the host heard nothing from this page for longer than it allows (tuning.json pingTimeoutS, or
+ *  net.json loadSilenceS while the page loads its round or builds its debrief) and let the player go: the host is still
+ *  there. Only as closed.code (reason 'kicked'), never 'host_left'. */
 export type NetErrorCode =
   | 'broker_unreachable' | 'room_not_found' | 'room_full' | 'ice_failed' | 'timeout' | 'host_left' | 'version_mismatch'
-  | 'sim_failed' | 'reel_lost' | 'hunt_needs_players';
+  | 'sim_failed' | 'reel_lost' | 'hunt_needs_players' | 'dropped';
 
 export const NET_ERROR_CODES: readonly NetErrorCode[] = [
-  'broker_unreachable', 'room_not_found', 'room_full', 'ice_failed', 'timeout', 'host_left', 'version_mismatch', 'sim_failed', 'reel_lost', 'hunt_needs_players',
+  'broker_unreachable', 'room_not_found', 'room_full', 'ice_failed', 'timeout', 'host_left', 'version_mismatch', 'sim_failed', 'reel_lost', 'hunt_needs_players', 'dropped',
 ];
 
 /** Non-fatal notices (session event 'notice'); nothing closes. Host only: the PeerJS broker connection dropped
@@ -71,13 +74,18 @@ export type HostMsg =
   // pongT: echoed client clock, host clock (s), clock epoch; l = the host's own game is still loading this round (its
   // main thread may stall for seconds: a client tolerates host silence up to net.json loadSilenceS meanwhile)
   | { t: 'pong'; c: number; s: number; k: number; l: boolean }
-  | { t: 'reject'; code: NetErrorCode }
+  // detail: why (diagnostics only, e.g. the silence the host measured before it dropped this player)
+  | { t: 'reject'; code: NetErrorCode; detail?: string }
+  // DECISIONS 22: the round of epoch k waits at host clock s (it stands still) for these players to load it (their
+  // games' first intent); leftS = seconds until it starts without them (net.json loadHoldMaxS). waiting [] = it runs
+  // from s now. Sent to the round's players right after roundStart + full and whenever the list changes.
+  | { t: 'hold'; k: number; waiting: PlayerId[]; leftS: number; s: number }
   | { t: 'bye' };
 
 /** Which channel each message type travels on. 'unrel' falls back to 'rel' when a link has no unordered channel. */
 export const CHANNEL: { [K in ClientMsg['t'] | HostMsg['t']]: Channel } = {
   hello: 'rel', intent: 'unrel', action: 'rel', ready: 'rel', profile: 'rel', ping: 'unrel', leave: 'rel',
-  welcome: 'rel', lobby: 'rel', ev: 'rel', snap: 'unrel', pong: 'unrel', reject: 'rel', bye: 'rel',
+  welcome: 'rel', lobby: 'rel', ev: 'rel', snap: 'unrel', pong: 'unrel', reject: 'rel', hold: 'rel', bye: 'rel',
 };
 
 // ───────────────────────────── enum tables (order = wire format) ─────────────────────────────
@@ -140,6 +148,9 @@ export function protocolFingerprint(shape: unknown): string {
 /** Host and client must run compatible builds: the hello/welcome handshake compares this exactly.
  *  package.json version + '+' + protocolFingerprint(WIRE_SHAPE), e.g. '0.0.1+1x2y3z'. */
 export const PROTOCOL_VERSION: string = `${packageVersion}+${protocolFingerprint(WIRE_SHAPE)}`;
+
+/** Player ids the host hands out: 'p' + a number counted up per room (p1 = the host), never reused (wave 4). */
+export const PLAYER_ID = /^p[1-9]\d{0,5}$/;
 
 /** Clamp a remote profile to sane sizes (the host never trusts a client's strings). */
 export function sanitizeProfile(p: unknown): Profile {

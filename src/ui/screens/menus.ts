@@ -187,8 +187,10 @@ export class LoadingScreen implements Screen {
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastPct = -1;
 
-  constructor() {
-    for (let i = 1; hasString(`ui.loading.flavour.${i}`); i++) this.lines.push(t(`ui.loading.flavour.${i}`));
+  /** solo: the flavour lines about teammates (ui.json loading.coopOnly) are left out */
+  constructor(solo = false) {
+    const coopOnly: readonly number[] = UI_CFG.loading.coopOnly;
+    for (let i = 1; hasString(`ui.loading.flavour.${i}`); i++) if (!(solo && coopOnly.includes(i))) this.lines.push(t(`ui.loading.flavour.${i}`));
     this.idx = Math.floor(Math.random() * Math.max(1, this.lines.length));
     this.flavour.textContent = this.lines[this.idx] ?? '';
     const box = el('div.es-loading', null, emblem({ mode: 'line' }), this.step,
@@ -253,7 +255,11 @@ export function pauseScreen(h: PauseHandlers, m: PauseModel): Screen {
 
 // ───────────────────────────── error ─────────────────────────────
 
-export function errorScreen(key: string, h: ErrorHandlers, params: Record<string, string | number> = {}): Screen {
+/**
+ * The player reads the Greek title and body only. The raw code ('room_full') is for us: it sits on the box as
+ * data-code always (tests), and is printed under the text only with debug (?debug=1, UI.debug).
+ */
+export function errorScreen(key: string, h: ErrorHandlers, params: Record<string, string | number> = {}, debug = false): Screen {
   const code = key.startsWith('err.') ? key.slice(4) : key;
   const base = hasString(`err.${code}`) ? `err.${code}` : 'err.unknown';
   // numbers some error texts name come from the config that enforces them (room size, the Hunt minimum)
@@ -262,10 +268,10 @@ export function errorScreen(key: string, h: ErrorHandlers, params: Record<string
   const actions = el('div.es-error-actions', null, back,
     h.retry ? button(t('err.retry'), () => h.retry?.()) : null,
     h.settings ? button(t('err.settings'), () => h.settings?.()) : null);
-  const box = el('div.es-error', { role: 'alert' },
+  const box = el('div.es-error', { role: 'alert', 'data-code': code },
     el('h1.es-h1', { text: t(`${base}.title`, p) }),
     el('p.es-error-body', { text: t(base, p) }),
-    el('div.es-error-code', { text: code }),
+    debug ? el('div.es-error-code', { text: code }) : null,
     actions);
   return { el: screen(el('div', null, el('div.es-tracking'), box)), focus: back, onEsc: () => h.back() };
 }

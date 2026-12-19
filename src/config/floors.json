@@ -109,17 +109,20 @@
     }
   },
   "lightStates": {
-    "_doc": "Fraction of fixtures per state at round start (rest dead). Per-zone overrides in zones.<id>.lights. minLit = at least this many working/flickering fixtures in the zone.",
+    "_doc": "Fixture states at round start, per group (the fixtures of one zone; every emergency box of the floor): working + flicker = the share alive (BRIEF 14 'real darkness': about 1 in 4, most of them flickering softly), the rest dead. The count is that share of the group, stochastically rounded, at least minLit; the alive ones are picked in seed order but no two within minGapM while a farther one is left (pools of light with dark stretches between: darkness has edges). Every fixture but the steady ones is a weak old tube: its intensity x oldTubeScale (the group's, else this one; the range, which the Sim's 'lit' reads, is kept): a flickering tube glows softly and casts half the light, and a dead one the power brings back is no brighter. Per-zone overrides in zones.<id>.lights (the start rooms: one or two flickering fixtures at full strength, not office-bright: the basement landing measured 100-116 mean luma at the spawn with the flashlight off in wave 3, 69-79 with 30 % alive). Wave 3 had 24 % alive per fixture by coin flip, 57 % of them steady at full strength (the wave-4 review: the pool wing's white-tiled corridors still read 'a working hospital' with 25 % alive), 60-70 % in the start rooms, 80 % of the emergency boxes.",
     "default": {
-      "working": 0.1,
-      "flicker": 0.14
+      "working": 0.03,
+      "flicker": 0.22
     },
+    "minGapM": 4.5,
+    "oldTubeScale": 0.5,
     "emergency": {
       "chance": 0.45,
-      "working": 0.5,
-      "flicker": 0.3,
+      "working": 0.07,
+      "flicker": 0.18,
       "liftM": 0.22,
-      "sideGapM": 0.15
+      "sideGapM": 0.15,
+      "oldTubeScale": 1
     }
   },
   "flicker": {
@@ -139,7 +142,7 @@
     "deadEmissive": 0.02
   },
   "surfaces": {
-    "_doc": "Where small items (fuses, batteries, notes) can lie on a prop: only on top of a collision box (an item inside a solid box would be out of sight). y = height of the surface above the prop origin ('top' = props.json size y). area = [x, z] half extents around offset [x, z] in the prop's local frame.",
+    "_doc": "Where small items (fuses, batteries, notes) lie on a prop: only on top of a collision box (an item inside a solid box would be out of sight), and only where a searching player looks: every surface height is inside surfaceBand [min, max] m (tools/rules/level-floors.mjs; wave 3 also used the 0.45 m coffee table and the 1.3 m filing cabinet, and dropped most basement and pool items on the floor). y = height of the surface above the prop origin ('top' = props.json size y). area = [x, z] half extents around offset [x, z] in the prop's local frame.",
     "nightstand": {
       "y": "top",
       "offset": [
@@ -173,17 +176,6 @@
         0.2
       ]
     },
-    "coffee_table": {
-      "y": "top",
-      "offset": [
-        0,
-        0
-      ],
-      "area": [
-        0.4,
-        0.18
-      ]
-    },
     "reception_desk": {
       "y": "top",
       "offset": [
@@ -195,18 +187,77 @@
         0.18
       ]
     },
-    "filing_cabinet": {
+    "counter_steel": {
       "y": "top",
       "offset": [
         0,
-        0.3
+        0
       ],
       "area": [
-        0.15,
+        0.7,
+        0.2
+      ]
+    },
+    "laundry_table": {
+      "y": "top",
+      "offset": [
+        0,
+        0
+      ],
+      "area": [
+        0.75,
+        0.25
+      ]
+    },
+    "washing_machine": {
+      "y": "top",
+      "offset": [
+        0,
+        0.4
+      ],
+      "area": [
+        0.2,
+        0.2
+      ]
+    },
+    "dryer": {
+      "y": "top",
+      "offset": [
+        0,
+        0.4
+      ],
+      "area": [
+        0.2,
+        0.2
+      ]
+    },
+    "minibar": {
+      "y": "top",
+      "offset": [
+        0,
+        0.25
+      ],
+      "area": [
+        0.14,
+        0.14
+      ]
+    },
+    "bar_counter": {
+      "y": "top",
+      "offset": [
+        0,
+        0
+      ],
+      "area": [
+        0.95,
         0.18
       ]
     }
   },
+  "surfaceBand": [
+    0.5,
+    1.2
+  ],
   "signDefaults": {
     "_doc": "y = default centre height of a wall sign; reserveHalfDepth = depth of the wall area a placed sign / light box reserves from the wall face (furniture and other signs keep off it). How far a sign stands in front of the wall face: proudM, or clearM in front of every kit trim band its height crosses (trims: y range and how proud the trim is, from blender/kit.py: baseboard, chair rail, picture rail), or clearM in front of the door casing head / elevator surround for a sign over an opening (door_above_out, elevator_above: overOpeningProudM) whose bottom is below the casing head's top (kit doorH + casingHeadM, the widest casing in blender/kit.py; tools/rules/level-signs.mjs keeps these equal to kit.py). Attached signs (the hotel name over the desk) are pushed off the wall behind them the same way.",
     "y": 1.5,
@@ -466,6 +517,312 @@
         0.03
       ],
       "padlockMaterial": "brass"
+    },
+    "interact": {
+      "_doc": "LevelView.interactables(): the aim sphere of each kind (centre height y above the floor, radius m; the client picks with a ray from the eye within tuning player.interactRange of the sphere's surface). Doors (single, double, the exit): y halfway between the standing (1.62) and crouched (1.05) eye, so a level look from either hits the sphere and the prompt shows from up to ~2.55 m; radius at most the Sim's slack (objectives.json interactSlackM 0.6) less a margin: the Sim accepts a use within interactRange + interactSlackM (XZ, from the feet), and the prompt shows within interactRange + radius of the sphere's centre, so no prompt is ever shown that E would not act on (wave-4 review: r 0.75 / 1.05 showed 'E' up to 2.85 / 3.1 m, 35 of 95 shown prompts did nothing). Wave 3 had y 1.0 / r 0.6: a level look from a standing eye passed over the sphere.",
+      "door": {
+        "y": 1.33,
+        "radius": 0.55
+      },
+      "double": {
+        "y": 1.33,
+        "radius": 0.55
+      },
+      "exit": {
+        "y": 1.33,
+        "radius": 0.55
+      },
+      "panel": 0.45,
+      "hide": 0.5,
+      "item": 0.3,
+      "elevator": 0.35,
+      "bell": 0.25
+    },
+    "doorLeafPadM": 0.03,
+    "_doorSwing": "Doors open AWAY from whoever opens them (DoorStateMsg.by: the view asks LevelView.setLocator's function where that player or monster is, else uses the last camera position); the emergency exit always opens outward; a door opened by 'world' (the director) keeps the way it last swung. A door's open leaves are solid for the client's own capsule (LevelView.bindCollision: CollisionWorld.setDoorLeaves, the leaf box thickened by doorLeafPadM a side), so a leaf never comes into the camera; they never stop rays and the host has none.",
+    "glint": {
+      "_doc": "Pickup glint (wave-3 judge: 'items are tiny and dimmer than the floor glare', none found in 8 unaided rounds): a small catch-light on every pickup, lit by the scene's lights like a shiny object (the flashlight beam on it, a lamp near it), never by itself in the dark nor in a dim room: the light it receives minus floor (the radiance of a dim lamp a few metres off: the flashlight at 5 m gives ~0.4, a 13 cd tube at 2 m ~0.9) and minus the ambient fill's share (the fill x its albedo / pi x ambientMargin: whatever the eye adaptation does to the fill), compressed as gain x (1 - exp(-knee x light)) so a beam at 4 m reads and one at 1 m does not blind, faded to a tight core with a faint halo, added to the frame. It sits at the item's centre (+ liftM) brought toward the camera by the item's half diagonal + pushM (never inside the item or its surface, so it shows only where the item itself could be seen); radius sizeM from refM away and down to minScale of it up close (the item itself shows there); pulseHz / pulseDepth = a slow breathing; color '#rrggbb' = its albedo. maxPushFrac: the spot never comes more than that share of the way to the camera; phase: the breathing's phase per metre of x / z (neighbours out of step); falloff: core x q^corePow + halo x q^haloPow over q = 1 - r/R (a tight catch-light with a faint halo).",
+      "sizeM": 0.09,
+      "refM": 4,
+      "minScale": 0.4,
+      "liftM": 0.01,
+      "pushM": 0.04,
+      "maxPushFrac": 0.5,
+      "gain": 1.6,
+      "knee": 3,
+      "floor": 0.12,
+      "ambientMargin": 1.5,
+      "pulseHz": 0.55,
+      "pulseDepth": 0.35,
+      "phase": [
+        1.7,
+        2.3
+      ],
+      "falloff": {
+        "core": 0.55,
+        "corePow": 4,
+        "halo": 0.27,
+        "haloPow": 1.5
+      },
+      "color": "#fff0d8"
+    },
+    "power": {
+      "_doc": "LevelView.powerOn(): the exit objective is complete (the client calls it on the Sim's objective event). The panel's indicator lamp (indicator.at = [x, y, z] in the prop's local frame per panel kind; dead = its emissive before) turns steady, a panel kind listed in shake vibrates (ampM, hz) for shakeS, and the dead fixtures of the panel's room and routeShare of those along the walk from the panel to the exit come on in a wave: each one delayS + cellS x (its cell's step along the route) after the call, flickering for flickerS, then steadyShare of them steady and the rest still flickering (old wiring; they are weak old tubes, lightStates.oldTubeScale) (the route: the panel's room, then a breadth-first walk over the cells through open edges, arches and doorways to the exit door's cell, at most maxCells cells; a target in the corridor itself, the card reader beside the exit, lights the corridor around it, localCells steps out, not the whole corridor: the first wave-4 pass turned on 35-37 fixtures at once there). Every route fixture at full strength measured 18.5 -> 91.3 mean luma (flashlight off) on the lobby 7 route and 116-156 on the corridor view inside the exit (wave-4 review: the escape lost its dark): the payoff is a chain of weak pools of light toward the exit, not a lit corridor.",
+      "delayS": 0.4,
+      "cellS": 0.22,
+      "flickerS": 1.1,
+      "maxCells": 80,
+      "localCells": 6,
+      "shakeS": 2.5,
+      "indicator": {
+        "size": 0.028,
+        "color": "#6dff92",
+        "dead": 0.03,
+        "at": {
+          "fuse_panel": [
+            0.27,
+            0.9,
+            0.229
+          ],
+          "card_reader": [
+            0,
+            0.205,
+            0.069
+          ],
+          "generator": [
+            0.4,
+            0.42,
+            0.207
+          ],
+          "_at": "measured on props.glb (front faces: fuse panel door z 0.22, card reader 0.06, generator's right block 0.198 at y 0.3-0.55)"
+        }
+      },
+      "shake": {
+        "generator": {
+          "ampM": 0.0025,
+          "hz": 24
+        }
+      },
+      "steadyShare": 0.25,
+      "routeShare": 0.5
+    },
+    "outside": {
+      "_doc": "The outside behind the emergency exit (DECISIONS 23; src/level/outside.ts): the exit porch's back edge is left open (the view only: the collision keeps its wall, the escape trigger is 1.4 m from the porch centre), steps (n, riseM, runM) go down to a terrace at -n x riseM (the ground outside lies below the building floor by design, like the pool basin; nothing stands below the terrace) with a parapet (h, t); materials are materials.json ids made faintly moonlit (moonlight: emissive colour x intensity on their own colour map). Only on empty ground (planOutside, checked by outside.test.ts on every floor and seed): the terrace covers the cells outside the building (zone void or off the grid) reached from the foot of the steps, at most depthM beyond the steps and halfWidthM either side; the parapet runs along its edges that face open ground (none against the building's own walls); rain streaks stand only where no building cell nor the porch lies within rain.clearM (the wind's slant included), tries x n draws for n streaks. The facade: single-sided cards facing out on the exit wall's line (invisible from inside), +-spanCells cells where the building stands behind the line, the ground storey beside the porch (down to the terrace where it runs along the wall) and storeys x storeyM above, painted (px canvas: stains, a window [x, w, y, h] as fractions of the storey, frame, shutter at [x offset, w] of the storey, balcony slab from slabY, railing at railY). The sky and the sea: one dome (radius domeR, domeSeg segments, centred domeAheadM beyond the porch at domeY, fog-free, unlit; the camera far plane is client.json camera.far 60), painted once on a canvas (skyPx): sky gradient (haze band from hazeStop), sea gradient (seaStop), a faint veiled moon (azDeg = degrees to the LEFT of straight out, elDeg up; glow colours at 0 / glowMidStop / 1 with alpha glow / glow x glowMid / 0; veilShape = [dx, dy, rx, ry, rot] in disc radii), soft clouds lit near the moon (litMix of the lit colour within litDeg; flatten = height / size), the far shore (a dark strip, azDeg span, profile [base, wave, freq, phase], villages of lights rising to lightRise of its height with broken reflections, boats), the moon's glitter on the sea (bias toward the horizon, dropFrac of the canvas below it, spread [near, far] x widthDeg, fade, lenPx [min, max, max extra far]); the sea spans seaDeg either side of straight out, the land behind the hotel is dark ground with low hills (hillDeg; hillBase + (1 - hillBase) x |sin(x f1 + p1) sin(x f2 + p2)|, hillWave [f1, p1, f2, p2] per canvas px). Rain: n streaks in a box (along out, height, across) beyond the porch, falling speed m/s in the vertex shader, slanted by windM, fading to 1 - tipFade at the tip. Drawn only when the camera is outside the building or its cell flood reaches the exit porch.",
+      "domeR": 40,
+      "domeAheadM": 5,
+      "domeY": 1.6,
+      "domeSeg": [
+        48,
+        24
+      ],
+      "skyPx": [
+        2048,
+        1024
+      ],
+      "sky": {
+        "zenith": "#04060b",
+        "horizon": "#141c29",
+        "haze": "#1d2633",
+        "sea": "#05080d",
+        "seaHorizon": "#0f151e",
+        "seaDeg": 95,
+        "land": "#030405",
+        "hillDeg": 2.2,
+        "hazeStop": 0.82,
+        "seaStop": 0.25,
+        "seaBottom": "#000000",
+        "hillBase": 0.35,
+        "hillWave": [
+          0.004,
+          1.3,
+          0.0013,
+          0.4
+        ]
+      },
+      "moon": {
+        "azDeg": 32,
+        "elDeg": 22,
+        "discDeg": 0.55,
+        "color": "#cfd8e4",
+        "glowDeg": 14,
+        "glow": 0.45,
+        "veil": 0.35,
+        "glowColors": [
+          "#becde1",
+          "#788caa",
+          "#3c4b64"
+        ],
+        "glowMidStop": 0.3,
+        "glowMid": 0.35,
+        "veilColor": "#283240",
+        "veilShape": [
+          0.4,
+          0.2,
+          3,
+          1.1,
+          -0.15
+        ]
+      },
+      "clouds": {
+        "n": 170,
+        "elDeg": [
+          1,
+          50
+        ],
+        "sizeDeg": [
+          8,
+          30
+        ],
+        "stretch": 2.6,
+        "litDeg": 45,
+        "color": "#05070b",
+        "lit": "#5d6c82",
+        "alpha": [
+          0.35,
+          0.75
+        ],
+        "flatten": 0.3,
+        "litMix": 0.85
+      },
+      "glitter": {
+        "n": 260,
+        "widthDeg": 3,
+        "color": "#b9c6d8",
+        "alpha": 0.55,
+        "alphaJitter": 0.3,
+        "bias": 1.6,
+        "dropFrac": 0.32,
+        "spread": [
+          0.35,
+          1.4
+        ],
+        "fade": 0.7,
+        "lenPx": [
+          1.5,
+          4,
+          10
+        ]
+      },
+      "shore": {
+        "azDeg": [
+          -75,
+          20
+        ],
+        "heightDeg": 0.9,
+        "color": "#06080c",
+        "lights": 26,
+        "lightColor": "#ffcf8a",
+        "boats": 2,
+        "profile": [
+          0.45,
+          0.55,
+          5.3,
+          0.7
+        ],
+        "lightRise": 0.7,
+        "villages": 4,
+        "villageSpread": 0.012,
+        "lightAlpha": [
+          0.35,
+          0.9
+        ],
+        "reflAlpha": 0.12,
+        "reflRows": 3,
+        "reflGapPx": 3,
+        "boatAlpha": 0.8,
+        "boatReflAlpha": 0.1,
+        "boatDropPx": [
+          2,
+          8
+        ]
+      },
+      "steps": {
+        "n": 3,
+        "riseM": 0.15,
+        "runM": 0.32,
+        "insetM": 0.05,
+        "material": "concrete_wet"
+      },
+      "terrace": {
+        "depthM": 7,
+        "halfWidthM": 9,
+        "slabM": 0.3,
+        "material": "concrete_wet"
+      },
+      "parapet": {
+        "h": 0.55,
+        "t": 0.28,
+        "material": "plaster_damp"
+      },
+      "moonlight": {
+        "color": "#43526a",
+        "intensity": 0.5
+      },
+      "facade": {
+        "spanCells": 6,
+        "storeys": 4,
+        "storeyM": 3,
+        "offsetM": 0.012,
+        "px": [
+          512,
+          512
+        ],
+        "plaster": "#8a8172",
+        "stain": "rgba(30,26,20,0.8)",
+        "glass": "#1a2230",
+        "slab": "#6d675d",
+        "glassBottom": "#030405",
+        "stains": 40,
+        "stainLen": [
+          0.2,
+          0.9
+        ],
+        "stainAlpha": [
+          0.15,
+          0.45
+        ],
+        "stainPx": [
+          2,
+          9
+        ],
+        "window": [
+          0.24,
+          0.52,
+          0.14,
+          0.62
+        ],
+        "frame": "#2a2724",
+        "framePx": 4,
+        "shutter": "rgba(70,62,52,0.85)",
+        "shutterAt": [
+          -0.16,
+          0.14
+        ],
+        "slabY": 0.9,
+        "railing": "rgba(20,20,22,0.9)",
+        "railY": 0.62,
+        "railPx": 4,
+        "barStartPx": 6,
+        "barPitchPx": 14,
+        "barPx": 3,
+        "roughness": 0.9
+      },
+      "rain": {
+        "n": 1500,
+        "boxM": [
+          14,
+          9,
+          16
+        ],
+        "speed": 8.5,
+        "lenM": 0.34,
+        "windM": 0.6,
+        "color": "#8d99a8",
+        "opacity": 0.13,
+        "tipFade": 0.8,
+        "clearM": 0.3,
+        "tries": 4
+      }
     }
   },
   "fallbackColors": {
@@ -608,7 +965,7 @@
           "count": 4,
           "minFromSpawnM": 12,
           "minFromPanelM": 5,
-          "surfaceChance": 0.75,
+          "surfaceChance": 1,
           "openRoom": true,
           "spacingSlackM": 1.5,
           "spacingTries": 4,
@@ -629,7 +986,7 @@
             6
           ],
           "minSpacingM": 8,
-          "surfaceChance": 0.6,
+          "surfaceChance": 1,
           "zones": {
             "guest_room": 2,
             "corridor": 1,
@@ -727,9 +1084,10 @@
           "ceiling": "plaster_ceiling",
           "circulation": true,
           "lights": {
-            "working": 0.3,
-            "flicker": 0.3,
-            "minLit": 1
+            "working": 0,
+            "flicker": 0.15,
+            "minLit": 1,
+            "oldTubeScale": 1
           }
         },
         "lounge": {
@@ -1819,6 +2177,18 @@
                 2
               ],
               "clear": 0.6
+            },
+            {
+              "kind": "laundry_table",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.9,
+              "chance": 0.9
             }
           ],
           "lights": [
@@ -1917,6 +2287,18 @@
               "gap": 0.1,
               "clear": 0.4,
               "chance": 0.5
+            },
+            {
+              "kind": "counter_steel",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.9,
+              "chance": 0.9
             }
           ],
           "lights": [
@@ -2017,6 +2399,22 @@
               ],
               "clear": 0.6,
               "chance": 0.5
+            },
+            {
+              "kind": "desk_office",
+              "at": "wall",
+              "side": [
+                "back",
+                "left",
+                "right"
+              ],
+              "along": [
+                0.05,
+                0.95
+              ],
+              "turn": 3.1416,
+              "gap": 0.02,
+              "chance": 0.9
             }
           ],
           "lights": [
@@ -2796,9 +3194,10 @@
           "ceiling": "plaster_ceiling",
           "circulation": true,
           "lights": {
-            "working": 0.3,
-            "flicker": 0.3,
-            "minLit": 1
+            "working": 0,
+            "flicker": 0.15,
+            "minLit": 1,
+            "oldTubeScale": 1
           }
         },
         "ice_nook": {
@@ -3116,6 +3515,18 @@
               ],
               "clear": 0.9,
               "chance": 0.5
+            },
+            {
+              "kind": "laundry_table",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.9,
+              "chance": 0.9
             }
           ],
           "lights": [
@@ -3561,9 +3972,10 @@
           "ceiling": "ceiling_tiles",
           "circulation": true,
           "lights": {
-            "working": 0.4,
-            "flicker": 0.3,
-            "minLit": 1
+            "working": 0,
+            "flicker": 0.15,
+            "minLit": 1,
+            "oldTubeScale": 1
           }
         },
         "kitchen": {
@@ -4055,6 +4467,18 @@
                 2,
                 3
               ]
+            },
+            {
+              "kind": "counter_steel",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.9,
+              "chance": 0.8
             }
           ],
           "lights": [
@@ -4170,6 +4594,18 @@
                 0.95
               ],
               "chance": 0.4
+            },
+            {
+              "kind": "laundry_table",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.9,
+              "chance": 0.9
             }
           ],
           "lights": [
@@ -4359,6 +4795,18 @@
                 0.95
               ],
               "chance": 0.4
+            },
+            {
+              "kind": "counter_steel",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.9,
+              "chance": 0.9
             }
           ],
           "lights": [
@@ -4728,9 +5176,10 @@
           "ceiling": "plaster_ceiling",
           "circulation": true,
           "lights": {
-            "working": 0.3,
-            "flicker": 0.3,
-            "minLit": 1
+            "working": 0,
+            "flicker": 0.15,
+            "minLit": 1,
+            "oldTubeScale": 1
           }
         },
         "pool": {
@@ -5102,6 +5551,18 @@
                 1,
                 2
               ]
+            },
+            {
+              "kind": "laundry_table",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.9,
+              "chance": 0.7
             }
           ],
           "lights": [
@@ -5242,6 +5703,18 @@
               ],
               "clear": 0.45,
               "chance": 0.7
+            },
+            {
+              "kind": "laundry_table",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.9,
+              "chance": 0.9
             }
           ],
           "lights": [
@@ -5341,6 +5814,18 @@
               ],
               "clear": 0.45,
               "chance": 0.7
+            },
+            {
+              "kind": "laundry_table",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.9,
+              "chance": 0.9
             }
           ],
           "lights": [
@@ -5572,6 +6057,18 @@
               ],
               "gap": 0.05,
               "chance": 0.6
+            },
+            {
+              "kind": "nightstand",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.6,
+              "chance": 0.9
             }
           ],
           "lights": [
@@ -5678,6 +6175,18 @@
               ],
               "clear": 0.3,
               "chance": 0.5
+            },
+            {
+              "kind": "laundry_table",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.9,
+              "chance": 0.7
             }
           ],
           "lights": [
@@ -5748,7 +6257,7 @@
               ],
               "turn": 3.1416,
               "gap": 0.02,
-              "chance": 0.6
+              "chance": 0.95
             },
             {
               "kind": "filing_cabinet",
@@ -6229,9 +6738,10 @@
           "ceiling": "plaster_ceiling",
           "circulation": true,
           "lights": {
-            "working": 0.4,
-            "flicker": 0.3,
-            "minLit": 1
+            "working": 0,
+            "flicker": 0.15,
+            "minLit": 1,
+            "oldTubeScale": 1
           }
         },
         "living": {
@@ -7323,6 +7833,18 @@
                 0,
                 2
               ]
+            },
+            {
+              "kind": "nightstand",
+              "at": "wall",
+              "side": "any",
+              "along": [
+                0.05,
+                0.95
+              ],
+              "gap": 0.05,
+              "clear": 0.6,
+              "chance": 0.9
             }
           ],
           "lights": [

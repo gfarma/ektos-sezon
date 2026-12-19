@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import { IdleBot, ShuttleBot, ScriptBot } from '../testing/bots';
 import { probeDetection, scenario, skipArrival, placePlayer } from '../testing/scenarios';
-import { AI, TUNING, monsterConfig } from '../params';
+import { AI, DIRECTOR, TUNING, monsterConfig } from '../params';
 import { runRound } from '../testing/bots';
 import type { Gait } from '../types';
 import { validateMonsterBrains, BRAINS } from './brains';
@@ -123,24 +123,34 @@ describe('(a) detection', () => {
 });
 
 describe('(b) catch', () => {
-  const N = 90; // declared before measuring: a standing bot in the open corridor is caught within 90 s of play
-  it(`the hunter catches a standing bot in the open within ${N} s (10 seeds)`, () => {
+  // wave 4 (DECISIONS 17): an encounter has a beginning and a middle before the catch; a still player in the open is
+  // not found every time any more. Declared before measuring: at least 8 of 10 caught within 120 s of play, each catch
+  // preceded by the 'spotted' warning to the victim at least lungeMinChaseS + the shortest stalk earlier.
+  const N = 120;
+  it(`the hunter catches a standing bot in the open within ${N} s (at least 8 of 10 seeds), always after a warning`, () => {
     const times: number[] = [];
+    const warned: number[] = [];
     for (let seed = 1; seed <= 10; seed++) {
       const sim = scenario({ seed, players: 1 });
       placePlayer(sim, 'p1', { x: 21.25, y: 0, z: 13.75 });
       skipArrival(sim);
       const t0 = sim.time;
-      let caughtAt: number | null = null;
+      let caughtAt: number | null = null, spottedAt: number | null = null;
       runRound(sim, { p1: new IdleBot({ flashlight: true, yaw: (seed * 0.7) % (2 * Math.PI) }) }, {
         maxSeconds: N + 30,
-        onTick: (s) => { if (caughtAt === null && s.players.get('p1')!.life !== 'alive') caughtAt = s.time - t0; },
+        onTick: (s, evs) => {
+          if (spottedAt === null && evs.some((e) => e.e === 'scare' && e.kind === 'spotted' && e.params?.target === 'p1')) spottedAt = s.time - t0;
+          if (caughtAt === null && s.players.get('p1')!.life !== 'alive') caughtAt = s.time - t0;
+        },
       });
       times.push(caughtAt ?? Infinity);
+      if (caughtAt !== null) warned.push(spottedAt === null ? -1 : caughtAt - spottedAt);
     }
     const fin = times.filter(Number.isFinite);
-    log(`catch times (s from play start): ${times.map((t) => t.toFixed(1)).join(', ')}; mean ${(fin.reduce((a, b) => a + b, 0) / Math.max(1, fin.length)).toFixed(1)} max ${Math.max(...times).toFixed(1)} (n=${times.length})`);
-    expect(times.every((t) => t <= N)).toBe(true);
+    log(`catch times (s from play start): ${times.map((t) => t.toFixed(1)).join(', ')}; mean ${(fin.reduce((a, b) => a + b, 0) / Math.max(1, fin.length)).toFixed(1)} (n=${times.length}); warned before each catch (s): ${warned.map((w) => w.toFixed(1)).join(', ')}`);
+    expect(times.filter((t) => t <= N).length).toBeGreaterThanOrEqual(8);
+    const E = DIRECTOR.encounter;
+    expect(warned.every((w) => w >= E.stalkS[0] + E.lungeMinChaseS)).toBe(true);
   });
 
   it('catch needs range and line of sight: a hidden bot is not caught by proximity, only by opening its spot', () => {
@@ -160,11 +170,13 @@ describe('(b) catch', () => {
 });
 
 describe('hiding and breath', () => {
-  it('hidden + holdBreath is inaudible; breathing normally is heard by a monster within the breath radius', () => {
-    const run = (hold: boolean) => {
+  it('hidden + holdBreath is inaudible; breathing normally is heard by a monster within the (muffled) breath radius; planted 2 m away: muffled by the furniture, not heard', () => {
+    const run = (hold: boolean, far = false) => {
       const probe = scenario({ seed: 4 });
       const spot = probe.hides.find((h) => h.def.kind === 'wardrobe' && h.def.room === 'room:101')!;
-      const guard = { x: spot.def.exit.x + 1.2, y: 0, z: spot.def.exit.z + 0.9 }; // ~2 m from the wardrobe, same room
+      // right at the wardrobe (wave 4: breathing inside furniture carries rules.hiddenBreathFactor of the radius), or
+      // ~2 m from it in the same room (the wave-3 distance: heard then, muffled now)
+      const guard = far ? { x: spot.def.exit.x + 1.2, y: 0, z: spot.def.exit.z + 0.9 } : { ...spot.def.exit };
       const sim = scenario({ seed: 4, guardAt: guard, guardYaw: 0, flags: { directorDisabled: true } });
       placePlayer(sim, 'p1', spot.def.exit);
       // hide during arrival (monster dormant), then hold breath (or not) once play starts
@@ -181,6 +193,9 @@ describe('hiding and breath', () => {
     };
     const held = run(true);
     const free = run(false);
+    const farFree = run(false, true);
+    log('hidden breathing, the monster ~2 m away (muffled):', JSON.stringify(farFree));
+    expect(farFree.investigated).toBe(false);
     log('hidden holding breath (4 s):', JSON.stringify(held));
     log('hidden breathing      (4 s):', JSON.stringify(free));
     expect(held.hidden).not.toBeNull();

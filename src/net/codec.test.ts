@@ -131,6 +131,9 @@ describe('codec', () => {
       { t: 'pong', c: 1234.56, s: 12.3456, k: 2, l: false },
       { t: 'pong', c: 99.5, s: 0.5, k: 3, l: true },
       { t: 'reject', code: 'room_full' },
+      { t: 'reject', code: 'dropped', detail: 'the host heard nothing from p2 for 30.01 s' },
+      { t: 'hold', k: 5, waiting: ['p2', 'p13'], leftS: 21.5, s: 0 },
+      { t: 'hold', k: 5, waiting: [], leftS: 0, s: 0 },
       { t: 'bye' },
     ];
     for (const m of msgs) expect(decodeHost(encodeHost(m))).toEqual(m);
@@ -146,6 +149,12 @@ describe('codec', () => {
       JSON.stringify(['po', 1, 2]), // short pong
       JSON.stringify(['po', 1, 2, 3]), // wave-2 pong (no loading flag)
       '{"t":"x","c":"not_a_code"}',
+      '{"t":"x","c":"dropped","d":7}', // detail not a string
+      '{"t":"o","k":1,"w":["p2"],"l":3}', // hold without its clock
+      '{"t":"o","k":1,"w":["m1"],"l":3,"s":0}', // hold for a non-player id
+      '{"t":"o","k":1,"w":"p2","l":3,"s":0}', // waiting not a list
+      '{"t":"o","k":1,"w":[],"l":-1,"s":0}', // negative time left
+      '{"t":"o","k":1.5,"w":[],"l":0,"s":0}', // epoch not an integer
     ];
     for (const s of bad) expect(decodeHost(s)).toBeNull();
     const badClient: string[] = [

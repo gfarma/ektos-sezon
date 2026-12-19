@@ -71,3 +71,61 @@ for (const c of CASES) {
     expect(log.errors).toEqual([]);
   });
 }
+
+// ── wave 4, DECISIONS 23: the escape payoff. The exit is opened (the Sim's own openExit, as the last item would), the
+//    player walks to it and uses it (a real 'use' action); its own 'escaped' event moves the camera out through the
+//    exit door to the outside the level builds behind it (LevelView.outside()). Measured: where the camera is when the
+//    move ends (past the door along the way out, outside the building's cells, looking out), and what it sees (the
+//    frame is not black: the sky, the sea). The camera at the moment of the escape, before the move, is the planted
+//    opposite: still inside, at the door.
+const ESC_FLOORS = ['lobby', 'rooms', 'basement', 'pool', 'penthouse'] as const;
+const clientEscape = (JSON.parse(readFileSync('src/config/client.json', 'utf8')) as { escape: { seconds: number } }).escape;
+for (const floor of ESC_FLOORS) {
+  test(`escape payoff floor=${floor}: out through the exit, the hotel behind`, async ({ page }, info) => {
+    const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[escape ${floor}] ${type}: ${description}`); };
+    const log = collect(page);
+    await page.goto(`/?autostart=solo&quality=low&seed=4242&nomonster=1&nodirector=1&floor=${floor}`);
+    await waitReady(page, 120_000);
+    await sleep(1000);
+    await page.evaluate(() => { const a = (window as unknown as { __app: { showDebrief: unknown } }).__app; a.showDebrief = () => undefined; });
+    const outside = await es(page, 'window.__app.game.currentRound.view.outside?.() ?? null');
+    note('outside', JSON.stringify(outside));
+    const ex = await es(page, `(() => { const sim = ES.sim(); sim.openExit(); const L = sim.layout; const d = L.doors.find((x) => x.id === L.exit.doorId);
+      // stand in front of the exit on the corridor side (the owner cell side), facing it
+      const side = Math.sign((L.exit.outside.x - L.exit.pos.x) * Math.sin(d.yaw) + (L.exit.outside.z - L.exit.pos.z) * Math.cos(d.yaw)) || 1;
+      const p = { x: L.exit.pos.x - Math.sin(d.yaw) * side * 1.1, z: L.exit.pos.z - Math.cos(d.yaw) * side * 1.1 };
+      return { exit: L.exit, stand: p, open: sim.objective.state.exit.open }; })()`);
+    note('exit', JSON.stringify(ex));
+    expect(ex.open).toBe(true);
+    await es(page, `ES.debugMove(${ex.stand.x}, ${ex.stand.z})`);
+    await sleep(500);
+    await es(page, `(() => { const s = ES.state(); const e = ${JSON.stringify(ex.exit.pos)}; ES.setLook(Math.atan2(-(e.x - s.eye.x), -(e.z - s.eye.z)), 0); })()`);
+    await sleep(300);
+    const cam0 = await es(page, 'ES.state().eye');
+    await es(page, `ES.action({ a: 'use', id: '${ex.exit.id}' })`);
+    const escaped = await page.waitForFunction(() => (window as unknown as { __ES: { state(): { stats: { escapes: number } } } }).__ES.state()?.stats.escapes > 0, null, { timeout: 5000, polling: 50 }).then(() => true, () => false);
+    expect(escaped, 'the use of the open exit escaped the player').toBe(true);
+    const camAt = async () => es(page, `(() => { const c = window.__app.game.camera; const d = c.getWorldDirection(new c.position.constructor()); return { x: c.position.x, y: c.position.y, z: c.position.z, dx: d.x, dy: d.y, dz: d.z }; })()`);
+    const start = await camAt();
+    await sleep(clientEscape.seconds * 1000 * 0.5);
+    await page.screenshot({ path: info.outputPath(`${floor}-escape-mid.png`) });
+    await sleep(clientEscape.seconds * 1000 * 0.6);
+    const end = await camAt();
+    const img = await shot(page);
+    await page.screenshot({ path: info.outputPath(`${floor}-escape-end.png`) });
+    const way = outside ? outside.out : (() => { const dx = ex.exit.outside.x - ex.exit.pos.x, dz = ex.exit.outside.z - ex.exit.pos.z, l = Math.hypot(dx, dz) || 1; return { x: dx / l, z: dz / l }; })();
+    const past = (c: { x: number; z: number }) => (c.x - ex.exit.pos.x) * way.x + (c.z - ex.exit.pos.z) * way.z;
+    const inside = (c: { x: number; z: number }) => es<boolean>(page, `(() => { const L = window.__app.game.currentRound.layout; const cx = Math.floor(${c.x} / 2.5), cz = Math.floor(${c.z} / 2.5);
+      const cell = cx >= 0 && cz >= 0 && cx < L.w && cz < L.h ? L.cells[cz * L.w + cx] : null; return !!cell && cell.zone !== 'void'; })()`);
+    const lookOut = end.dx * way.x + end.dz * way.z;
+    const upper = meanLuma(img, 0.1, 0.05, 0.9, 0.45);
+    note('camera', `eye before the use ${JSON.stringify(cam0)}; at the escape: past the exit ${past(start).toFixed(2)} m, in a building cell ${await inside(start)}; after ${clientEscape.seconds} s: past the exit ${past(end).toFixed(2)} m, in a building cell ${await inside(end)}, looking out ${lookOut.toFixed(2)}, upper frame luma ${upper.toFixed(2)}`);
+    expect(past(start), 'planted opposite: the camera starts inside, at the door').toBeLessThan(0.5);
+    expect(past(end), 'the camera went out through the exit').toBeGreaterThan(2);
+    expect(lookOut, 'looking out, the hotel behind').toBeGreaterThan(0.7);
+    if (outside) expect(await inside(end), 'outside the building').toBe(false);
+    expect(upper, 'the outside is not a black frame (the sky, the moon, the sea)').toBeGreaterThan(8);
+    note('console errors', String(log.errors.length));
+    expect(log.errors).toEqual([]);
+  });
+}

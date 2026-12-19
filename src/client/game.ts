@@ -6,7 +6,7 @@
 // eye and speeds), the post chain shows hunter vision, abilities go out as Action 'ability'.
 import * as THREE from 'three';
 import type {
-  EntityId, GameEvent, ItemKind, MonsterKind, MonsterSnap, PingKind, PlayerId, PlayerSnap, Role, RoundPhase, RoundStart,
+  EntityId, GameEvent, ItemKind, MonsterKind, MonsterSnap, PingKind, PlayerId, PlayerLife, PlayerSnap, Role, RoundPhase, RoundStart,
   Snapshot, Vec3,
 } from '../sim/types';
 import type { HideSpotDef, LevelLayout } from '../level/layout';
@@ -18,18 +18,19 @@ import { buildGrayLevelView, type BuildLevelView, type LevelView } from './grayv
 import { LightPool, layoutRoomOf, withLayoutRooms } from '../render/lights';
 import { Atmosphere } from '../render/atmosphere';
 import { PostChain } from '../render/post';
+import { threatTarget } from '../render/threat';
 import { LAYER, setCameraMode, type CameraMode } from '../render/layers';
 import type { RenderContext } from '../render/renderer';
 import type { AudioEngine, SoundHandle } from '../audio/audio';
 import { Ambience } from '../audio/ambience';
 import type { UI } from '../ui/ui';
-import type { AbilityModel, CamHudModel, HudModel, ObjectiveLine, ScoreboardModel } from '../ui/models';
+import type { AbilityModel, CamHudModel, ClickToPlayHandlers, HudModel, ObjectiveLine, ScoreboardModel } from '../ui/models';
 import type { Session } from '../net/session';
 import { SnapshotInterpolator } from '../net/interp';
 import { HumanoidView } from './avatar/humanoid';
 import { MonsterView } from './avatar/clerk';
-import { loadProgress, saveProgress, type Settings } from '../persist/store';
-import { EXIT_CFG, objectiveText } from '../sim/objective';
+import { helpSeen, loadProgress, markHelpSeen, saveProgress, type Settings } from '../persist/store';
+import { EXIT_CFG, objectiveText, panelText } from '../sim/objective';
 import DIRECTOR from '../config/director.json';
 import { CLIENT, DEG } from './config';
 import type { UrlParams } from './params';
@@ -40,16 +41,20 @@ import { clampHideLook, HideOverlay, HideTween, hideViewYaw } from './player/hid
 import { PingMarkers, PingWheel } from './player/pings';
 import { ReviveRings } from './player/rings';
 import { SpectatorCam } from './player/spectator';
-import { catchCamPose, catchDuration, type CamPose } from './player/catchcam';
+import { catchCamPose, catchDuration, catchLightLevel, catchLightPos, faceViewDir, frameFace, snapTime, type CamPose, type FaceShot } from './player/catchcam';
+import RENDER_CFG from '../render/render.json';
 import { ViewModel } from './player/viewmodel';
 import { getMaterial, materialDef, updateMaterials } from '../render/materials';
 import { RoundModel, doorSound, itemSound } from './model';
-import { cellAt, proximity01, smoothProximity, stepRate, stepSoundFor, stepVolume } from './present';
+import { cellAt, stepRate, stepSoundFor, stepVolume } from './present';
 import { loadHeldModels } from './assets';
 import { AbilityClock, DriftCheck, abilityKeys, hunterTuning, lungeOf, monsterDef } from './hunt';
 import { ReplayRecorder } from '../replay/log';
 import { createNoiseRings, createWetPrints, guestFlashMount, type DecalsLike, type NoiseRingsLike } from './fx';
 import { flashGear } from './gear';
+import { RoundClock } from './roundclock';
+import { HelpDirector, type HelpStore } from './help';
+import { escapeDuration, escapePath, escapePose, exitWaypoints, outsideWaypoints, type EscapePath } from './escape';
 
 // The real level view (level workstream) when it is in the build, else the client graybox (src/client/grayview.ts).
 const VIEW_MODULE = import.meta.glob<{ buildLevelView: BuildLevelView }>('../level/view.ts');
@@ -185,6 +190,12 @@ interface Round {
   catchT: number;
   catchStart: CamPose | null;
   catchBy: EntityId | null;
+  /** the catch: the way from the face to the camera (catchcam faceViewDir, taken when the catch arrives) */
+  catchDir: Vec3 | null;
+  /** the catch: how long the camera travels to the face (catchcam snapTime: 0 = a cut) */
+  catchSnapS: number;
+  /** the catch light's level (catchcam catchLightLevel: dimmed where it had to come closer to the face) */
+  catchLightLevel: number;
   scareFlickerT: number;
   slapT: number;
   hitCooldown: number;
@@ -196,7 +207,7 @@ interface Round {
   ended: boolean;
   buzz: Map<EntityId, SoundHandle>;
   buzzT: number;
-  scheduled: Array<{ t: number; kind: 'sound'; id: string; pos: Vec3 | null } | { t: number; kind: 'behind'; k: number; n: number }>;
+  scheduled: Array<{ t: number; kind: 'sound'; id: string; pos: Vec3 | null; volume?: number; bus?: 'sfx' | 'ui' } | { t: number; kind: 'behind'; k: number; n: number }>;
   hushT: number;
   lastPrompt: string | null;
   scoreboardOpen: boolean;
@@ -209,12 +220,39 @@ interface Round {
   programsAtStart: number;
   /** seconds until a monster's 'spot' sting may play again (client.json monsterCues.spot) */
   spotT: number;
+  /** seconds the spot's heartbeat holds the ambience's tension up (client.json danger.heartbeat) */
+  dangerT: number;
+  /** the HUD clock, frozen with a reason when the round stops for this player (roundclock.ts) */
+  clock: RoundClock;
+  /** first-round help: when to show the control card and the hints (help.ts) */
+  help: HelpDirector;
+  /** the view is dark here (help.darkCheckHz) and when it is checked next */
+  dark: boolean;
+  darkT: number;
+  /** the Sim warned that this player's flashlight battery is low (help.batteryLowKinds) */
+  batteryLowEv: boolean;
+  /** the catch: the static burst and the sound cut have come (after catchCam.cleanS of clean look) */
+  catchCut: boolean;
+  /** the catch: the proximity glitch held under its static (catchCam.proximity at most) */
+  catchProx: number;
+  /** the escape payoff: the camera's way out through the exit (escape.ts), and how far along it is */
+  escape: { path: EscapePath; t: number } | null;
+  /** the players driving a monster body in the last snapshot (Hunt: the monster player leaving) */
+  drivers: Set<PlayerId>;
+  /** the exit target has visibly started (LevelView.powerOn) */
+  powered: boolean;
   /** the beam's bounce on the hands now (eased; client.json viewmodel.bounce) */
   vmBounce: number;
   /** how far ahead the lit spot it comes from is (eased, metres), and the latest ray hit (rayM when nothing) */
   vmBounceAt: number;
   vmBounceHit: number;
-  stats: { framesIn: number; intentsSent: number; actionsSent: number; eventsIn: number; snapsIn: number; corrections: number; reconciles: number; abilitiesSent: number; noiseEvents: number; noiseRings: number; wetPrints: number; hunterUses: number; heldDenied: number; spotStings: number };
+  stats: {
+    framesIn: number; intentsSent: number; actionsSent: number; eventsIn: number; snapsIn: number; corrections: number; reconciles: number; abilitiesSent: number;
+    noiseEvents: number; noiseRings: number; wetPrints: number; hunterUses: number; heldDenied: number; spotStings: number;
+    /** wave 4: heartbeat cues (the ambience held at danger.heartbeat.tension) and vignette pulses of the spot cue, help shown (card count, hint ids), the monster player
+     *  leaving (toasts), catch cuts (static + sound cut after the clean look), escape payoffs played */
+    heartbeatCues: number; vignettes: number; cards: number; hints: string[]; hunterLeft: number; catchCuts: number; escapes: number;
+  };
 }
 
 let audioInitFor: WeakSet<AudioEngine> | null = null;
@@ -258,6 +296,7 @@ export class GameClient {
     });
     this.input.attach();
     this.unsub.push(this.input.onLockChange((locked) => this.onLock(locked)));
+    this.unsub.push(this.input.onLockError(() => this.onLockError()));
     this.unsub.push(deps.rc.onChange((what) => {
       this.camera.aspect = deps.rc.width / Math.max(1, deps.rc.height);
       this.camera.updateProjectionMatrix();
@@ -289,13 +328,28 @@ export class GameClient {
 
   // ───────────────────────────── round lifecycle ─────────────────────────────
 
-  async startRound(start: RoundStart): Promise<void> {
+  /**
+   * Builds the round. Resolves false when the build was abandoned (abortLoad: the round ended, or the group went back
+   * to the lobby, before this page finished loading it): nothing of it stays, nothing of it was shown.
+   */
+  async startRound(start: RoundStart): Promise<boolean> {
     this.endRound(true);
     this.loading = true;
+    const token = ++this.loadToken;
+    const stale = () => token !== this.loadToken;
     const rc = this.deps.rc;
     const ui = this.ui;
+    // the loading screen only while this build is the one wanted (a late build must not cover the debrief)
+    const progress = (f: number, key: string) => { if (!stale()) ui.loading(f, key); };
+    let view: LevelView | null = null;
+    const bail = (): false => {
+      view?.dispose();
+      if (token === this.loadToken) this.loading = false;
+      console.info(`[client] round build abandoned: seed ${start.seed}, floor ${start.floor}`);
+      return false;
+    };
     try {
-      ui.loading(0, 'ui.loading.step.level');
+      progress(0, 'ui.loading.step.level');
       // the round's monster takes part: dressing that would double it (boutique mannequins in a Mannequins round) is
       // left out, on the host's Sim (sim.ts buildLevel) and on every client alike; the reel replays in this same layout
       const layout = generateLevel(start.floor, start.seed, { monster: start.monster });
@@ -304,22 +358,31 @@ export class GameClient {
       scene.name = 'round';
       const quality = rc.quality;
       const builder = await levelViewBuilder();
+      if (stale()) return bail();
       this.viewIsReal = builder.real;
-      const view = await builder.build(layout, {
+      view = await builder.build(layout, {
         renderer: rc.renderer, quality,
-        onProgress: (f: number) => ui.loading(f * 0.7, 'ui.loading.step.models'),
+        onProgress: (f: number) => progress(f * 0.7, 'ui.loading.step.models'),
       });
+      if (stale()) return bail();
       scene.add(view.root);
-      ui.loading(0.72, 'ui.loading.step.players');
+      // doors swing away from whoever opens them (the view asks where they stand); open leaves are solids of this
+      // client's collision, so neither the body nor the camera ends up inside one
+      view.setLocator?.((id) => this.locate(id));
+      view.bindCollision?.(collision);
+      progress(0.72, 'ui.loading.step.models');
       await HumanoidView.load();
       await MonsterView.load(start.monster);
-      ui.loading(0.85, 'ui.loading.step.sounds');
-      await this.audio.load((f: number) => ui.loading(0.85 + f * 0.1, 'ui.loading.step.sounds'));
+      if (stale()) return bail();
+      progress(0.85, 'ui.loading.step.sounds');
+      await this.audio.load((f: number) => progress(0.85 + f * 0.1, 'ui.loading.step.sounds'));
+      if (stale()) return bail();
       const me = start.roster.find((r) => r.id === this.localId);
       const held = await loadHeldModels(me?.outfit ?? 'default', this.localId).catch((e: unknown) => {
         console.warn('[client] held models failed', e);
         return { flashlight: null, camcorder: null, arms: null, source: 'error' };
       });
+      if (stale()) { held.arms?.dispose(); return bail(); }
 
       const role: Role = me?.role ?? 'survivor';
       const hunting = role === 'monster' && start.mode === 'hunt';
@@ -405,30 +468,94 @@ export class GameClient {
         rings, markers, overlay, viewmodel, spectator: new SpectatorCam(), latest: null, me: null, role, hunter, decals, lastPrint: null,
         recorder: new ReplayRecorder(CLIENT.reel.hz),
         flashOn: !hunting, camUp: false, holdBreath: false, hiddenIn: null, hideLook: { yaw: 0, pitch: 0 }, hideTween: new HideTween(),
-        catchT: -1, catchStart: null, catchBy: null, scareFlickerT: 0, slapT: 0, hitCooldown: 0, reviving: null,
+        catchT: -1, catchStart: null, catchBy: null, catchDir: null, catchSnapS: 0, catchLightLevel: 1, scareFlickerT: 0, slapT: 0, hitCooldown: 0, reviving: null,
         proximity: 0, intentAcc: 0, seq: 0, recSeconds: 0, ended: false, buzz: new Map(), buzzT: 0, scheduled: [], hushT: 0,
-        lastPrompt: null, scoreboardOpen: false, camMode: hunting ? 'hunter' : 'eye', bodyTarget: null, catchLight: false, programsAtStart: 0, spotT: 0, vmBounce: 0, vmBounceAt: CLIENT.viewmodel.bounce.rayM, vmBounceHit: CLIENT.viewmodel.bounce.rayM,
-        stats: { framesIn: 0, intentsSent: 0, actionsSent: 0, eventsIn: 0, snapsIn: 0, corrections: 0, reconciles: 0, abilitiesSent: 0, noiseEvents: 0, noiseRings: 0, wetPrints: 0, hunterUses: 0, heldDenied: 0, spotStings: 0 },
+        lastPrompt: null, scoreboardOpen: false, camMode: hunting ? 'hunter' : 'eye', bodyTarget: null, catchLight: false, programsAtStart: 0, spotT: 0, dangerT: 0, vmBounce: 0, vmBounceAt: CLIENT.viewmodel.bounce.rayM, vmBounceHit: CLIENT.viewmodel.bounce.rayM,
+        clock: new RoundClock(), help: new HelpDirector(this.helpStore()), dark: false, darkT: 0, batteryLowEv: false, catchCut: true, catchProx: 0, escape: null, drivers: new Set(), powered: false,
+        stats: { framesIn: 0, intentsSent: 0, actionsSent: 0, eventsIn: 0, snapsIn: 0, corrections: 0, reconciles: 0, abilitiesSent: 0, noiseEvents: 0, noiseRings: 0, wetPrints: 0, hunterUses: 0, heldDenied: 0, spotStings: 0, heartbeatCues: 0, vignettes: 0, hints: [], cards: 0, hunterLeft: 0, catchCuts: 0, escapes: 0 },
       };
-      ui.loading(0.97, 'ui.loading.step.start');
+      progress(0.97, 'ui.loading.step.start');
       this.round = round;
       this.placeCamera(round, 0, 'alive', new Map(), new Map());
       round.programsAtStart = this.prewarm(round);
       console.info(`[client] round ready: seed ${start.seed}, floor ${start.floor}, role ${role}, programs after prewarm ${round.programsAtStart}`);
-      ui.loading(1, 'ui.loading.step.start');
+      progress(1, 'ui.loading.step.start');
       this.loading = false;
       // events that arrived while loading (full state first)
       const q = this.queued;
       this.queued = [];
       for (const ev of q) this.handleEvent(ev);
       ui.clear();
-      if (!this.deps.params.test && !this.input.locked) this.showPause();
-      else this.input.requestLock();
+      // a round that ended while it loaded: nothing to play (main opens the debrief), no lock to ask for
+      if (round.ended) return true;
+      // DECISIONS 22: the round waits at time 0 until every player has loaded it (net Session.roundHold): 'waiting for
+      // the others' stays up meanwhile, the body is held still, intents go on (the first one tells the host we are in)
+      if (this.session.roundHold()) { this.waitingHold = true; ui.loading(1, 'ui.loading.step.players'); }
+      else this.takeControl();
+      return true;
     } catch (e) {
-      this.loading = false;
+      if (token === this.loadToken) this.loading = false;
       throw e;
     }
   }
+
+  private loadToken = 0;
+  /** The round being built is not wanted any more (it ended, or the group left it, before it finished loading here):
+   *  the build stops at its next step and resolves false. No-op when nothing is loading. */
+  abortLoad(): void {
+    if (!this.loading) return;
+    this.loadToken++;
+    this.loading = false;
+    this.queued = [];
+  }
+
+  /** Building a round right now (startRound has not resolved). */
+  get isLoading(): boolean { return this.loading; }
+
+  // ───────────────────────────── waiting, click to play ─────────────────────────────
+
+  /** the round waits for its players (net Session.roundHold): the 'waiting for the others' screen is up */
+  private waitingHold = false;
+  /** The round is built here but waits for other players (tests: not playable yet). */
+  get waitingForPlayers(): boolean { return this.waitingHold; }
+
+  /** The player takes control: the pointer lock, which the browser grants only from a click. A round started from the
+   *  menu lost that click during the load, so it asks for one ('click to play'), never the pause menu. */
+  private takeControl(): void {
+    const r = this.round;
+    if (!r || r.ended) return;
+    // every round asks for the lock again: a refusal in an earlier round (the page not focused at the click) must not
+    // leave the cursor visible and the look stopping at the screen's edge until a reload (review)
+    this.setFreeLook(false);
+    if (!this.deps.params.test && !this.input.locked) this.clickToPlay();
+    else this.input.requestLock();
+  }
+
+  private setFreeLook(on: boolean): void {
+    this.freeLook = on;
+    this.input.setFreeLook(on);
+  }
+
+  /** waiting for the click that takes the pointer lock ('click to play'); the solo Sim waits too */
+  private awaitingClick = false;
+  /** the browser refused the lock even from a click: the round runs without it (client.json clickToPlay) */
+  private freeLook = false;
+
+  private clickToPlay(): void {
+    this.awaitingClick = true;
+    this.setPaused(true); // solo: the hotel waits for the player (a host with friends cannot stop the round)
+    const h: ClickToPlayHandlers = { play: () => this.input.requestLock() };
+    this.ui.clickToPlay(h);
+  }
+
+  private closeClickToPlay(): void {
+    if (!this.awaitingClick) return;
+    this.awaitingClick = false;
+    this.ui.clickToPlay(null);
+  }
+
+  /** The 'click to play' overlay is up (tests). */
+  get waitingForClick(): boolean { return this.awaitingClick; }
 
   /**
    * Compile every program the round can need now, not in the middle of it (SPEC: renderer.info.programs must not
@@ -519,7 +646,28 @@ export class GameClient {
     if (me) this.applyOwnSnap(r, me);
     r.me = me;
     if (r.hunter) this.applyOwnMonster(r, s);
-    r.ambience?.setTension(s.tension);
+    // the spot's heartbeat (danger.heartbeat): the ambience held at its tension for a moment
+    r.ambience?.setTension(r.dangerT > 0 ? Math.max(s.tension, CLIENT.danger.heartbeat.tension) : s.tension);
+    this.watchDrivers(r, s);
+  }
+
+  /**
+   * Hunt: the monster player left mid-round - no body in the snapshot is driven by them any more (the Sim hands every
+   * body to the computer): say so. A Mannequins hunter swapping bodies drives another one in the same snapshot (the Sim
+   * moves the control in one step): no toast (review: one toast per swap).
+   */
+  private watchDrivers(r: Round, s: Snapshot): void {
+    if (r.start.mode !== 'hunt') return;
+    const now = new Set<PlayerId>();
+    for (const m of s.monsters) if (m.controlledBy) now.add(m.controlledBy);
+    if (!r.ended) {
+      for (const p of r.drivers) {
+        if (now.has(p) || p === this.localId) continue;
+        this.toast(t('client.toast.hunter_left', { name: this.nameOf(p) }), 'warn');
+        r.stats.hunterLeft++;
+      }
+    }
+    r.drivers = now;
   }
 
   private onEvent(ev: GameEvent): void {
@@ -535,8 +683,26 @@ export class GameClient {
 
   private onLock(locked: boolean): void {
     if (!this.round || this.round.ended) return;
-    if (locked) { this.paused = false; this.setPaused(false); this.ui.pause(null); return; }
+    if (locked) { this.setFreeLook(false); this.resumePlay(); return; }
     if (!this.deps.params.test) this.showPause();
+  }
+
+  /** The browser refused the pointer lock. Asked from the 'click to play' click (a real gesture): it will not give it,
+   *  so the round runs without it (free look) rather than wait for a lock that never comes. */
+  private onLockError(): void {
+    const r = this.round;
+    if (!r || r.ended || !this.awaitingClick) return;
+    console.warn('[client] pointer lock refused: playing without it');
+    this.setFreeLook(true);
+    this.resumePlay();
+  }
+
+  /** Back to the round: the 'click to play' veil and the pause menu go, the solo Sim runs again. */
+  private resumePlay(): void {
+    this.closeClickToPlay();
+    this.paused = false;
+    this.setPaused(false);
+    this.ui.pause(null);
   }
 
   showPause(): void {
@@ -544,7 +710,9 @@ export class GameClient {
     // solo (or a host alone in the round): the Sim stops too; otherwise the round goes on behind the menu
     const stopped = this.setPaused(true);
     this.ui.pause({
-      resume: () => this.input.requestLock(),
+      // the resume click asks for the lock again (it comes back: onLock); in free look the menu closes at once and the
+      // round runs on without it if the browser still refuses
+      resume: () => { this.input.requestLock(); if (this.freeLook) this.resumePlay(); },
       settings: () => this.deps.onSettings?.(),
       leave: () => this.deps.onLeave?.(),
     }, { solo: stopped, host: this.session.role === 'host' });
@@ -677,6 +845,12 @@ export class GameClient {
           r.view.setHideOccupied(c.id, c.occupant !== null);
           break;
         case 'objective': {
+          // the panel / generator visibly starts once the exit is open (a page that joins later sees it running): its lamp
+          // lights, the dead fixtures on the way out come on (the view ignores a second call)
+          if (c.objective.exit.open && !r.powered) {
+            r.powered = true;
+            r.view.powerOn?.((id, mode) => { r.lights.setFixtureMode(id, mode); r.atmosphere.setFixtures(r.view.fixtures()); });
+          }
           if (isFull || !c.prev) break;
           if (c.objective.exit.inserted > c.prev.exit.inserted) this.sfx(SFX.insert, this.entityPos(c.objective.exit.targetId));
           if (c.objective.exit.open && !c.prev.exit.open) {
@@ -689,8 +863,10 @@ export class GameClient {
         }
         case 'phase':
           r.ambience?.setPhase(c.phase);
-          if (c.phase === 'play' && c.prev === 'arrival') this.toast(t(r.hunter ? 'client.toast.phase_play_hunter' : 'client.toast.phase_play'), 'warn');
-          if (c.phase === 'escape' && !r.hunter) this.toast(t('client.toast.phase_escape'), 'good');
+          // survivors hear the monster wake (the Sim's diegetic cue: the elevator starting, a distant door slam), they are
+          // not told in text; the monster player is told it is awake
+          if (c.phase === 'play' && c.prev === 'arrival' && r.hunter) this.toast(t('client.toast.phase_play_hunter'), 'warn');
+          if (c.phase === 'escape' && !r.hunter) this.toast(t(r.start.solo ? 'client.toast.phase_escape.solo' : 'client.toast.phase_escape'), 'good');
           if (c.phase === 'closing') this.toast(t('client.toast.phase_closing'), 'bad');
           break;
       }
@@ -700,6 +876,10 @@ export class GameClient {
       r.lights.setFixtures(withLayoutRooms(fx, r.layout));
       r.atmosphere.setFixtures(fx);
     }
+    // a life change is told by its event at once (the snapshot follows a tick later, and none follows the round's end:
+    // a solo escape or catch ends it): the HUD clock and the view go by the event
+    const told = ev.e === 'downed' ? 'downed' : ev.e === 'revived' ? 'alive' : ev.e === 'spectator' ? 'spectator' : ev.e === 'escaped' ? 'escaped' : null;
+    if (told && 'id' in ev) this.patchLife(r, ev.id as PlayerId, told);
     switch (ev.e) {
       case 'downed':
         if (ev.id !== this.localId) this.toast(t('client.toast.downed', { name: this.nameOf(ev.id) }), r.hunter ? 'good' : 'bad');
@@ -724,6 +904,7 @@ export class GameClient {
         break;
       case 'escaped':
         this.toast(ev.id === this.localId ? t('client.toast.escaped_me') : t('client.toast.escaped', { name: this.nameOf(ev.id) }), r.hunter ? 'bad' : 'good');
+        if (ev.id === this.localId && !r.hunter) this.beginEscape(r);
         break;
       case 'ping': {
         // pings are the survivors' voice: the monster player is not told (the host may still send them)
@@ -783,6 +964,20 @@ export class GameClient {
     }
   }
 
+  /** The life an event told (snapshots catch up later): the latest snapshot's copy of that player says it now. */
+  private patchLife(r: Round, id: PlayerId, life: PlayerLife): void {
+    const s = r.latest;
+    if (s) {
+      const i = s.players.findIndex((p) => p.id === id);
+      if (i >= 0 && s.players[i].life !== life) r.latest = { ...s, players: s.players.map((p, k) => (k === i ? { ...p, life } : p)) };
+    }
+    if (id === this.localId && r.me && r.me.life !== life) {
+      const prev = r.me;
+      this.applyOwnSnap(r, { ...prev, life });
+      r.me = { ...prev, life };
+    }
+  }
+
   /** An 'ability' event's `by` is the monster entity (or the hunter's player id). */
   private isMine(r: Round, by: string): boolean {
     if (by === this.localId) return true;
@@ -793,6 +988,23 @@ export class GameClient {
   }
 
   private onScare(r: Round, ev: Extract<GameEvent, { e: 'scare' }>): void {
+    // the Sim's word that a monster has spotted this player (DECISIONS 17) / that this player's battery is low
+    // (who: params.target / player / by; an event sent to this player alone may name nobody)
+    const who = ev.params?.target ?? ev.params?.player ?? ev.params?.by;
+    const aboutMe = who === this.localId || ev.id === this.localId;
+    if (CLIENT.monsterCues.spot.scareKinds.includes(ev.kind)) {
+      if (aboutMe) this.spotted(r, (ev.id ? r.monsters.get(ev.id)?.kind : undefined) ?? r.start.monster);
+      return;
+    }
+    if (CLIENT.help.batteryLowKinds.includes(ev.kind)) {
+      if (aboutMe || who === undefined) r.batteryLowEv = true;
+      return;
+    }
+    // the Guest in 214's imitation: your own step, heard behind you a moment late, on the floor it lands on
+    if (ev.kind === CLIENT.echoStep.kind) {
+      if (ev.pos) this.footstep(r.layout, ev.pos, String(ev.params?.gait ?? 'walk'), CLIENT.echoStep.volume);
+      return;
+    }
     if (ev.kind === CLIENT.wetPrints.kind) {
       // the Lady at the Pool: wet footprints on the floor (render decals), heard as a wet step
       if (ev.pos && r.decals) { r.decals.add(ev.pos, Number(ev.params?.yaw ?? 0), Number(ev.params?.side ?? 0)); r.stats.wetPrints++; r.lastPrint = { ...ev.pos }; }
@@ -819,24 +1031,93 @@ export class GameClient {
     }
   }
 
+  /**
+   * A monster has spotted the local player (DECISIONS 17: it warns before it catches): its sting (monsters.json
+   * sounds.spot, else danger.stingFallback), a heartbeat that speeds up, the view's edges darkening for a moment.
+   */
+  private spotted(r: Round, kind: string): void {
+    const sp = CLIENT.monsterCues.spot;
+    if (r.hunter || (r.me?.life ?? 'alive') !== 'alive' || r.spotT > 0 || r.ended) return;
+    r.spotT = sp.cooldownS;
+    const sting = monsterDef(kind).sounds.spot || CLIENT.danger.stingFallback;
+    if (sting) { this.audio.play(sting, { bus: 'sfx', volume: sp.volume }); r.stats.spotStings++; }
+    // the heartbeat is the ambience's own (one heart: review, a second one on top beat doubled and out of step), driven
+    // to danger.heartbeat.tension for holdS; it keeps the ambience's rules (the hush silences all but the heart).
+    // Without an ambience: beats of our own (fallback).
+    const hb = CLIENT.danger.heartbeat;
+    if (r.ambience) {
+      r.dangerT = hb.holdS;
+      r.ambience.setTension(Math.max(r.latest?.tension ?? 0, hb.tension), true);
+    } else {
+      let at = 0;
+      for (let i = 0; i < hb.beats; i++) {
+        const f = hb.beats > 1 ? i / (hb.beats - 1) : 0;
+        r.scheduled.push({ t: at, kind: 'sound', id: hb.id, pos: null, bus: 'sfx', volume: hb.volume[0] + (hb.volume[1] - hb.volume[0]) * f });
+        at += 60 / (hb.bpm[0] + (hb.bpm[1] - hb.bpm[0]) * f);
+      }
+    }
+    r.stats.heartbeatCues++;
+    this.vignettePulse(r);
+  }
+
+  /** The view's edges darken for a moment (render's pulse when it has one, else its downed look, briefly). */
+  private vignetteT = 0;
+  private vignettePulse(r: Round): void {
+    const v = CLIENT.danger.vignette;
+    const post = r.post as PostChain & { pulse?(kind: string, seconds: number, strength?: number): void };
+    if (typeof post.pulse === 'function') post.pulse('vignette', v.seconds, v.strength);
+    else this.vignetteT = v.downedFallbackS;
+    r.stats.vignettes++;
+  }
+
   private beginCatch(r: Round, by: EntityId): void {
     r.catchT = 0;
-    // the held flashlight comes up under the chin of the camera: the face is lit for its one second
-    const o = CLIENT.catchCam.lightOffset;
-    r.lights.local.attachTo(this.camera, { x: o[0], y: o[1], z: o[2] });
+    // the held flashlight comes up from below and to the side (catchCam.framing.light, placed around the framed face in
+    // the world, aimed at it: catchShot): the face is lit for its one second, whatever the victim's lamp was doing
+    const c = CLIENT.catchCam;
+    r.lights.local.attachTo(this.catchLightRig, { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 });
+    r.lights.local.setGear({ ...r.lights.local.gear, intensityMult: r.lights.local.gear.intensityMult * c.lightGear });
     r.catchLight = true;
     r.catchBy = by;
     const p = this.camera.position;
     r.catchStart = { pos: { x: p.x, y: p.y, z: p.z }, yaw: r.controller.yaw, pitch: r.controller.pitch, roll: 0, fov: this.camera.fov };
-    const c = CLIENT.catchCam;
-    r.post.flash('catch', c.flashS);
-    this.audio.duck(c.duck, c.duckS);
+    // the face is framed from in front of it, along the head's own forward as it is drawn now (catchcam.ts)
+    r.catchDir = null;
+    const shot = this.catchShot(r, new Map()); // the drawn body (catchShot falls back to the latest snapshot)
+    r.catchSnapS = snapTime(r.catchStart.pos, shot, (a, b) => r.collision.lineOfSight(a, b));
+    // the clean look first: the snap frames the face (or a cut), then catchCam.cleanS of it with nothing over it (render
+    // flash 'catch' holds a clean picture that long), then the static burst; the sound cut comes with it (catchCut)
+    r.catchCut = false;
+    r.catchProx = Math.min(r.proximity, c.proximity);
+    r.post.flash('catch', c.flashS, { cleanS: r.catchSnapS + c.cleanS });
     const kind = r.monsters.get(by)?.kind ?? r.start.monster;
     const sting = monsterDef(kind).sounds.catch || SFX.catchSting;
     this.audio.play(sting, { bus: 'sfx', volume: 1 });
     r.camUp = false;
+    r.escape = null;
     this.wheel.cancel();
     this.ui.pingWheel(null);
+    this.ui.controlCard(false); // the catch is its own moment
+  }
+
+  /** The catch, after its clean look: the sound cut, with the static burst the post chain starts at the same moment. */
+  private catchCut(r: Round): void {
+    const c = CLIENT.catchCam;
+    r.catchCut = true;
+    this.audio.duck(c.duck, c.duckS);
+    r.stats.catchCuts++;
+  }
+
+  /** DECISIONS 23: out through the exit, the hotel behind (escape.ts); the spectator view / the debrief follow. */
+  private beginEscape(r: Round): void {
+    const eye = this.camera.position;
+    const L = r.layout.exit;
+    const e = { x: eye.x, y: eye.y, z: eye.z };
+    const o = r.view.outside?.() ?? null;
+    const way = o ? outsideWaypoints(e, o) : exitWaypoints(e, L.pos, L.outside, r.controller.yaw);
+    r.escape = { path: escapePath(e, way, r.controller.yaw, r.controller.pitch), t: 0 };
+    r.camUp = false;
+    r.stats.escapes++;
   }
 
   // ───────────────────────────── frame ─────────────────────────────
@@ -845,6 +1126,11 @@ export class GameClient {
     const r = this.round;
     if (!r || this.loading) return;
     r.stats.framesIn++;
+    if (this.waitingHold && (!this.session.roundHold() || r.ended)) {
+      this.waitingHold = false;
+      if (this.ui.screen === 'loading') this.ui.closeScreen();
+      this.takeControl();
+    }
     const now = performance.now();
     const inp = this.input.state;
     const live = this.input.active && !r.ended && !this.paused && !this.ui.capturingInput;
@@ -877,7 +1163,8 @@ export class GameClient {
       this.lastLookDelta = look;
     }
 
-    // ── discrete inputs
+    // ── discrete inputs (without a pointer lock to lose, Esc itself opens the menu)
+    if (live && this.freeLook && inp.pressed('menu')) this.showPause();
     if (live && !catching) {
       if (hunter) this.handleHunterButtons(r, hunter, phase === 'arrival');
       else this.handleButtons(r, life, hidden, watching);
@@ -886,7 +1173,7 @@ export class GameClient {
 
     // ── movement prediction (the hunter: the monster body; a watched body cannot move, the host would refuse it;
     //    nor can it move while the survivors arrive: the Sim holds it for the whole arrival phase)
-    const frozen = !live || life !== 'alive' || hidden || catching || !PLAY_PHASES.includes(phase) || r.ended
+    const frozen = !live || life !== 'alive' || hidden || catching || !PLAY_PHASES.includes(phase) || r.ended || this.waitingHold
       || (!!hunter && (hunter.observed || !hunter.controlled || phase === 'arrival'));
     const move: MoveInput = live && !this.wheel.open ? {
       forward: (inp.down('forward') ? 1 : 0) - (inp.down('back') ? 1 : 0),
@@ -941,7 +1228,19 @@ export class GameClient {
 
     // ── camera
     if (r.catchT >= 0) r.catchT += dt;
-    if (r.catchLight && r.catchT >= catchDuration()) { r.lights.attachToCamera(this.camera); r.catchLight = false; }
+    // the catch: a clean look at the face first (catchCam.cleanS once the snap has framed it), then static + sound cut
+    const cleanLook = catching && r.catchT < r.catchSnapS + CLIENT.catchCam.cleanS;
+    if (r.catchT >= 0 && !r.catchCut && !cleanLook) this.catchCut(r);
+    if (r.catchLight && (r.catchT < 0 || r.catchT >= catchDuration())) {
+      r.lights.attachToCamera(this.camera);
+      r.lights.local.setGear(flashGear(r.start.roster.find((e) => e.id === this.localId)?.gear, false));
+      r.catchLight = false;
+    }
+    if (r.escape) {
+      r.escape.t += dt;
+      // co-op: once out, the view goes on to the others (spectator); solo: it stays outside until the debrief
+      if (r.escape.t >= escapeDuration() && !r.ended && life !== 'alive') r.escape = null;
+    }
     this.placeCamera(r, dt, life, sample.players, sample.monsters);
 
     // ── viewmodel (survivors only: the monster's view is its own eyes)
@@ -959,10 +1258,13 @@ export class GameClient {
 
     // ── lights
     r.scareFlickerT = Math.max(0, r.scareFlickerT - dt);
-    const lit = this.flashlightLit(r);
+    // the catch lights the face whatever the lamp was doing: on, steady, at the level its distance asks for (render's
+    // battery dimming is its only steady dimmer: 1 - batteryDim x drain^2)
+    const lit = this.flashlightLit(r) || r.catchLight;
     r.lights.local.setOn(lit);
-    r.lights.local.setFlicker(r.scareFlickerT > 0 ? 1 : me?.flashFlicker ? CLIENT.flicker.lowBatteryDepth : 0);
-    r.lights.local.setBattery(me?.flashBattery ?? 1);
+    r.lights.local.setFlicker(r.catchLight ? 0 : r.scareFlickerT > 0 ? 1 : me?.flashFlicker ? CLIENT.flicker.lowBatteryDepth : 0);
+    const dim = RENDER_CFG.flashlight.batteryDim;
+    r.lights.local.setBattery(r.catchLight ? 1 - Math.min(1, Math.sqrt(Math.max(0, 1 - r.catchLightLevel) / dim)) : me?.flashBattery ?? 1);
     r.lights.setIR(hunter ? true : r.camUp);
     const camPos = this.camera.getWorldPosition(new THREE.Vector3());
     const simTime = r.latest ? this.session.serverTime() : 0;
@@ -973,18 +1275,25 @@ export class GameClient {
     r.atmosphere.update(dt, this.camera, lit, lightTime);
 
     // ── post (PostChain owns the camera layers: eye / camcorder / hunter can never disagree with the image)
-    const camcorderView = !hunter && ((r.camUp && r.viewmodel.raisedPose >= CLIENT.viewmodel.camcorderViewAt) || watching);
+    // (the escape payoff is seen with the eyes: the sky, the sea, the hotel behind; the spectator camcorder comes after it)
+    // a monster seen only through the camcorder (the Lady) is caught in the camcorder's picture: her face, not an empty room
+    const catchByCam = catching && (monsterDef(r.monsters.get(r.catchBy ?? '')?.kind ?? r.start.monster) as { visibleTo?: string }).visibleTo === 'camcorder';
+    const camcorderView = !hunter && !r.escape && ((r.camUp && r.viewmodel.raisedPose >= CLIENT.viewmodel.camcorderViewAt) || watching || catchByCam);
     const camBattery = me?.camBattery ?? 1;
     r.post.setCamcorder({ on: camcorderView, battery: camBattery, nightVision: true });
     const newMode = r.post.cameraMode;
     if (newMode !== r.camMode) r.ambience?.setCamcorder(newMode === 'camcorder');
     r.camMode = newMode;
-    // the hunter IS the monster: no proximity distortion from its own body
-    r.proximity = hunter ? 0 : smoothProximity(r.proximity, this.monsterProximity(r, dt), dt);
-    // during the catch the face must read through the static: the proximity glitch is held at catchCam.proximity
-    const prox = catching ? Math.min(r.proximity, CLIENT.catchCam.proximity) : r.proximity;
-    r.post.setProximity(this.proximityOverride ?? prox);
-    r.post.setDowned(downed && !catching);
+    // monster proximity (render setThreat eases it: no radar through walls, builds when seen); the hunter IS the
+    // monster: none from its own body. During the catch the face must read: the flash's clean look shows nothing over
+    // it, then the glitch is held at catchCam.proximity under the static
+    if (this.proximityOverride !== null) r.post.setProximity(this.proximityOverride);
+    else if (catching) r.post.setProximity(r.catchProx);
+    else if (hunter) r.post.setProximity(0);
+    else { const near = this.nearestMonster(r, dt); r.post.setThreat(near.dist, near.visible ? 1 : 0); }
+    r.proximity = r.post.proximityNow;
+    this.vignetteT = Math.max(0, this.vignetteT - dt);
+    r.post.setDowned((downed && !catching) || (this.vignetteT > 0 && !catching));
     const fovTarget = camcorderView ? CLIENT.camera.fovCamcorder : this.settings.fov;
     if (!catching) {
       this.camera.fov += (fovTarget - this.camera.fov) * Math.min(1, CLIENT.camera.fovLerp * dt);
@@ -1010,7 +1319,8 @@ export class GameClient {
     this.updateAudio(r, dt, life, hidden);
 
     // ── UI
-    this.updateUi(r, life, camcorderView);
+    this.updateHelp(r, dt, life === 'alive' && live && !catching && !r.ended && !hunter && !r.escape && !this.waitingHold && PLAY_PHASES.includes(phase), hidden);
+    this.updateUi(r, life, camcorderView, (!frozen && cf.gait !== 'idle') || look.dYaw !== 0 || look.dPitch !== 0);
 
     if (this.debugHook) this.debugHook(dt);
 
@@ -1037,6 +1347,8 @@ export class GameClient {
     if (r.hunter) return false;
     const me = r.me;
     if (!r.flashOn) return false;
+    // hiding turns the lamp off (the Sim's rule: a lit wardrobe gives you away); it comes back as it was on leaving
+    if (r.hiddenIn) return false;
     if (me && me.flashBattery <= 0) return false;
     const life = me?.life ?? 'alive';
     return life === 'alive' || life === 'downed';
@@ -1211,12 +1523,21 @@ export class GameClient {
     const cam = this.camera;
     let pos: Vec3, yaw: number, pitch: number, roll = 0;
     const c = r.controller;
-    if (r.catchT >= 0 && r.catchStart && r.catchT < catchDuration() + (life === 'downed' ? 0 : 0.5)) {
-      const m = r.catchBy ? monsters.get(r.catchBy) : undefined;
-      const def = monsterDef(m?.kind ?? r.start.monster);
-      const head = m ? { x: m.pos.x, y: m.pos.y + def.height * CLIENT.catchCam.headFrac, z: m.pos.z } : { ...r.catchStart.pos, z: r.catchStart.pos.z - 1 };
-      const pose = catchCamPose(r.catchT, r.catchStart, head, c.pos, this.settings.fov);
+    if (r.escape) {
+      const p = escapePose(r.escape.t, r.escape.path);
+      pos = p.pos; yaw = p.yaw; pitch = p.pitch;
+    } else if (r.catchT >= 0 && r.catchStart && r.catchT < catchDuration() + (life === 'downed' ? 0 : 0.5)) {
+      const shot = this.catchShot(r, monsters);
+      const pose = catchCamPose(r.catchT, r.catchStart, shot, c.pos, this.settings.fov, r.catchSnapS);
       pos = pose.pos; yaw = pose.yaw; pitch = pose.pitch; roll = pose.roll;
+      if (r.catchLight) {
+        // the victim's flashlight on the face (catchcam catchLightPos), aimed at it
+        const lp = catchLightPos(shot, (a, b) => r.collision.lineOfSight(a, b));
+        r.catchLightLevel = catchLightLevel(lp.dist);
+        this.catchLightRig.position.set(lp.pos.x, lp.pos.y, lp.pos.z);
+        this.catchLightRig.lookAt(shot.face.x, shot.face.y, shot.face.z);
+        this.catchLightRig.updateMatrixWorld(true);
+      }
       cam.fov = pose.fov;
       cam.updateProjectionMatrix();
       if (pose.phase === 'done') { c.yaw = yaw; c.pitch = pitch; }
@@ -1256,6 +1577,47 @@ export class GameClient {
     cam.position.set(pos.x, pos.y, pos.z);
     cam.rotation.set(pitch, yaw, roll, 'YXZ');
     cam.updateMatrixWorld();
+  }
+
+  /** What the catch light follows (never in the scene: the flashlight copies its world transform, +Z = the aim). */
+  private readonly catchLightRig = new THREE.Object3D();
+
+  /**
+   * Where a monster body's face is drawn now (world): its eyes, catchCam.faceBelowEyeM down the head's own up (the
+   * face's middle), and the way the head faces (the models face +Z at rest; the head bone's turn, then the body's).
+   * Null without a view.
+   */
+  faceOf(id: EntityId | null): { face: Vec3; fwd: Vec3 } | null {
+    const mv = id ? this.round?.monsters.get(id) : undefined;
+    if (!mv) return null;
+    const body = mv.view.body;
+    mv.view.root.updateMatrixWorld(true);
+    const e = body.eye(new THREE.Vector3()).applyMatrix4(body.model.matrixWorld);
+    const q = body.rig.D.head;
+    const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(q).transformDirection(body.model.matrixWorld);
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(q).transformDirection(body.model.matrixWorld);
+    if (!Number.isFinite(e.x + e.y + e.z + fwd.x + fwd.y + fwd.z + up.y)) return null;
+    const k = CLIENT.catchCam.faceBelowEyeM;
+    return { face: { x: e.x - up.x * k, y: e.y - up.y * k, z: e.z - up.z * k }, fwd: { x: fwd.x, y: fwd.y, z: fwd.z } };
+  }
+
+  /**
+   * The catch's framing now (catchcam frameFace): the face where it is drawn this frame, seen from the way it faced when
+   * the catch arrived (r.catchDir, held: the camera does not swing with the grab's motion), clear of walls and the floor.
+   * Without a drawn body: the snapshot's head height and facing.
+   */
+  private catchShot(r: Round, monsters: Map<EntityId, MonsterSnap>): FaceShot {
+    const m = r.catchBy ? monsters.get(r.catchBy) ?? r.latest?.monsters.find((x) => x.id === r.catchBy) : undefined;
+    const drawn = this.faceOf(r.catchBy);
+    const start = r.catchStart?.pos ?? r.controller.eye();
+    const face = drawn?.face ?? (m
+      ? { x: m.pos.x, y: m.pos.y + monsterDef(m.kind).height * CLIENT.catchCam.headFrac, z: m.pos.z }
+      : { x: start.x, y: start.y, z: start.z - 1 });
+    if (!r.catchDir) {
+      const yaw = m?.yaw ?? Math.atan2(-(start.x - face.x), -(start.z - face.z));
+      r.catchDir = faceViewDir(drawn?.fwd ?? { x: -Math.sin(yaw), y: 0, z: -Math.cos(yaw) }, yaw);
+    }
+    return frameFace(face, r.catchDir, (a, b) => r.collision.lineOfSight(a, b));
   }
 
   // ───────────────────────────── remote players / monsters ─────────────────────────────
@@ -1313,6 +1675,7 @@ export class GameClient {
   private updateMonsters(r: Round, dt: number, monsters: Map<EntityId, MonsterSnap>): void {
     const viewer = this.camera.position;
     r.spotT = Math.max(0, r.spotT - dt);
+    r.dangerT = Math.max(0, r.dangerT - dt);
     for (const [id, s] of monsters) {
       let m = r.monsters.get(id);
       if (!m || m.kind !== s.kind) {
@@ -1344,20 +1707,21 @@ export class GameClient {
         this.audio.play(near.id, { pos: s.pos, bus: 'sfx' });
         m.nearT = near.intervalS[0] + Math.random() * (near.intervalS[1] - near.intervalS[0]);
       }
-      // the sting when it starts chasing YOU (monsters.json sounds.spot): survivors, alive, once per cooldown
+      // it has spotted YOU (DECISIONS 17): the sting, the heartbeat, the vignette pulse - survivors, alive, once per
+      // cooldown (the Sim's 'spotted' scare does the same; whichever comes first)
       const sp = CLIENT.monsterCues.spot;
-      const spotSnd = monsterDef(s.kind).sounds.spot;
       const onMe = sp.ais.includes(s.ai) && s.targetId === this.localId;
       const wasOnMe = !!prev && sp.ais.includes(prev.ai) && prev.targetId === this.localId;
-      if (spotSnd && onMe && !wasOnMe && !r.hunter && (r.me?.life ?? 'alive') === 'alive' && r.spotT <= 0) {
-        this.audio.play(spotSnd, { bus: 'sfx', volume: sp.volume });
-        r.spotT = sp.cooldownS;
-        r.stats.spotStings++;
-      }
+      if (onMe && !wasOnMe && !own) this.spotted(r, s.kind);
       m.snap = s;
       m.view.root.visible = !own;
-      m.view.setState(s, dt);
-      m.view.update(dt, viewer);
+      // the catch: the monster that caught you holds still while its face is framed (the snap, the clean look, the
+      // static): its grab goes on moving the head (tracking the victim to the floor) and would turn the face away
+      const held = id === r.catchBy && r.catchT >= 0 && r.catchT < CLIENT.catchCam.snapS + CLIENT.catchCam.holdS;
+      if (!held) {
+        m.view.setState(s, dt);
+        m.view.update(dt, viewer);
+      }
       if (m.flashIdx >= 0) r.lights.remote(m.flashIdx as 0 | 1 | 2).setOn(!own && s.ai !== 'drag');
       m.hum?.setPos(s.pos);
       // footsteps by pose
@@ -1383,9 +1747,14 @@ export class GameClient {
     }
   }
 
-  private monsterProximity(r: Round, dt: number): number {
+  /**
+   * The monster that matters for the proximity distortion (render setThreat): of every body, the one whose distance
+   * and visibility ask for the most (render threat.ts threatTarget). Seen = in line of sight AND drawn in this view
+   * (the Lady only through the camcorder).
+   */
+  private nearestMonster(r: Round, dt: number): { dist: number; visible: boolean } {
     const eye = this.camera.position;
-    let best = 0;
+    let best = { dist: Infinity, visible: false }, bestV = -1;
     for (const m of r.monsters.values()) {
       const s = m.snap;
       if (!s) continue;
@@ -1395,7 +1764,11 @@ export class GameClient {
       const dist = Math.hypot(head.x - eye.x, head.y - eye.y, head.z - eye.z);
       m.losT -= dt;
       if (m.losT <= 0) { m.losT = 1 / CLIENT.rings.losHz; m.los = r.collision.lineOfSight({ x: eye.x, y: eye.y, z: eye.z }, head); }
-      best = Math.max(best, proximity01(dist, m.los));
+      // seen = in sight AND drawn in this view (the Lady is only seen through the camcorder: to the naked eye she is
+      // as good as behind a wall, so the static cannot find her for you)
+      const seen = m.los && ((def as { visibleTo?: string }).visibleTo !== 'camcorder' || r.camMode === 'camcorder');
+      const v = threatTarget(dist, seen ? 1 : 0);
+      if (v > bestV || (v === bestV && dist < best.dist)) { bestV = v; best = { dist, visible: seen }; }
     }
     return best;
   }
@@ -1425,7 +1798,7 @@ export class GameClient {
       b.t -= dt;
       if (b.t > 0) continue;
       r.scheduled.splice(i, 1);
-      if (b.kind === 'sound') { this.audio.play(b.id, { pos: b.pos ?? undefined, bus: b.pos ? 'sfx' : 'ui' }); continue; }
+      if (b.kind === 'sound') { this.audio.play(b.id, { pos: b.pos ?? undefined, bus: b.bus ?? (b.pos ? 'sfx' : 'ui'), volume: b.volume }); continue; }
       // footsteps behind: a point behind the listener (yaw 0 looks toward -Z, so behind is +Z), approaching
       const fb = CLIENT.scareFootstepsBehind;
       const d = fb.distM - fb.approachM * b.k;
@@ -1483,7 +1856,9 @@ export class GameClient {
       // the monster player sees how far the survivors are with the exit (the hunt HUD counts who is still standing)
       return [{ text: t(o.exit.open ? 'client.hunt.exit_open' : 'client.hunt.exit_closed', { inserted: o.exit.inserted, required: o.exit.required }), done: false }];
     }
-    const txt = objectiveText(o, r.start.monster);
+    // the exit line counts what is FOUND (put in, or carried by a survivor now) apart from what is put in
+    const carried = (r.latest?.players ?? []).filter((p) => p.role !== 'monster').flatMap((p) => p.carrying);
+    const txt = objectiveText(o, r.start.monster, carried);
     // the exit line is ticked when its text says it is done: an open exit, or the finale's checkout once the key is in
     // (that exit never opens: the round ends there; objectives.json openTextKey)
     const exitDone = o.exit.open || txt.exit.key === (EXIT_CFG[o.exit.kind]?.openTextKey ?? 'obj.exit.open');
@@ -1506,17 +1881,30 @@ export class GameClient {
     }));
   }
 
-  private updateUi(r: Round, life: string, camcorderView: boolean): void {
+  private updateUi(r: Round, life: string, camcorderView: boolean, moving: boolean): void {
     const me = r.me;
     const h = r.hunter;
     const objective = this.objectiveLines(r);
     const survivorsNow = r.latest?.players ?? [];
+    // the clock stops honestly (roundclock.ts): frozen at the time really left, with the reason, never the red
+    // 'the hotel is closing' unless the time ran out
+    const clock = r.clock.update({
+      phase: r.latest?.phase ?? r.model.phase,
+      timeLeft: r.latest?.timeLeft ?? r.start.durationSeconds,
+      life: h ? null : (me?.life ?? 'alive'),
+      solo: r.start.solo,
+      ended: r.ended || r.model.phase === 'ended',
+      survivors: survivorsNow.filter((p) => p.role !== 'monster').map((p) => p.life),
+    });
     const hud: HudModel = {
-      phase: r.model.phase,
+      phase: clock.phase,
       life: h ? 'alive' : (me?.life ?? 'alive'),
       role: h ? 'monster' : me?.role ?? 'survivor',
       objective,
-      timeLeft: r.latest?.timeLeft ?? r.start.durationSeconds,
+      timeLeft: clock.timeLeft,
+      timerReason: clock.reason,
+      solo: r.start.solo,
+      moving,
       stamina: h ? 1 : r.controller.stamina,
       flashBattery: me?.flashBattery ?? 1,
       flashlightOn: this.flashlightLit(r),
@@ -1543,7 +1931,8 @@ export class GameClient {
         roundSeconds: r.latest ? this.session.serverTime() : 0,
         battery: me?.camBattery ?? 1,
         nightVision: true,
-        objective,
+        // the catch is its own moment: no objective lines over the face
+        objective: r.catchT >= 0 && r.catchT < catchDuration() ? [] : objective,
       };
       this.ui.camHud(cam);
     } else this.ui.camHud(null);
@@ -1572,11 +1961,15 @@ export class GameClient {
       const pk = promptKey(aim, {
         doors: r.model.doors, items: r.model.items, carrying: me?.carrying ?? [], exitItemKind: o?.exit.itemKind ?? null,
         exitOpen: o?.exit.open ?? false, hidden: !!r.hiddenIn, panelKind: r.layout.panel.kind,
+        exitItemKinds: o ? (EXIT_CFG[o.exit.kind]?.items ?? []).map((i) => i.kind as ItemKind) : [],
+        panelLabel: o ? panelText(o) : null,
       });
       const useKey = this.ui.key('use');
       if (pk) {
         const params = { ...(pk.params ?? {}), key: useKey } as Record<string, string | number>;
-        if (typeof params.item === 'string') params.item = this.itemLabel(params.item as ItemKind);
+        // every carried item the E puts in, by name ('the key and the fuel')
+        if (typeof params.items === 'string') params.item = params.items.split(',').map((k) => this.itemLabel(k)).reduce((a, b) => t('client.prompt.and', { a, b }));
+        else if (typeof params.item === 'string') params.item = this.itemLabel(params.item as ItemKind);
         prompt = t(pk.key, params);
       } else if (!r.hiddenIn && this.reviveTarget(r)) {
         prompt = t('client.prompt.revive', { key: this.ui.key('hit'), name: this.nameOf(this.reviveTarget(r)) });
@@ -1584,6 +1977,44 @@ export class GameClient {
     }
     if (prompt !== r.lastPrompt) { r.lastPrompt = prompt; this.ui.prompt(prompt); }
     if (r.scoreboardOpen) this.ui.scoreboard(this.scoreboard(r, objective));
+  }
+
+  /** progress.seen through persist (the UI may keep it too: marking twice is harmless) */
+  private helpStore(): HelpStore {
+    return { seen: (id) => helpSeen(id), mark: (id) => { markHelpSeen(id); } };
+  }
+
+  /**
+   * First-round help (help.ts decides when; the UI draws). Works out the situations: dark here (no working fixture
+   * lights this spot, help.darkCheckHz), chased next to a hiding place, a shot to take, the battery low.
+   */
+  private updateHelp(r: Round, dt: number, control: boolean, hidden: boolean): void {
+    if (this.deps.params.nohelp) return;
+    const H = CLIENT.help;
+    const me = r.me;
+    const pos = r.controller.pos;
+    r.darkT -= dt;
+    if (r.darkT <= 0) {
+      r.darkT = 1 / H.darkCheckHz;
+      const eye = this.camera.position;
+      const e = { x: eye.x, y: eye.y, z: eye.z };
+      r.dark = !r.view.fixtures().some((f) => f.mode !== 'off' && Math.hypot(f.pos.x - e.x, f.pos.y - e.y, f.pos.z - e.z) <= f.range * H.darkFixtureFrac
+        && r.collision.lineOfSight(e, f.pos));
+    }
+    const chased = (r.latest?.monsters ?? []).some((m) => m.targetId === this.localId && H.chasedAis.includes(m.ai));
+    let nearHide = false;
+    if (chased) for (const hd of r.hideDefs.values()) if (Math.hypot(hd.exit.x - pos.x, hd.exit.z - pos.z) <= H.hideNearM) { nearHide = true; break; }
+    const o = r.model.objective;
+    const phase = r.latest?.phase ?? r.model.phase;
+    const shotAsked = !!o && !o.shot.done && !(objectiveText(o, r.start.monster).shot as { none?: boolean }).none && (phase === 'play' || phase === 'escape');
+    const cmd = r.help.update({
+      dt, control, cardUp: this.ui.controlCardUp, dark: r.dark, flashOn: this.flashlightLit(r), canLight: (me?.flashBattery ?? 1) > 0, hidden, shotAsked, chased, nearHide,
+      batteryLow: r.batteryLowEv || (!!me && me.flashBattery > 0 && me.flashBattery <= H.batteryLowBelow),
+    });
+    if (!cmd) return;
+    // help.ts has checked and marked progress.seen already: the UI just draws
+    if (cmd.k === 'card') { if (this.ui.controlCard(true)) r.stats.cards++; return; }
+    if (this.ui.hint(cmd.id)) r.stats.hints.push(cmd.id);
   }
 
   /** Real players only (the roster): the Guest in 214 never gets a row, so the group counts one person too many. */
@@ -1645,6 +2076,16 @@ export class GameClient {
     if (id.startsWith('prop:')) return L.props.find((p) => p.id === id)?.pos;
     if (id.startsWith('anom:')) return L.anomalies.find((a) => a.id === id)?.pos;
     return L.shotTargets.find((s) => s.id === id)?.pos;
+  }
+
+  /** Where a player, a monster body or a level entity is now (null when unknown). */
+  locate(id: string): Vec3 | null {
+    const r = this.round;
+    if (!r) return null;
+    if (id === this.localId) return this.feet(); // the hunter: the body it drives
+    const m = r.latest?.monsters.find((x) => x.id === id);
+    if (m) return { ...m.pos };
+    return this.playerPos(id) ?? this.entityPos(id) ?? null;
   }
 
   /** Test hook: put the local body somewhere (the host will validate/correct like any other move). */

@@ -110,6 +110,9 @@ export class Input {
   readonly state: InputState;
   private listeners: Array<[EventTarget, string, EventListener, AddEventListenerOptions | undefined]> = [];
   private lockHandlers = new Set<(locked: boolean) => void>();
+  private lockErrorHandlers = new Set<() => void>();
+  /** the browser will not lock the pointer (refused from a click): input runs without it, raw mouse movement looks */
+  private free = false;
   enabled = true;
 
   constructor(private el: HTMLElement, bindings: Bindings, public opts: InputOptions) {
@@ -117,15 +120,26 @@ export class Input {
   }
 
   get locked(): boolean { return document.pointerLockElement === this.el; }
-  /** Input is live: pointer locked, or a test run that never locks. */
-  get active(): boolean { return this.enabled && (this.locked || this.opts.allowWithoutLock); }
+  /** Input is live: pointer locked, a test run that never locks, or free look (no lock to be had). */
+  get active(): boolean { return this.enabled && (this.locked || this.opts.allowWithoutLock || this.free); }
+
+  /** Play without the pointer lock (client.json clickToPlay): keys work, raw mouse movement turns the view. */
+  setFreeLook(on: boolean): void { this.free = on; }
+  get freeLook(): boolean { return this.free; }
+
+  onLockError(fn: () => void): () => void {
+    this.lockErrorHandlers.add(fn);
+    return () => this.lockErrorHandlers.delete(fn);
+  }
 
   requestLock(): void {
     if (this.locked) return;
     try {
       const p = this.el.requestPointerLock() as unknown;
-      if (p && typeof (p as Promise<void>).catch === 'function') (p as Promise<void>).catch(() => undefined);
-    } catch { /* not allowed without a gesture; the pause screen asks for a click */ }
+      // a refusal (no gesture, or a browser that never locks) also fires 'pointerlockerror'; the promise form is
+      // reported the same way in case a browser rejects without the event
+      if (p && typeof (p as Promise<void>).catch === 'function') (p as Promise<void>).catch(() => { for (const fn of this.lockErrorHandlers) fn(); });
+    } catch { /* not allowed without a gesture; the round asks for a click ('click to play') */ }
   }
 
   exitLock(): void { if (this.locked) document.exitPointerLock(); }
@@ -156,13 +170,17 @@ export class Input {
       if (t && t !== this.el && t.closest?.('button, input, select, textarea, a, [role="button"]')) return;
       this.state.codeDown(mouseCode(e.button));
       if (e.button !== 0 || this.locked) e.preventDefault();
+      // free look (the lock was refused once): a click in the game asks for it again; granted, play goes on locked
+      if (this.free && !this.locked) this.requestLock();
     }) as EventListener);
     on(window, 'mouseup', ((e: MouseEvent) => { this.state.codeUp(mouseCode(e.button)); }) as EventListener);
     on(this.el, 'contextmenu', ((e: Event) => e.preventDefault()) as EventListener);
     on(document, 'mousemove', ((e: MouseEvent) => {
-      if (!this.locked || !this.enabled) return;
-      this.state.addMouse(e.movementX, e.movementY);
+      if (!(this.locked || this.free) || !this.enabled) return;
+      const k = this.locked ? 1 : CLIENT.clickToPlay.freeLookScale;
+      this.state.addMouse(e.movementX * k, e.movementY * k);
     }) as EventListener);
+    on(document, 'pointerlockerror', (() => { for (const fn of this.lockErrorHandlers) fn(); }) as EventListener);
     on(window, 'blur', (() => this.state.releaseAll()) as EventListener);
     on(document, 'visibilitychange', (() => { if (document.hidden) this.state.releaseAll(); }) as EventListener);
     on(document, 'pointerlockchange', (() => {
@@ -177,6 +195,7 @@ export class Input {
     for (const [t, type, fn, o] of this.listeners) t.removeEventListener(type, fn, o);
     this.listeners = [];
     this.lockHandlers.clear();
+    this.lockErrorHandlers.clear();
     this.exitLock();
   }
 

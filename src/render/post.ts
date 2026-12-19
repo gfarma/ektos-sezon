@@ -7,12 +7,21 @@
 //   BloomEffect (Medium/High, mipmap blur, ADD, threshold so only emissives bloom)
 //   ToneMappingEffect (render.json toneMapping; the only tone curve in the game — renderer.toneMapping is off)
 //   CamcorderEffect (night vision / plain camcorder, display-referred)
-//   MonsterProximityEffect (desat, tint, band noise)
+//   MonsterProximityEffect (desat, tint, band noise; the middle of the screen stays clean)
 //   GradeEffect (downed, flashes, vignette, then in display space: brightness gamma → grain) → sRGB encode by the
 //   EffectMaterial
 //
 // Every state change (camcorder, proximity, hunter, downed, flash, brightness, playback) is a UNIFORM: no recompiles
 // while playing. Only setQuality() rebuilds the EffectPass (bloom/AO on or off).
+//
+// Monster proximity (wave 4, fairness): the round drives it with setThreat(distM, visible01) every frame (eased here,
+// render/threat.ts: no through-wall radar, builds from ~6 m to full at ~1.5 m when seen); setProximity(f) is a raw
+// amount (tests, the reel). Whichever was called last is in force. The tape glitch it drives is masked out of the
+// middle of the screen (render.json post.proximity.centre): the monster the player looks at is never buried.
+// The catch: flash('catch') first holds a clean picture (post.flash.catchCleanS, or { cleanS }): no static (catch,
+// 'static' flashes, the camcorder's on/off static), no glitch, no proximity, the face is seen; then the burst.
+// Photosensitivity: the camcorder's low-battery flicker sits on the fixtures' shared grid (render/flicker.ts), latched
+// (a battery change shows at a slot event, ramped).
 //
 // Highlight reel (M4): PLAYBACK. The camcorder look as a tape played back: setCamcorder({ on: true, ... }) +
 // setPlayback(true), then playbackCue() at the start of every clip (tracking lines roll in and settle in
@@ -48,13 +57,19 @@ import { MonsterProximityEffect } from './effects/proximity';
 import { HunterVisionEffect } from './effects/hunter';
 import { GradeEffect } from './effects/grade';
 import { DepthAOEffect } from './effects/ao';
-import { hash01 } from './flicker';
+import { FlickerLatch, flickerClock, type AmountFlickerCfg } from './flicker';
+import { stepThreat } from './threat';
 
 export interface CamcorderState { on: boolean; battery: number; nightVision: boolean }
 export type FlashKind = 'catch' | 'scare' | 'static';
+/** flash() options: `elapsedS` starts it part-way (deterministic captures; it eats the clean look first); `cleanS` a
+ *  clean picture before the effect (default: post.flash.catchCleanS for 'catch', 0 otherwise). */
+export interface FlashOptions { elapsedS?: number; cleanS?: number }
 
 const P = RCFG.post;
 const FLASH_KINDS: readonly FlashKind[] = ['catch', 'scare', 'static'];
+const CAM_FLICKER: AmountFlickerCfg = P.camcorder.batteryFlicker;
+const CAM_FLICKER_SEED = 0x5eed;
 
 function toneMappingMode(id: string = RCFG.renderer.toneMapping): ToneMappingMode {
   return id === 'agx' ? ToneMappingMode.AGX : ToneMappingMode.ACES_FILMIC;
@@ -76,6 +91,9 @@ export class PostChain {
   // shared uniforms
   private readonly uTime = new THREE.Uniform(0);
   private readonly uGlitch = new THREE.Uniform(0);
+  private readonly uEdgeGlitch = new THREE.Uniform(0);
+  /** the camera's clip planes for the bloom input's near-field gate (shapeBloomInput) */
+  private readonly bloomCam = { near: new THREE.Uniform(0.05), far: new THREE.Uniform(100) };
   private readonly uBandCfg = new THREE.Uniform(new THREE.Vector4(P.tape.bandCount, P.tape.bandHeight, P.tape.bandSpeed, 0));
 
   private readonly signal: SignalEffect;
@@ -91,6 +109,11 @@ export class PostChain {
   private quality: QualityPreset;
   private cam: CamcorderState = { on: false, battery: 1, nightVision: true };
   private proximity = 0;
+  private threatOn = false;
+  private threatDist = Number.POSITIVE_INFINITY;
+  private threatVis = 0;
+  private threat = 0;
+  private clean = 0;
   private hunter = false;
   private downedTarget = 0;
   private downed = 0;
@@ -99,6 +122,7 @@ export class PostChain {
     catch: { rem: 0, dur: 1 }, scare: { rem: 0, dur: 1 }, static: { rem: 0, dur: 1 },
   };
   private camToggle = { rem: 0, dur: 1 };
+  private readonly camFlicker = new FlickerLatch();
   private playback = false;
   private tracking = { rem: 0, dur: 1 };
   private time = 0;
@@ -120,7 +144,7 @@ export class PostChain {
     this.renderPass = new RenderPass(scene, camera);
     this.composer.addPass(this.renderPass);
 
-    const shared = { time: this.uTime, glitch: this.uGlitch, bandCfg: this.uBandCfg };
+    const shared = { time: this.uTime, glitch: this.uGlitch, edgeGlitch: this.uEdgeGlitch, bandCfg: this.uBandCfg };
     this.signal = new SignalEffect(shared);
     this.hunterFx = new HunterVisionEffect();
     this.camFx = new CamcorderEffect(this.uTime, this.uBandCfg);
@@ -148,6 +172,7 @@ export class PostChain {
     this.hunterFx.b.set(h.desaturate, h.vignette, h.vignetteRadius, 0);
     this.hunterFx.tint.fromArray(h.tint);
     this.hunterFx.pierce.fromArray(h.lightPierce);
+    this.hunterFx.near.set(h.nearM[0], h.nearM[1], h.nearGain);
     const d = P.downed;
     this.grade.down.set(0, d.desaturate, d.darken, d.pulseDepth);
     this.grade.down2.set(d.pulseHz, d.vignette, 0, 0);
@@ -173,6 +198,7 @@ export class PostChain {
         levels: P.bloom.levels,
       })
       : null;
+    if (this.bloom) shapeBloomInput(this.bloom, P.bloom.maxLuminance, P.bloom.nearM, this.bloomCam);
     this.ao = q.ssao && (this.aoOverride ?? P.ao.enabled) ? new DepthAOEffect(this.camera, P.ao.samples) : null;
     if (this.ao) this.ao.ao.set(P.ao.radius, P.ao.intensity, P.ao.bias, P.ao.maxDistance);
     const effects: Effect[] = [this.signal];
@@ -210,9 +236,33 @@ export class PostChain {
     this.applyCameraMode();
   }
 
+  /** A raw proximity amount 0..1 (tests, the reel, tools): no easing, no line-of-sight rule. Takes over from
+   *  setThreat until setThreat is called again. */
   setProximity(f01: number): void {
     this.proximity = THREE.MathUtils.clamp(f01, 0, 1);
+    this.threatOn = false;
   }
+
+  /**
+   * The round's monster presence, every frame: distance (m) from the eye to the nearest monster's head (Infinity =
+   * none) and how visible it is (1 = a clear line of sight, 0 = behind a wall). Eased here (render/threat.ts, the
+   * numbers in post.proximity.threat): seen, it builds from startM to full at fullM; unseen, it stays at or under
+   * noLosMax and builds slowly. Takes over from setProximity.
+   */
+  setThreat(distM: number, visible01: number): void {
+    if (!this.threatOn) this.threat = this.proximity; // continue from what is on screen
+    this.threatOn = true;
+    this.threatDist = Number.isFinite(distM) ? Math.max(0, distM) : Number.POSITIVE_INFINITY;
+    this.threatVis = THREE.MathUtils.clamp(visible01, 0, 1);
+  }
+
+  /** The proximity amount in force (0..1, before post.proximity.curve): the eased threat or the raw setProximity. */
+  get proximityNow(): number {
+    return this.clean > 0 ? 0 : this.threatOn ? this.threat : this.proximity;
+  }
+
+  /** Seconds of the catch's clean look still to come (0 = none). */
+  get cleanLeft(): number { return this.clean; }
 
   setHunterVision(on: boolean): void {
     this.hunter = on;
@@ -262,10 +312,18 @@ export class PostChain {
     this.applyCameraMode();
   }
 
-  /** Start a flash envelope of `seconds`. `elapsedS` (optional) starts it part-way (deterministic captures). */
-  flash(kind: FlashKind, seconds: number, elapsedS = 0): void {
+  /**
+   * Start a flash envelope of `seconds`. The third argument is `elapsedS` (a number: start part-way, deterministic
+   * captures) or FlashOptions. 'catch' first holds a CLEAN picture (no static, no tape glitch, no proximity) for
+   * cleanS (default post.flash.catchCleanS): the face is seen, then the burst; the envelope starts after it.
+   */
+  flash(kind: FlashKind, seconds: number, opts: number | FlashOptions = 0): void {
+    const o: FlashOptions = typeof opts === 'number' ? { elapsedS: opts } : opts;
+    const elapsed = Math.max(0, o.elapsedS ?? 0);
+    const cleanS = Math.max(0, o.cleanS ?? (kind === 'catch' ? P.flash.catchCleanS : 0));
     const s = Math.max(1e-3, seconds);
-    this.flashes[kind] = { rem: Math.max(0, s - elapsedS), dur: s };
+    this.flashes[kind] = { rem: Math.max(0, s - Math.max(0, elapsed - cleanS)), dur: s };
+    if (cleanS > 0) this.clean = Math.max(0, cleanS - elapsed);
   }
 
   /** Brightness calibration: display gamma (> 1 brightens shadows), clamped to render.json post.brightness. */
@@ -372,24 +430,39 @@ export class PostChain {
 
   private updateUniforms(dt: number): void {
     const q = this.quality;
-    for (const k of FLASH_KINDS) this.flashes[k].rem = Math.max(0, this.flashes[k].rem - dt);
+    // the clean look holds the catch envelope: it starts when the clean time is used up (within this frame's dt)
+    const cleanBefore = this.clean;
+    this.clean = Math.max(0, this.clean - dt);
+    for (const k of FLASH_KINDS) {
+      const step = k === 'catch' ? Math.max(0, dt - cleanBefore) : dt;
+      this.flashes[k].rem = Math.max(0, this.flashes[k].rem - step);
+    }
+    if (this.threatOn) this.threat = stepThreat(this.threat, this.threatDist, this.threatVis, dt);
+    const clean = this.clean > 0;
     this.camToggle.rem = Math.max(0, this.camToggle.rem - dt);
     this.tracking.rem = Math.max(0, this.tracking.rem - dt);
     this.downed = approach(this.downed, this.downedTarget, P.downed.fadePerS * dt);
     this.uTime.value = this.time;
 
     const F = P.flash;
-    const eCatch = this.envelope(this.flashes.catch, F.catchShape);
-    const eStatic = this.envelope(this.flashes.static, F.staticShape);
+    const eCatch = clean ? 0 : this.envelope(this.flashes.catch, F.catchShape);
+    // the clean look is clean: no static of any kind (a camcorder lowered at the catch starts its toggle static)
+    const eStatic = clean ? 0 : this.envelope(this.flashes.static, F.staticShape);
     const eScare = this.envelope(this.flashes.scare, F.scareShape);
-    const eToggle = this.envelope(this.camToggle, 1);
+    const eToggle = clean ? 0 : this.envelope(this.camToggle, 1);
 
     const PB = P.playback;
     const play = this.playback && !this.hunter;
     const eTrack = play ? this.envelope(this.tracking, PB.trackingShape) : 0;
-    const prox = Math.pow(this.proximity, P.proximity.curve);
-    const glitch = Math.min(1, Math.max(Math.pow(this.proximity, P.tape.curve) + eCatch * F.catchGlitch, eTrack * PB.trackingGlitch));
-    this.uGlitch.value = glitch;
+    const amount = this.proximityNow;
+    const prox = Math.pow(amount, P.proximity.curve);
+    // two parts of the tape glitch: proximity (masked out of the middle of the screen in the shaders) and the
+    // whole-frame catch burst / reel tracking
+    const edgeGlitch = Math.pow(amount, P.tape.curve);
+    const fullGlitch = Math.min(1, Math.max(eCatch * F.catchGlitch, eTrack * PB.trackingGlitch));
+    const glitch = Math.min(1, edgeGlitch + fullGlitch);
+    this.uGlitch.value = fullGlitch;
+    this.uEdgeGlitch.value = Math.min(1 - fullGlitch, edgeGlitch);
     // Tracking bands are thin when the monster is far and widen as it closes in (shared by Signal + Proximity).
     this.uBandCfg.value.y = P.tape.bandHeight * (P.tape.bandMinScale + (1 - P.tape.bandMinScale) * glitch);
 
@@ -398,7 +471,7 @@ export class PostChain {
     const C = P.camcorder;
     // Signal: chroma split (tape + scare), radial CA (Medium/High lens), camcorder barrel/blocks/bleed, hunter blur.
     this.signal.chroma.set(
-      P.tape.split * glitch + F.scareSplit * eScare,
+      P.tape.split * fullGlitch + F.scareSplit * eScare,
       q.chromatic && !this.hunter ? P.lens.chromatic : 0,
       camOn ? C.barrel : 0,
       camOn && !nv ? C.bleed : 0,
@@ -408,19 +481,19 @@ export class PostChain {
     this.signal.huntBlur.set(this.hunter ? 1 : 0, H.sharpM, H.blurM, H.blurPx);
     this.hunterFx.a.x = this.hunter ? 1 : 0;
 
-    // Camcorder: low battery flickers the whole picture.
-    let level = 1;
-    if (camOn && this.cam.battery < C.lowBattery) {
-      const depth = C.flickerDepth * (1 - this.cam.battery / C.lowBattery);
-      const k = Math.floor(this.time * C.flickerHz);
-      level = 1 - depth * (hash01(0x5eed, k) < C.flickerDuty ? 1 : C.flickerPartial);
-    }
+    // Camcorder: low battery flickers the whole picture, on the fixtures' grid (photosensitivity: render/flicker.ts),
+    // latched: k = 1 - battery / lowBattery; its dim level 1 - k x (1 - batteryFlicker.low). Evaluated every frame
+    // (also lowered) so raising the camera or a battery change shows at a slot event, ramped.
+    const kBat = camOn && this.cam.battery < C.lowBattery ? 1 - Math.max(0, this.cam.battery) / C.lowBattery : 0;
+    const level = this.camFlicker.amount(CAM_FLICKER_SEED, kBat, flickerClock(this.time), CAM_FLICKER);
     this.camFx.a.set(camOn ? 1 : 0, nv ? 1 : 0, level, 0);
     this.camFx.play.set(eTrack, play ? PB.lift : 0, play ? PB.desaturate : 0, PB.streakDensity);
     this.signal.play.set(play ? PB.softPx : 0, play ? PB.headSwitchH : 0, PB.headSwitchShift, 0);
 
     this.proxFx.prox.set(prox, P.proximity.desaturate, P.proximity.darken, P.proximity.bandNoise);
 
+    this.bloomCam.near.value = this.camera.near;
+    this.bloomCam.far.value = this.camera.far;
     if (this.bloom) {
       this.bloom.intensity = P.bloom.intensity * (this.hunter ? P.bloom.hunterScale : 1) * (camOn ? P.bloom.camcorderScale : 1);
     }
@@ -465,4 +538,37 @@ export class PostChain {
     this.unsubscribe();
     this.composer.dispose();
   }
+}
+
+/**
+ * What the bloom sees (a patch of postprocessing's LuminanceMaterial: colour output + threshold; throws if that shader
+ * changes shape):
+ *   - nothing nearer than nearM (smoothstep over [nearM[0], nearM[1]] of view depth, from the composer's depth
+ *     texture, which BloomEffect.setDepthTexture now forwards): a wall the beam hits from 0.3 m, and the hands and
+ *     tools in front of it, no longer veil the lower screen (wave-3 client request); fixtures and lamps are always
+ *     farther than a metre;
+ *   - at most maxLum of linear luminance per pixel (colour kept): a lamp's worth of glow from anything very bright.
+ */
+function shapeBloomInput(bloom: BloomEffect, maxLum: number, nearM: number[], cam: { near: THREE.Uniform<number>; far: THREE.Uniform<number> }): void {
+  const mat = bloom.luminanceMaterial;
+  const at = 'gl_FragColor=texel*mask;';
+  if (!mat.fragmentShader.includes(at) || !mat.fragmentShader.startsWith('#include <common>')) {
+    throw new Error('PostChain: bloom luminance shader changed; cannot shape its input');
+  }
+  const depth = new THREE.Uniform<THREE.Texture | null>(null);
+  mat.uniforms.esDepth = depth;
+  mat.uniforms.esNear = cam.near;
+  mat.uniforms.esFar = cam.far;
+  mat.fragmentShader = mat.fragmentShader
+    .replace('#include <common>', '#include <common>\n#include <packing>\nuniform highp sampler2D esDepth;\nuniform float esNear;\nuniform float esFar;')
+    .replace(at, `float esZ=-perspectiveDepthToViewZ(texture2D(esDepth,vUv).r,esNear,esFar);mask*=smoothstep(${glslNum(nearM[0])},${glslNum(nearM[1])},esZ);gl_FragColor=texel*mask*min(1.0,${glslNum(maxLum)}/max(l,1e-4));`);
+  mat.needsUpdate = true;
+  const forward = bloom.setDepthTexture.bind(bloom);
+  bloom.setDepthTexture = (tex, packing) => { forward(tex, packing); depth.value = tex; };
+}
+
+function glslNum(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`PostChain: bad bloom maxLuminance ${n}`);
+  const s = String(n);
+  return /[.eE]/.test(s) ? s : `${s}.0`;
 }

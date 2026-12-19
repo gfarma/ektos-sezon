@@ -234,6 +234,15 @@ test('hunt (mannequins): swap changes body, a watched body is frozen and the HUD
   expect(bodies).toBe(monsters.mannequins.count);
   const idx = monsters.mannequins.hunt.abilities.indexOf('swap');
   expect(idx).toBeGreaterThanOrEqual(0);
+  // the survivor's side: what a per-body rule (a body's driver going to nobody) would say - the planted opposite of the
+  // 'monster player left' check below
+  await surv.evaluate(() => {
+    const w = window as unknown as { __perBody: number; __app: { game: { currentRound: { latest: { monsters: Array<{ id: string; controlledBy: string | null }> } | null } | null } } };
+    w.__perBody = 0;
+    const prev = new Map<string, string | null>();
+    const tick = () => { for (const m of w.__app.game.currentRound?.latest?.monsters ?? []) { if (prev.get(m.id) && !m.controlledBy) w.__perBody++; prev.set(m.id, m.controlledBy); } requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+  });
   await hunter.keyboard.down(`Digit${idx + 1}`);
   await sleep(120);
   await hunter.keyboard.up(`Digit${idx + 1}`);
@@ -242,6 +251,11 @@ test('hunt (mannequins): swap changes body, a watched body is frozen and the HUD
   note('after swap', `controls ${h1.controlled} at ${JSON.stringify(h1.pos)} (host ${JSON.stringify(h1.hostPos)}); swap left ${h1.abilities.find((a: { id: string }) => a.id === 'swap')?.left} s`);
   expect(h1.controlled).not.toBe(h0.controlled);
   expect(Math.hypot(h1.pos.x - h1.hostPos.x, h1.pos.z - h1.hostPos.z)).toBeLessThan(0.5); // the view jumped into the new body
+  // nobody left: the survivor is not told the monster player did (review: the Mannequins' every swap said so)
+  const told = await es(surv, `({ left: ES.state().stats.hunterLeft, perBody: window.__perBody, toasts: [...document.querySelectorAll('.es-toast')].map((e) => e.innerText) })`);
+  note('survivor after the swap', `'monster player left' toasts ${told.left} (${JSON.stringify(told.toasts)}); planted per-body rule: ${told.perBody} body(ies) lost their driver`);
+  expect(told.left).toBe(0);
+  expect(told.perBody, 'planted: a per-body rule would have told them').toBeGreaterThan(0);
 
   // the survivor stands in front of the controlled body and looks at it
   const body = h1.hostPos as { x: number; z: number };
@@ -458,6 +472,40 @@ test('hunt: held during arrival; E opens a door and a hide spot', async ({ conte
   }
   expect(caught, 'E at the occupied hide spot did not catch the survivor').toBe(true);
 
+  const errors = logs.flatMap((l) => l.errors);
+  note('console errors', String(errors.length));
+  for (const e of errors) console.log('  ' + e);
+  expect(errors).toEqual([]);
+});
+
+// Wave 4 (playtest: when the monster player left mid-round, survivors got no message; the body stood still, then the
+// computer silently took over). A joiner plays the Clerk (hunter=p2); its page closes mid-round; the host survivor is
+// told (client.toast.hunter_left) once the body loses its driver.
+test('hunt: the monster player leaves mid-round and the survivors are told', async ({ context }, info) => {
+  test.setTimeout(300_000);
+  const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[hunt-left] ${type}: ${description}`); };
+  const host = await context.newPage();
+  const logs = [collect(host, 'host ')];
+  await host.goto(`/?${Q}&autostart=host&players=2&name=Host&mode=hunt&hunter=p2&monster=clerk`);
+  await host.waitForFunction(() => !!(window as unknown as { __ES?: { joinCode(): string | null } }).__ES?.joinCode(), null, { timeout: 30_000 });
+  const code = await es<string>(host, 'ES.joinCode()');
+  const hunterPage = await context.newPage();
+  await hunterPage.goto(`/?${Q}&autostart=join&code=${code}&name=Babis`);
+  await waitReady(host);
+  await waitReady(hunterPage);
+  await sleep(1500);
+  const driver0 = await es(host, `window.__app.game.currentRound.latest?.monsters.map((m) => m.controlledBy) ?? []`);
+  note('before', `bodies driven by ${JSON.stringify(driver0)}; host toasts ${await es(host, 'ES.state().stats.hunterLeft')}`);
+  expect(driver0).toContain('p2');
+  const t0 = Date.now();
+  await hunterPage.close();
+  const told = await host.waitForFunction(() => (window as unknown as { __ES: { state(): { stats: { hunterLeft: number } } } }).__ES.state()?.stats.hunterLeft > 0, null, { timeout: 40_000, polling: 100 }).then(() => true, () => false);
+  const text = await host.locator('.es-toasts').first().innerText().catch(() => '');
+  await host.screenshot({ path: info.outputPath('hunter-left.png') });
+  const driver1 = await es(host, `window.__app.game.currentRound.latest?.monsters.map((m) => m.controlledBy) ?? []`);
+  note('after the close', `told ${told} after ${((Date.now() - t0) / 1000).toFixed(1)} s; bodies driven by ${JSON.stringify(driver1)}; toast "${text.replace(/\s+/g, ' ')}"`);
+  expect(told).toBe(true);
+  expect(text).toContain('Babis');
   const errors = logs.flatMap((l) => l.errors);
   note('console errors', String(errors.length));
   for (const e of errors) console.log('  ' + e);

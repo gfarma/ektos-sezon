@@ -5,11 +5,13 @@
 import type { Rng } from '../../core/rng';
 import type { EntityId, MonsterAIState, MonsterKind, MonsterPose, MonsterSnap, PlayerId, Vec3 } from '../types';
 import type { DoorRuntime, HideRuntime } from '../state';
-import { AI, RULES, TUNING, hunterBehaviour, monsterConfig, type HunterBehaviour, type MonsterConfig, type Range } from '../params';
+import { AI, DIRECTOR, RULES, TUNING, encounterConfig, hunterBehaviour, monsterConfig, type EncounterConfig, type HunterBehaviour, type MonsterConfig, type Range } from '../params';
 import {
   DEG, angleBetween, clamp, copy, dist2, forward, norm, pointSegDist2D, segmentsCross2D, sub, turnToward, withY, wrap, yawTo,
 } from '../geom';
 import { NoticeMeter, sightCheck, type SightResult } from './senses';
+import { camViewAny } from '../camview';
+import { bodyPoints, eyeSees, inAnySight, isObserved, observeRules, observedHow, type ObserveRules } from './observe';
 import type { AIWorld, HeardNoise, MonsterBrain, MonsterDebug, SurvivorView } from './world';
 
 export interface BrainInit { id: EntityId; kind: MonsterKind; pos: Vec3; yaw: number; rng: Rng }
@@ -17,7 +19,9 @@ export interface BrainInit { id: EntityId; kind: MonsterKind; pos: Vec3; yaw: nu
 type Motion = 'move' | 'still' | 'burst';
 type MoveResult = 'moving' | 'arrived' | 'blocked' | 'nopath' | 'door';
 
-interface SearchPlan { center: Vec3; spots: Array<{ id: EntityId; sure: boolean }>; idx: number; lookT: number; arrived: boolean; opening: boolean | null }
+/** sure: it saw someone go in (opened for sure); breaths: breathing heard from it (opened with ai.breathOpenChance, for
+ *  sure after a second breath). */
+interface SearchPlan { center: Vec3; spots: Array<{ id: EntityId; sure: boolean; breaths?: number }>; idx: number; lookT: number; arrived: boolean; opening: boolean | null }
 
 export class HunterBrain implements MonsterBrain {
   readonly id: EntityId;
@@ -25,6 +29,8 @@ export class HunterBrain implements MonsterBrain {
   readonly brainName: string = 'hunter';
   readonly cfg: MonsterConfig;
   readonly beh: HunterBehaviour;
+  /** director.json encounter (+ byMonster.<kind>): the spotted moment, the approach, the chase, the catch rule. */
+  enc: EncounterConfig;
   protected rng: Rng;
 
   pos: Vec3;
@@ -40,6 +46,8 @@ export class HunterBrain implements MonsterBrain {
   protected notice = new NoticeMeter();
   protected sights: Record<PlayerId, SightResult> = {};
   protected lastKnown: Record<PlayerId, { pos: Vec3; t: number }> = {};
+  /** When each survivor was last SEEN (hearing refreshes lastKnown's place, not this): a chase is lost on sight. */
+  protected lastSeen: Record<PlayerId, number> = {};
   protected heardLog: Array<{ t: number; kind: string; src: string; loudness: number; route: string }> = [];
 
   // navigation
@@ -81,7 +89,30 @@ export class HunterBrain implements MonsterBrain {
   protected invWait: number | null = null;
   protected invLoud = 0;
   protected stalkDur = 0;
-  protected stalkRetreat: Vec3 | null = null;
+  /** DECISIONS 17: when this body last warned each survivor (scare 'spotted'), and when it last hunted them. */
+  protected warned: Record<PlayerId, number> = {};
+  /** Ticks (sim times) this body was on each survivor's screen within the last encounter.seenWindowS. */
+  protected onScreenT: Record<PlayerId, number[]> = {};
+  protected engagedAt: Record<PlayerId, number> = {};
+  /** The spotted moment's hold left (s); after it: the approach, or the chase at once (a re-found target, relentless). */
+  protected spotT = 0;
+  protected skipApproach = false;
+  protected stalkUnseenT = 0;
+  protected hushed = false;
+  /** Seconds into the current chase; the lunge's wind-up left. */
+  protected chaseT = 0;
+  protected windupT = 0;
+  /** lens reaction (encounter.lens): who films it, how long since the filming stopped, the last vanish. */
+  protected lensBy: PlayerId | null = null;
+  protected lensOffT = 0;
+  protected lensAt = -Infinity;
+  protected lensVanishes = 0;
+  protected slowHead = false;
+  /** A staged sighting (director.json peaks.sighting): it stands still facing the victim until lit, filmed, approached
+   *  or timed out, then vanishes. */
+  protected staged: { victim: PlayerId; until: number; revealAt: number | null; revealBy: string; how: string | null; endAt: number | null; lit: boolean } | null = null;
+  protected stagings = 0;
+  protected calls = 0;
   protected search: SearchPlan | null = null;
   protected returnPlan: { pid: PlayerId; at: number } | null = null;
   protected dragDecision: Record<PlayerId, boolean> = {};
@@ -100,6 +131,7 @@ export class HunterBrain implements MonsterBrain {
     this.kind = init.kind;
     this.cfg = monsterConfig(init.kind);
     this.beh = this.behaviour(init.kind);
+    this.enc = encounterConfig(init.kind);
     this.rng = init.rng;
     this.pos = copy(init.pos);
     this.yaw = init.yaw;
@@ -116,7 +148,8 @@ export class HunterBrain implements MonsterBrain {
     return this.cfg.senses.hearing * this.aggression(w);
   }
 
-  start(_w: AIWorld): void { /* nothing to choose at round start */ }
+  /** Round start: the encounter numbers for this round (solo or a group: director.json encounter.coop). */
+  start(w: AIWorld): void { this.enc = encounterConfig(this.kind, !w.solo); }
   frozen(): boolean { return false; }
   halt(): void {
     this.halted = true;
@@ -154,11 +187,14 @@ export class HunterBrain implements MonsterBrain {
     if (this.ai === 'dormant') this.enterPatrol(w);
 
     const survivors = w.survivors();
+    if (this.staged) { this.doStaged(w, dt, survivors); this.updateHead(dt); this.pose = 'still'; return; }
     this.sense(w, dt, survivors, heard);
 
     if (w.relentless && this.ai !== 'catch' && this.ai !== 'drag') this.relentlessTarget(w, survivors);
 
     if (this.ai !== 'catch' && this.ai !== 'drag') this.reactToSenses(w, survivors, heard);
+    this.slowHead = false;
+    if (this.lensHold(w, dt, survivors)) { this.updateHead(dt); this.updatePose(); return; }
 
     switch (this.ai) {
       case 'patrol': this.doPatrol(w, dt, survivors); break;
@@ -171,9 +207,52 @@ export class HunterBrain implements MonsterBrain {
       default: break;
     }
 
+    this.trackScreens(w, survivors);
+    if (this.ai === 'stalk' || this.ai === 'chase') this.noteWitnesses(w, survivors);
     if (this.ai !== 'catch' && this.ai !== 'drag') this.checkCatch(w, dt, survivors);
     this.updateHead(dt);
     this.updatePose();
+  }
+
+  /** While it hunts (stalk, chase, search), when was it on each survivor's screen (encounter.screenVFovDeg at
+   *  screenAspect, line of sight from their eye, a hidden eye out of its furniture; the raised camcorder is a screen
+   *  too): the catch rule asks for it (fairCatch). */
+  protected trackScreens(w: AIWorld, survivors: readonly SurvivorView[]): void {
+    const E = this.enc;
+    const hunting = this.ai === 'stalk' || this.ai === 'chase' || this.ai === 'search';
+    let pts: Vec3[] | null = null;
+    for (const s of survivors) {
+      const a = this.onScreenT[s.id] ?? (this.onScreenT[s.id] = []);
+      while (a.length && a[0] < this.t - E.seenWindowS - 1e-9) a.shift();
+      if (!hunting || s.life !== 'alive' || this.warned[s.id] === undefined) continue;
+      pts ??= bodyPoints(this.pos, this.cfg.height);
+      if (observedHow(pts, { ...s, flashlight: false, camcorder: false, yawRate: 0 }, w.collision, this.clientScreen()) === 'eye') a.push(this.t);
+    }
+  }
+
+  /** One survivor's screen as a client draws it (encounter.screenVFovDeg / screenAspect, no margin, no turn lead). */
+  protected clientScreen(): ObserveRules {
+    if (this.clientScreenFor !== this.enc) {
+      this.clientScreenFor = this.enc;
+      this.clientScreenRules = observeRules(Infinity, { vFovDeg: this.enc.screenVFovDeg, aspect: this.enc.screenAspect, marginDeg: 0, turnLeadS: 0, bodyRadiusM: 0, flashlightObserves: false, camcorderObserves: true });
+    }
+    return this.clientScreenRules!;
+  }
+  private clientScreenFor: EncounterConfig | null = null;
+  private clientScreenRules: ObserveRules | null = null;
+
+  /** Seconds this body was on the survivor's screen within the last seenWindowS. */
+  protected seenRecentlyS(pid: PlayerId): number { return (this.onScreenT[pid]?.length ?? 0) * TICK_S; }
+
+  /** Survivors who have this body on screen while it stalks or chases someone have seen it coming: they count as warned
+   *  (no sting; the catch rule then applies to them too). Unwarned survivors are never caught. */
+  protected noteWitnesses(w: AIWorld, survivors: readonly SurvivorView[]): void {
+    let pts: Vec3[] | null = null;
+    for (const s of survivors) {
+      if (s.life !== 'alive' || s.id === this.targetId || this.warned[s.id] !== undefined) continue;
+      pts ??= bodyPoints(this.pos, this.cfg.height);
+      if (observedHow(pts, { ...s, flashlight: false, camcorder: false }, w.collision, this.screenRules()) === 'eye') this.warned[s.id] = this.t;
+    }
   }
 
   onHideEnter(w: AIWorld, pid: PlayerId, hideId: EntityId): void {
@@ -185,8 +264,12 @@ export class HunterBrain implements MonsterBrain {
   forget(pid: PlayerId): void {
     this.notice.forget(pid);
     delete this.lastKnown[pid];
+    delete this.lastSeen[pid];
     delete this.sights[pid];
     if (this.targetId === pid && this.ai !== 'catch') { this.targetId = null; }
+    delete this.warned[pid];
+    delete this.onScreenT[pid];
+    delete this.engagedAt[pid];
     for (const k of Object.keys(this.sawEnter)) if (this.sawEnter[k] === pid) delete this.sawEnter[k];
   }
 
@@ -249,7 +332,8 @@ export class HunterBrain implements MonsterBrain {
         lingerT: this.lingerT, invPos: this.invPos, invKind: this.invKind, invWait: this.invWait, stalkDur: this.stalkDur,
         search: this.search ? { center: this.search.center, spots: this.search.spots, idx: this.search.idx } : null,
         returnPlan: this.returnPlan, sawEnter: { ...this.sawEnter }, doorWait: this.doorWait, relentless: this.relentless,
-        lungeCd: this.lungeCd, catchCd: this.catchCd,
+        lungeCd: this.lungeCd, catchCd: this.catchCd, warned: { ...this.warned }, spotT: this.spotT, chaseT: this.chaseT, windupT: this.windupT,
+        lensBy: this.lensBy, lensVanishes: this.lensVanishes, staged: this.staged, stagings: this.stagings, calls: this.calls,
       },
     };
   }
@@ -261,11 +345,15 @@ export class HunterBrain implements MonsterBrain {
     const look = this.yaw + this.headYaw;
     const agg = this.aggression(w);
     for (const s of survivors) {
-      const sr = sightCheck(eye, look, this.cfg.senses, s, w.collision);
+      let sr = sightCheck(eye, look, this.cfg.senses, s, w.collision);
+      // encounter.sightCapM: farther than this a survivor is seen only with its lit flashlight on the body (filming it
+      // from afar does not aggro it)
+      const cap = this.enc.sightCapM;
+      if (cap !== undefined && sr.visible && sr.dist > cap && !this.litBy(w, s)) sr = { ...sr, visible: false, peripheral: false };
       this.sights[s.id] = sr;
       if (s.life !== 'alive') { this.notice.set(s.id, 0); continue; }
       this.notice.update(s.id, sr, dt, this.cfg.senses, agg);
-      if (sr.visible) this.lastKnown[s.id] = { pos: copy(s.pos), t: this.t };
+      if (sr.visible) { this.lastKnown[s.id] = { pos: copy(s.pos), t: this.t }; this.lastSeen[s.id] = this.t; }
     }
     for (const h of heard) {
       this.heardLog.push({ t: this.t, kind: h.noise.kind, src: h.noise.src, loudness: round3(h.hear.loudness), route: h.hear.route });
@@ -290,10 +378,10 @@ export class HunterBrain implements MonsterBrain {
       if (n > bestN) { bestN = n; best = s; }
     }
     if (best && bestN >= sn.chaseThreshold) {
-      if (this.ai !== 'chase' || this.targetId !== best.id) {
-        if (this.ai === 'chase' && this.targetId && this.notice.get(this.targetId) >= sn.chaseThreshold) return; // keep the current chase
-        this.enterChase(best.id);
-      }
+      if ((this.ai === 'chase' || this.ai === 'stalk') && this.targetId === best.id) return; // a stalk runs its course: it ends in the chase
+      if (this.ai === 'chase' && this.targetId && this.notice.get(this.targetId) >= sn.chaseThreshold) return; // keep the current chase
+      if (this.ai === 'stalk' && this.targetId && this.notice.get(this.targetId) >= sn.stalkThreshold) return; // keep the current stalk
+      this.enterStalk(w, best.id);
       return;
     }
     if (best && bestN >= sn.stalkThreshold && (this.ai === 'patrol' || this.ai === 'investigate' || this.ai === 'search')) {
@@ -311,7 +399,7 @@ export class HunterBrain implements MonsterBrain {
   }
 
   /** Closing: full knowledge of every survivor, relentless chase of the nearest (hidden ones included). */
-  protected relentlessTarget(_w: AIWorld, survivors: readonly SurvivorView[]): void {
+  protected relentlessTarget(w: AIWorld, survivors: readonly SurvivorView[]): void {
     let best: SurvivorView | null = null, bd = Infinity;
     for (const s of survivors) {
       if (s.life !== 'alive') continue;
@@ -322,7 +410,10 @@ export class HunterBrain implements MonsterBrain {
     for (const s of survivors) if (s.life === 'alive') this.lastKnown[s.id] = { pos: copy(s.pos), t: this.t };
     if (best.hiddenIn) this.sawEnter[best.hiddenIn] = best.id;
     this.relentless = true;
-    if (this.ai !== 'chase' || this.targetId !== best.id) this.enterChase(best.id);
+    // relentless (closing, the finale's last part): the spotted moment (a short hold, a warning if none is fresh), then
+    // the chase at once
+    if ((this.ai === 'chase' || this.ai === 'stalk') && this.targetId === best.id) return;
+    this.enterStalk(w, best.id, { charge: true });
   }
 
   // ───────────────────────────── states ─────────────────────────────
@@ -355,17 +446,41 @@ export class HunterBrain implements MonsterBrain {
     this.repathT = 0;
   }
 
-  protected enterStalk(w: AIWorld, pid: PlayerId): void {
+  /**
+   * The BEGINNING of an encounter (DECISIONS 17, director.json encounter): the body stops and turns to the survivor,
+   * holds spotHoldS, and the survivor is warned (scare 'spotted' to them: the sting). A survivor this body hunted within
+   * rewarnAfterS (it lost them and found them again) is warned again too (params.again 1: every encounter, a second one
+   * included, has its beginning), but holds only reSpotHoldS and then chases. charge: the chase right after the hold
+   * (relentless, the Guest's revealed face).
+   */
+  protected enterStalk(w: AIWorld, pid: PlayerId, o: { charge?: boolean } = {}): void {
+    const E = this.enc;
+    const last = this.engagedAt[pid];
+    const again = last !== undefined && this.t - last <= E.rewarnAfterS && this.warned[pid] !== undefined;
     this.setState('stalk');
     this.targetId = pid;
-    this.stalkDur = this.rand(this.beh.stalkS) / this.aggression(w);
-    this.stalkRetreat = null;
+    this.motion = 'move';
+    this.hushed = false;
+    this.stalkUnseenT = 0;
+    this.skipApproach = again || !!o.charge || w.relentless;
+    this.spotT = again ? E.reSpotHoldS : this.rand(E.spotHoldS);
+    this.stalkDur = this.rand(E.stalkS);
+    this.engagedAt[pid] = this.t;
+    this.headLagT = this.beh.headLag; // the head snaps to them at once
+    // the warning restarts the catch rule's clock (front only for catchWarnS; seen it, or ignoredWarnS); one given
+    // within catchWarnS still stands (a closing body switching between survivors does not repeat the sting)
+    if (again && this.t - this.warned[pid] < E.catchWarnS) return;
+    this.warned[pid] = this.t;
+    w.cue({ kind: SPOTTED, id: this.id, pos: copy(this.pos), params: again ? { by: this.id, target: pid, again: 1 } : { by: this.id, target: pid } }, pid);
   }
 
   protected enterChase(pid: PlayerId): void {
     this.setState('chase');
     this.targetId = pid;
     this.motion = 'move';
+    this.chaseT = 0;
+    this.windupT = 0;
+    this.engagedAt[pid] = this.t;
   }
 
   protected enterSearch(w: AIWorld, center: Vec3): void {
@@ -430,48 +545,76 @@ export class HunterBrain implements MonsterBrain {
     }
   }
 
+  /**
+   * The MIDDLE of an encounter: after the spotted hold, the body walks toward the target in plain view for stalkS
+   * (stopping at approachStopM, and while the target's flashlight is on it), the target hears the hush hushLeadS
+   * before the charge, then the chase. Out of its sight for stalkLoseS: it goes to where it saw them last and searches.
+   */
   protected doStalk(w: AIWorld, dt: number, survivors: readonly SurvivorView[]): void {
     const T = survivors.find((s) => s.id === this.targetId);
     if (!T || T.life !== 'alive') { this.enterPatrol(w); return; }
     const L = this.lastKnown[T.id];
+    const E = this.enc;
+    this.engagedAt[T.id] = this.t;
     if (T.hiddenIn) {
       if (this.sawEnter[T.hiddenIn] === T.id) { this.enterChase(T.id); return; }
       this.enterSearch(w, L?.pos ?? T.pos); return;
     }
+    if (this.spotT > 0) {
+      this.spotT -= dt;
+      this.faceStill(T.pos, dt);
+      if (this.spotT > 0) return;
+      if (this.skipApproach) { this.enterChase(T.id); return; }
+      this.stateT = 0; // the approach starts now
+      return;
+    }
+    if (!this.hushed && this.stateT >= this.stalkDur - E.hushLeadS) {
+      this.hushed = true;
+      w.cue({ kind: HUSH, params: { seconds: E.hushS, cue: 'charge', by: this.id } }, T.id);
+    }
+    const vis = this.sights[T.id]?.visible ?? false;
+    this.stalkUnseenT = vis ? 0 : this.stalkUnseenT + dt;
     if (this.stateT >= this.stalkDur) {
-      if (this.notice.get(T.id) >= this.cfg.senses.stalkThreshold || (L && this.t - L.t <= AI.stalkFreshS)) this.enterChase(T.id);
+      if (vis || (L && this.t - L.t <= AI.stalkFreshS)) this.enterChase(T.id);
       else this.enterSearch(w, L?.pos ?? T.pos);
       return;
     }
-    const vis = this.sights[T.id]?.visible ?? false;
+    if (this.stalkUnseenT >= E.stalkLoseS) { this.enterSearch(w, L?.pos ?? T.pos); return; }
     const d = dist2(this.pos, T.pos);
-    const [dMin, dMax] = this.beh.stalkDistM;
-    const lookedAt = vis && angleBetween(forward(T.yaw, T.pitch), sub(this.eye, T.eye)) <= AI.stalkLookAtDeg * DEG;
-    const speed = this.cfg.speed.stalk * this.aggression(w);
-    if (lookedAt && d > dMin * AI.stalkRetreatMinFrac) {
-      // Caught being looked at: step out of sight quickly (or freeze and stare when there is no cover).
-      if (!this.stalkRetreat) this.stalkRetreat = this.findCover(w, T);
-      if (this.stalkRetreat) {
-        this.motion = 'burst'; this.motionT = Math.max(this.motionT, AI.twitchS);
-        this.moveTo(w, this.stalkRetreat, speed * AI.burstSpeedMult, dt, false);
-      } else this.faceStill(T.pos, dt);
-      return;
+    if (vis && (d <= E.approachStopM || (E.litHoldsStill && this.litBy(w, T)))) { this.faceStill(T.pos, dt); return; }
+    const r = this.moveTo(w, vis || !L ? T.pos : L.pos, this.cfg.speed.investigate * E.approachSpeedMult, dt, false);
+    if (r === 'arrived' && !vis) { this.lookingAround = true; this.lookAround(dt); }
+  }
+
+  /** Is the survivor's lit flashlight on this body (the beam + ai.beamMarginDeg, within its reach, line of sight from
+   *  their eye to its chest or head: a beam on the wall it stands behind lights nothing)? */
+  protected litBy(w: AIWorld, s: SurvivorView): boolean {
+    if (!s.flashlight) return false;
+    const chest = withY(this.pos, this.pos.y + this.cfg.height * 0.6);
+    const to = sub(chest, s.eye);
+    if (Math.hypot(to.x, to.y, to.z) > s.flashRangeM) return false;
+    if (angleBetween(forward(s.yaw, s.pitch), to) > (TUNING.equipment.flashlight.angleDeg + AI.beamMarginDeg) * DEG) return false;
+    return w.collision.lineOfSight(s.eye, chest) || w.collision.lineOfSight(s.eye, withY(this.pos, this.pos.y + this.cfg.height * 0.9));
+  }
+
+  /** Does a working light's pool reach a body standing at p (its chest within the light's range x ai.litRangeFrac, line
+   *  of sight from the light)? The same rule as a survivor's 'lit'. */
+  protected litSpot(w: AIWorld, p: Vec3): boolean {
+    const c = withY(p, p.y + this.cfg.height * 0.6);
+    for (const l of w.lights()) {
+      if (!l.working || (l.mode !== 'on' && l.mode !== 'flicker')) continue;
+      if (Math.hypot(l.def.pos.x - c.x, l.def.pos.y - c.y, l.def.pos.z - c.z) > l.def.range * AI.litRangeFrac) continue;
+      if (w.collision.lineOfSight(l.def.pos, c)) return true;
     }
-    this.stalkRetreat = null;
-    if (!vis) {
-      // Follow out of sight to the last known position, then peek.
-      const r = L ? this.moveTo(w, L.pos, speed, dt, true) : 'arrived';
-      if (r === 'arrived') { this.lookingAround = true; this.lookAround(dt); }
-      return;
-    }
-    if (d > dMax) this.moveTo(w, T.pos, speed, dt, true);
-    else this.faceStill(T.pos, dt);
+    return false;
   }
 
   protected doChase(w: AIWorld, dt: number, survivors: readonly SurvivorView[]): void {
     const T = survivors.find((s) => s.id === this.targetId);
     if (!T || T.life !== 'alive') { this.relentless = false; this.enterPatrol(w); return; }
-    const speedBase = this.cfg.speed.chase * (w.closing ? this.beh.closingSpeedMult : 1);
+    this.chaseT += dt;
+    this.engagedAt[T.id] = this.t;
+    const speedBase = this.cfg.speed.chase * (this.relentless ? 1 : this.enc.chaseSpeedMult) * (w.closing ? this.beh.closingSpeedMult : 1);
     if (T.hiddenIn) {
       const spot = w.hideSpots().find((h) => h.def.id === T.hiddenIn);
       if (spot && this.sawEnter[spot.def.id] === T.id) {
@@ -492,9 +635,17 @@ export class HunterBrain implements MonsterBrain {
     }
     const vis = this.sights[T.id]?.visible ?? false;
     const L = this.lastKnown[T.id] ?? { pos: copy(T.pos), t: this.t };
-    const lose = this.beh.chaseLoseS * this.aggression(w);
-    if (!this.relentless && !vis && this.t - L.t > lose) { this.enterSearch(w, L.pos); return; }
+    // out of its sight for loseTrackS: lost; it searches where it last saw or heard them (the hearing keeps that place
+    // fresh, and a noise afterwards brings it back: running stays a risk)
+    if (!this.relentless && !vis && this.t - (this.lastSeen[T.id] ?? L.t) > this.enc.loseTrackS) { this.enterSearch(w, L.pos); return; }
     let speed = speedBase;
+    if (this.windupT > 0) {
+      // the wind-up before the lunge: it stands, leaning in (pose 'lunge'), then the burst
+      this.windupT -= dt;
+      this.faceStill(T.pos, dt);
+      if (this.windupT <= 0) { this.windupT = 0; this.lungeT = AI.lungeS; }
+      return;
+    }
     if (this.lungeT > 0) {
       this.lungeT -= dt;
       speed = this.cfg.speed.lunge * (w.closing ? this.beh.closingSpeedMult : 1);
@@ -502,9 +653,11 @@ export class HunterBrain implements MonsterBrain {
       return;
     }
     const d = dist2(this.pos, T.pos);
-    if (vis && d <= this.beh.lungeRangeM && this.lungeCd <= 0 && this.cfg.speed.lunge > 0) {
-      this.lungeT = AI.lungeS;
+    if (vis && d <= this.beh.lungeRangeM && this.lungeCd <= 0 && this.cfg.speed.lunge > 0 && this.chaseT >= this.enc.lungeMinChaseS) {
+      this.windupT = this.enc.windupS;
       this.lungeCd = this.beh.lungeCooldownS;
+      this.faceStill(T.pos, dt);
+      return;
     }
     const r = this.moveTo(w, vis || this.relentless ? T.pos : L.pos, speed, dt, false);
     if (r === 'arrived' && !vis && !this.relentless) this.enterSearch(w, L.pos);
@@ -545,8 +698,9 @@ export class HunterBrain implements MonsterBrain {
     S.lookT += dt;
     if (S.lookT < AI.searchLookS) return;
     if (S.opening === null) {
-      const sure = entry.sure || this.sawEnter[spot.def.id] !== undefined;
-      S.opening = sure || this.rng.chance(this.openChance(w, spot.def.kind));
+      const sure = entry.sure || this.sawEnter[spot.def.id] !== undefined || (entry.breaths ?? 0) >= 2;
+      const chance = Math.max(this.openChance(w, spot.def.kind), (entry.breaths ?? 0) > 0 ? clamp(AI.breathOpenChance * this.openMult(w), 0, 1) : 0);
+      S.opening = sure || this.rng.chance(chance);
     }
     // Opening takes searchOpenS (the hand on the wardrobe door): the decision is made, the reveal comes after.
     if (S.opening && S.lookT < AI.searchLookS + AI.searchOpenS) return;
@@ -579,6 +733,8 @@ export class HunterBrain implements MonsterBrain {
 
   protected checkCatch(w: AIWorld, dt: number, survivors: readonly SurvivorView[]): void {
     if (this.catchCd > 0) return;
+    // DECISIONS 17: only a chase catches (never the spotted moment, the approach, a patrol walking into someone)
+    if (this.ai !== 'chase' || this.windupT > 0) { this.catchLook = {}; return; }
     const fwd = forward(this.yaw);
     for (const s of survivors) {
       if (s.life !== 'alive' || s.hiddenIn || s.graceT > 0) { this.catchLook[s.id] = 0; continue; }
@@ -588,11 +744,26 @@ export class HunterBrain implements MonsterBrain {
       const contact = d <= this.cfg.radius + TUNING.player.radius;
       const front = contact || angleBetween({ x: fwd.x, y: 0, z: fwd.z }, { x: s.pos.x - this.pos.x, y: 0, z: s.pos.z - this.pos.z }) <= AI.catchFrontDeg * DEG;
       const seen = sr?.visible || (contact && w.collision.lineOfSight(this.eye, s.chest));
-      if (d <= TUNING.catch.rangeM && seen && front) {
+      if (d <= TUNING.catch.rangeM && seen && front && this.fairCatch(s)) {
         this.catchLook[s.id] = (this.catchLook[s.id] ?? 0) + dt;
         if (this.catchLook[s.id] >= TUNING.catch.solidLookS) { this.doCatchPlayer(w, s.id); return; }
       } else this.catchLook[s.id] = 0;
     }
+  }
+
+  /** The catch rule of DECISIONS 17: this body warned the victim; within catchWarnS of the warning it comes at them
+   *  only through the front catchFrontDeg (half-angle) of their view; and they saw it coming: it was on their screen for
+   *  seenS of the last seenWindowS, or the warning is ignoredWarnS old (they had every chance to look). */
+  protected fairCatch(s: SurvivorView): boolean {
+    const E = this.enc;
+    const w0 = this.warned[s.id];
+    if (w0 === undefined) return false;
+    const age = this.t - w0;
+    if (age < E.catchWarnS) {
+      const f = forward(s.yaw);
+      if (angleBetween({ x: f.x, y: 0, z: f.z }, { x: this.pos.x - s.pos.x, y: 0, z: this.pos.z - s.pos.z }) > E.catchFrontDeg * DEG) return false;
+    }
+    return this.seenRecentlyS(s.id) >= E.seenS - 1e-9 || age >= E.ignoredWarnS;
   }
 
   protected doCatchPlayer(w: AIWorld, pid: PlayerId): void {
@@ -642,7 +813,14 @@ export class HunterBrain implements MonsterBrain {
     let max = 0;
     for (const k of Object.keys(use)) max = Math.max(max, use[k]);
     const norm01 = max > 0 ? (use[kind] ?? 0) / max : 0;
-    return clamp(base * (1 + this.beh.memoryWeight * norm01) * this.aggression(w), 0, 1);
+    return clamp(base * (1 + this.beh.memoryWeight * norm01) * this.aggression(w) * this.openMult(w), 0, 1);
+  }
+
+  /** ai.openMult: the chance to open a hiding place it was not sure of (and after one breath), solo or in a group (a
+   *  hiding place is the solo player's one counterplay; a group revives its caught). */
+  protected openMult(w: AIWorld): number {
+    const m = (AI as { openMult?: { solo: number; coop: number } }).openMult;
+    return m ? (w.solo ? m.solo : m.coop) : 1;
   }
 
   protected chooseSpots(w: AIWorld, center: Vec3): Array<{ id: EntityId; sure: boolean }> {
@@ -679,7 +857,8 @@ export class HunterBrain implements MonsterBrain {
     return ordered;
   }
 
-  /** Breathing heard while searching: the hide spot nearest to the sound is checked next, for sure. */
+  /** Breathing heard while searching: the hide spot nearest to the sound is checked next; it is opened with
+   *  ai.breathOpenChance, for sure once a second breath comes from it (one held breath can still save the hider). */
   protected searchBreath(w: AIWorld, pos: Vec3): void {
     const S = this.search;
     if (!S) return;
@@ -691,11 +870,183 @@ export class HunterBrain implements MonsterBrain {
     if (!best) return;
     const at = Math.max(0, S.idx);
     const existing = S.spots.findIndex((s) => s.id === best!.def.id);
+    const prev = existing >= 0 ? S.spots[existing] : null;
+    const breaths = (prev?.breaths ?? 0) + 1;
+    if (existing === at && S.arrived) { S.spots[existing] = { ...S.spots[existing], breaths }; if (breaths >= 2) S.opening = true; return; }
     if (existing >= at) S.spots.splice(existing, 1);
-    S.spots.splice(at, 0, { id: best.def.id, sure: true });
+    S.spots.splice(at, 0, { id: best.def.id, sure: prev?.sure ?? false, breaths });
     if (S.idx < 0) S.idx = 0;
     S.arrived = false;
     S.opening = null;
+  }
+
+  // ───────────────────────────── the director's peaks ─────────────────────────────
+
+  /** A peak's call: a body that hunts nobody goes to a walkable point within peaks.callNearM of pos (investigate). */
+  call(w: AIWorld, pos: Vec3): boolean {
+    if (this.halted || this.staged || w.relentless || (this.ai !== 'patrol' && this.ai !== 'investigate')) return false;
+    const [lo, hi] = DIRECTOR.peaks.callNearM as Range;
+    const q = w.nav.randomPoint(this.rng, (c) => { const d = dist2(c, pos); return d >= lo && d <= hi; });
+    const d = dist2(q, pos);
+    if (d < lo || d > hi) return false;
+    this.enterInvestigate(w, q, 'call', 1);
+    this.calls++;
+    return true;
+  }
+
+  /** The screen rules for 'is the body on someone's screen' (the statue's widest view, eyes only). */
+  protected screenRules(): ObserveRules { return (this.wideScreen ??= observeRules(Infinity, { bodyRadiusM: this.cfg.radius, flashlightObserves: false, camcorderObserves: true })); }
+  private wideScreen: ObserveRules | null = null;
+
+  /**
+   * A peak's staged sighting: from where nobody sees it, the body turns up minM..maxM from the victim, in the victim's
+   * line of sight but off every survivor's screen when placed, standing still and facing them. Of tries candidate
+   * places it takes the best: one a working light's pool shows (litWeight: seen without the flashlight), just off the
+   * victim's screen edge (edgeDeg off their facing: a small turn shows it), a little random.
+   */
+  stage(w: AIWorld, victim: PlayerId): boolean {
+    if (this.halted || this.staged || w.relentless || (this.ai !== 'patrol' && this.ai !== 'investigate')) return false;
+    const survivors = w.survivors();
+    const v = survivors.find((s) => s.id === victim && s.life === 'alive' && !s.hiddenIn);
+    if (!v) return false;
+    const S = DIRECTOR.peaks.sighting;
+    const R = this.screenRules();
+    const h = this.cfg.height;
+    if (isObserved(bodyPoints(this.pos, h), survivors, w.collision, R)) return false; // it must leave unseen
+    const fv = forward(v.yaw);
+    let best: { p: Vec3; score: number; lit: boolean } | null = null;
+    for (let k = 0; k < S.tries; k++) {
+      const p = w.nav.randomPoint(this.rng, (c) => { const d = dist2(c, v.pos); return d >= S.minM && d <= S.maxM; });
+      const d = dist2(p, v.pos);
+      if (d < S.minM || d > S.maxM) continue;
+      const pts = bodyPoints(p, h);
+      if (!eyeSees(v, pts[0], w.collision) || !eyeSees(v, pts[1], w.collision)) continue;
+      if (isObserved(pts, survivors, w.collision, R)) continue;
+      const lit = this.litSpot(w, p);
+      const off = angleBetween({ x: fv.x, y: 0, z: fv.z }, { x: p.x - v.pos.x, y: 0, z: p.z - v.pos.z }) / DEG;
+      const score = (lit ? S.litWeight : 0) + (off >= S.edgeDeg[0] && off <= S.edgeDeg[1] ? 1 : 0) + this.rng.float(0, 0.5);
+      if (!best || score > best.score) best = { p, score, lit };
+    }
+    if (!best) return false;
+    const p = best.p;
+    this.pos = withY(p, 0);
+    this.yaw = yawTo(p, v.pos);
+    this.headWorld = this.yaw;
+    this.headTarget = this.yaw;
+    this.path = []; this.pathGoal = null; this.goal = null; this.doorWait = null;
+    this.setState('patrol');
+    this.targetId = null;
+    this.staged = { victim, until: this.t + S.maxS, revealAt: null, revealBy: 'lit', how: null, endAt: null, lit: best.lit };
+    this.stagings++;
+    w.cue({ kind: SIGHTING, id: this.id, pos: copy(this.pos), params: { phase: 'start', by: this.id, target: victim, lit: best.lit ? 1 : 0, cue: 'creak' } }, 'all');
+    return true;
+  }
+
+  /** Standing staged, facing the victim. Lit by the victim's flashlight (line of sight) or filmed by anyone, it stays in
+   *  the beam / the frame revealS more (they see it), then vanishes; approached within nearM it vanishes at once; after
+   *  maxS it vanishes. Vanishing: out of everyone's sight, at least vanishM from the victim (vanishM/2 if no such place),
+   *  their flashlight flickering flickerS, and the 'sighting' end cue (params.how: lit | filmed | near | timeout |
+   *  gone). No place out of sight for vanishRetryS: it stays a body (no cue) and patrols on. */
+  protected doStaged(w: AIWorld, dt: number, survivors: readonly SurvivorView[]): void {
+    const st = this.staged!;
+    const S = DIRECTOR.peaks.sighting;
+    const v = survivors.find((s) => s.id === st.victim);
+    this.movedLast = 0; this.speedNow = 0;
+    if (!st.how) {
+      const pts = [withY(this.pos, this.pos.y + this.cfg.height * 0.9), withY(this.pos, this.pos.y + this.cfg.height * 0.6)];
+      const filmed = survivors.some((s) => s.camcorder && (s.life === 'alive' || s.life === 'downed')
+        && camViewAny({ eye: s.eye, yaw: s.yaw, pitch: s.pitch, hide: s.hide }, pts, w.collision).inView);
+      const lit = !!v && v.life === 'alive' && this.litBy(w, v);
+      if ((lit || filmed) && st.revealAt === null) { st.revealAt = this.t + this.rand(S.revealS as Range); st.revealBy = lit ? 'lit' : 'filmed'; }
+      if (!v || v.life !== 'alive' || v.hiddenIn) st.how = 'gone';
+      else if (dist2(v.pos, this.pos) <= S.nearM) st.how = 'near';
+      else if (st.revealAt !== null && this.t >= st.revealAt) st.how = st.revealBy;
+      else if (this.t >= st.until) st.how = 'timeout';
+      if (!st.how) { this.faceStill(v!.pos, dt); return; }
+      st.endAt = this.t;
+    }
+    const from = v ? v.pos : this.pos;
+    let to: Vec3 | null = null;
+    for (let k = 0; k < S.tries && !to; k++) {
+      const minD = k < S.tries / 2 ? S.vanishM : S.vanishM / 2;
+      const p = w.nav.randomPoint(this.rng, (c) => dist2(c, from) >= minD);
+      if (dist2(p, from) < minD) continue;
+      if (inAnySight(bodyPoints(p, this.cfg.height), survivors, w.collision, Infinity)) continue;
+      to = p;
+    }
+    if (!to) {
+      if (v && v.life === 'alive') this.faceStill(v.pos, dt);
+      if (this.t - (st.endAt ?? this.t) < S.vanishRetryS) return;
+      this.staged = null; // nowhere out of sight: it stays a body and patrols on (its senses decide what comes next)
+      this.enterPatrol(w);
+      return;
+    }
+    this.staged = null;
+    this.pos = withY(to, 0);
+    this.path = []; this.pathGoal = null; this.goal = null;
+    if (v) w.flickerFlashlight(v.id, S.flickerS);
+    w.cue({ kind: SIGHTING, id: this.id, pos: copy(this.pos), params: { phase: 'end', by: this.id, target: st.victim, how: st.how } }, 'all');
+    this.enterPatrol(w);
+  }
+
+  // ───────────────────────────── the lens (encounter.lens) ─────────────────────────────
+
+  /**
+   * A body that reacts to the camcorder (encounter.lens: the Lady): while a survivor films it from beyond sightCapM and
+   * it hunts nobody, it stands still and turns its head slowly toward the lens (true = this tick is that); lensVanishS
+   * after the filming stops it vanishes and turns up closer to that filmer, out of every survivor's sight. Returns false
+   * when it is free to go on.
+   */
+  protected lensHold(w: AIWorld, dt: number, survivors: readonly SurvivorView[]): boolean {
+    const lens = this.enc.lens;
+    if (!lens || w.relentless || (this.ai !== 'patrol' && this.ai !== 'investigate' && this.ai !== 'search')) { this.lensBy = null; return false; }
+    const cap = this.enc.sightCapM ?? 0;
+    const pts = [withY(this.pos, this.pos.y + this.cfg.height * 0.9), withY(this.pos, this.pos.y + this.cfg.height * 0.6)];
+    let by: SurvivorView | null = null;
+    for (const s of survivors) {
+      if (!s.camcorder || (s.life !== 'alive' && s.life !== 'downed')) continue;
+      if (dist2(s.pos, this.pos) <= cap) continue;
+      if (camViewAny({ eye: s.eye, yaw: s.yaw, pitch: s.pitch, hide: s.hide }, pts, w.collision).inView) { by = s; break; }
+    }
+    if (by) {
+      this.lensBy = by.id;
+      this.lensOffT = 0;
+      this.movedLast = 0;
+      this.speedNow = 0;
+      this.slowHead = true;
+      this.headTarget = yawTo(this.pos, by.pos);
+      return true;
+    }
+    if (!this.lensBy) return false;
+    this.lensOffT += dt;
+    if (this.lensOffT < lens.lensVanishS) { this.movedLast = 0; this.speedNow = 0; this.slowHead = true; return true; }
+    const filmer = survivors.find((s) => s.id === this.lensBy);
+    this.lensBy = null;
+    if (filmer && this.t - this.lensAt >= lens.everyS) this.vanishCloser(w, filmer, survivors, lens);
+    return false;
+  }
+
+  /** Vanish and turn up closerM closer to the filmer, out of every survivor's sight, never nearer than minDistM. */
+  protected vanishCloser(w: AIWorld, f: SurvivorView, survivors: readonly SurvivorView[], lens: NonNullable<EncounterConfig['lens']>): boolean {
+    const cur = dist2(this.pos, f.pos);
+    // closer by closerM; already near minDistM: somewhere else at about that distance (it never comes nearer than it)
+    const lo = Math.max(lens.minDistM, cur - lens.closerM[1]), hi = Math.max(lo + 1, cur - lens.closerM[0]);
+    for (let k = 0; k < lens.tries; k++) {
+      const p = w.nav.randomPoint(this.rng, (q) => { const d = dist2(q, f.pos); return d >= lo && d <= hi; });
+      const d = dist2(p, f.pos);
+      if (d < lo || d > hi) continue;
+      if (inAnySight(bodyPoints(p, this.cfg.height), survivors, w.collision, Infinity)) continue;
+      this.pos = withY(p, 0);
+      this.yaw = yawTo(p, f.pos);
+      this.headWorld = this.yaw;
+      this.path = [];
+      this.pathGoal = null;
+      this.goal = null;
+      this.lensAt = this.t;
+      this.lensVanishes++;
+      return true;
+    }
+    return false;
   }
 
   // ───────────────────────────── navigation ─────────────────────────────
@@ -739,24 +1090,6 @@ export class HunterBrain implements MonsterBrain {
   protected farPoint(w: AIWorld): Vec3 {
     const from = copy(this.pos);
     return w.nav.randomPoint(this.rng, (p) => dist2(p, from) >= AI.dragAwayMinM);
-  }
-
-  /** A walkable point 2–5 m away that the survivor cannot see (for stalking). */
-  protected findCover(w: AIWorld, T: SurvivorView): Vec3 | null {
-    const [r0, r1] = AI.stalkRetreatM as Range;
-    let best: Vec3 | null = null, bd = Infinity;
-    const n = AI.coverSamples;
-    for (let k = 0; k < n; k++) {
-      const a = (k / n) * Math.PI * 2;
-      for (const r of [r0, (r0 + r1) / 2, r1]) {
-        const p = { x: this.pos.x + Math.cos(a) * r, y: 0, z: this.pos.z + Math.sin(a) * r };
-        if (!w.nav.isWalkable(p)) continue;
-        if (w.collision.lineOfSight(T.eye, withY(p, this.cfg.height * AI.eyeHeightFrac))) continue;
-        const d = dist2(this.pos, p) + dist2(p, T.pos) * AI.coverTargetWeight;
-        if (d < bd) { bd = d; best = p; }
-      }
-    }
-    return best;
   }
 
   protected allowLocked(w: AIWorld): boolean { return w.closing && AI.monsterOpensLockedInClosing; }
@@ -811,7 +1144,10 @@ export class HunterBrain implements MonsterBrain {
     const door = this.closedDoorAhead(w, wp);
     if (door) {
       if (door.locked && !this.allowLocked(w)) { this.path = []; this.repathT = Math.max(this.repathT, 0); this.movedLast = 0; return 'blocked'; }
-      this.doorWait = { id: door.def.id, t: this.beh.doorOpenS };
+      // a door a survivor just shut in its face (a chase or stalk): it holds there longer, trying the handle
+      const shut = (this.ai === 'chase' || this.ai === 'stalk') && door.by !== null && w.survivors().some((q) => q.id === door.by)
+        && this.t - (door.changedAt ?? -Infinity) <= this.enc.doorFreshS;
+      this.doorWait = { id: door.def.id, t: shut ? this.rand(this.enc.doorBlockedS) : this.beh.doorOpenS };
       this.movedLast = 0;
       return 'door';
     }
@@ -889,6 +1225,13 @@ export class HunterBrain implements MonsterBrain {
       this.headTarget = yawTo(this.pos, this.lastKnown[this.targetId].pos);
     } else if (!this.lookingAround && this.ai !== 'search' && this.movedLast > 0) this.headTarget = this.yaw;
     const err = wrap(this.headTarget - this.headWorld);
+    if (this.slowHead && this.enc.lens) {
+      // the lens reaction: the head turns slowly toward the camera, no snap
+      this.headWorld = turnToward(this.headWorld, this.headTarget, this.enc.lens.headDegPerS * DEG * dt);
+      this.headWorld = wrap(this.yaw + this.headYaw);
+      this.headPitch = AI.headPitchIdle;
+      return;
+    }
     if (Math.abs(err) > AI.headSnapDeg * DEG && this.headLagT >= this.beh.headLag) {
       this.headWorld = turnToward(this.headWorld, this.headTarget, AI.headSnapDegPerS * DEG * dt);
       if (Math.abs(wrap(this.headTarget - this.headWorld)) < 1e-3) this.headLagT = 0;
@@ -907,7 +1250,7 @@ export class HunterBrain implements MonsterBrain {
     if (this.ai === 'dormant') p = 'still';
     else if (this.ai === 'catch') p = 'grab';
     else if (this.ai === 'drag') p = 'drag';
-    else if (this.lungeT > 0) p = 'lunge';
+    else if (this.lungeT > 0 || this.windupT > 0) p = 'lunge';
     else if (this.searchPose) p = 'search';
     else if (this.twitchT > 0) p = 'twitch';
     else if (this.movedLast <= 1e-4 || this.motion === 'still') p = 'still';
@@ -919,3 +1262,8 @@ export class HunterBrain implements MonsterBrain {
 }
 
 const round3 = (v: number) => Math.round(v * 1000) / 1000;
+const TICK_S = 1 / TUNING.sim.hz;
+/** Scare kinds the hunter sends (director.json scares.kinds lists them with weight 0: the Sim's, never the director's). */
+export const SPOTTED = 'spotted';
+export const HUSH = 'hush';
+export const SIGHTING = 'sighting';

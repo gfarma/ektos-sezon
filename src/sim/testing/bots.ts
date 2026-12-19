@@ -66,6 +66,9 @@ export abstract class BotBase implements Bot {
   protected doorT = 0;
   protected stuckT = 0;
   protected noPath: { goal: Vec3; t: number } | null = null;
+  /** A re-plan to the same goal keeps the current route unless the new one is shorter by more than this (m): on a ring
+   *  of corridors two routes of equal length otherwise flip every second (0 = always take the new one). */
+  protected pathHysteresisM = 0;
 
   abstract decide(ctx: BotCtx): Action[];
 
@@ -109,7 +112,10 @@ export abstract class BotBase implements Bot {
     // the same unreachable goal is not searched again every tick (a failed search walks the whole grid)
     if (this.noPath && dist2(this.noPath.goal, goal) <= 0.4 && sim.time - this.noPath.t < 1.0) return 'blocked';
     if (!this.pathGoal || dist2(this.pathGoal, goal) > 0.4 || !this.path.length || this.repathT <= 0) {
-      this.path = sim.nav.findPath(p.pos, goal) ?? [];
+      const sameGoal = !!this.pathGoal && dist2(this.pathGoal, goal) <= 0.4 && this.path.length > 0;
+      const next = sim.nav.findPath(p.pos, goal) ?? [];
+      const len = (q: Vec3[]) => { let l = 0, prev = p.pos; for (const w of q) { l += dist2(prev, w); prev = w; } return l; };
+      if (!(sameGoal && this.pathHysteresisM > 0 && next.length && len(next) > len(this.path) - this.pathHysteresisM)) this.path = next;
       this.pathGoal = { ...goal };
       this.repathT = 1.0;
       if (!this.path.length) { this.noPath = { goal: { ...goal }, t: sim.time }; return 'blocked'; }

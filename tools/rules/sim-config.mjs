@@ -23,6 +23,12 @@
 //    has an overlay (base open|opaque, rects of 4 numbers in 0..1, ellipses [cu, cv, ru, rv, (amp, freq, phase)*]),
 //    defaultOverlay is one of them, openTolM >= 0 and overlayFit >= 1 (a new hide prop without view data would
 //    otherwise film through its own furniture or never)
+//  - wave 4: every exit target that is a panel has its label keys obj.panel.<panelKind> and .done; director.json
+//    encounter has every number the hunter brain reads, sane (spotHoldS / stalkS / doorBlockedS ranges, catchFrontDeg in
+//    0..180, seenS <= seenWindowS, a 16:9-or-wider screen), byMonster keys are monster kinds; hunt.json noiseToHunter
+//    has hunterHearingMult >= 1; mimic.solo beats are known beats; the Sim's own scare cues (weight 0) exist in the
+//    catalogue so the clients can map them; peaks.sighting (revealS, edgeDeg ranges, litWeight, vanishRetryS),
+//    peaks.strikesSolo keys are strike kinds, ai.openMult solo / coop numbers
 import { readFileSync } from 'node:fs';
 
 export const name = 'sim config references (brains, director finders/effects, shot finders, objective strings, hunt abilities, floor pools, hidden camcorder view)';
@@ -105,7 +111,40 @@ export function check({ monsters, director, objectives, strings, brainsSrc, dire
     for (const z of s.zones ?? []) { checked++; need.add(`${s.textKey}.${z}`); if (typeof strings[`${s.textKey}.${z}`] !== 'string') v.push(`objectives.el.json: missing '${s.textKey}.${z}' (shot ${k} zone ${z})`); }
     if (!(s.zones ?? []).length) v.push(`objectives.json shot ${k}: zoneVariant without zones`);
   }
+  // wave 4: the panel / card reader / generator label, before and once the exit works
+  for (const e of Object.values(objectives.exits)) { if (e.targetProp) continue; need.add(`obj.panel.${e.panelKind}`); need.add(`obj.panel.${e.panelKind}.done`); }
   for (const key of [...need].sort()) { checked++; if (typeof strings[key] !== 'string') v.push(`objectives.el.json: missing '${key}'`); }
+  // wave 4: the encounter (DECISIONS 17)
+  const enc = director.encounter;
+  if (!enc) v.push('director.json encounter missing');
+  else {
+    const range = (r) => Array.isArray(r) && r.length === 2 && r.every((x) => Number.isFinite(x) && x >= 0) && r[0] <= r[1];
+    for (const f of ['spotHoldS', 'stalkS', 'doorBlockedS']) { checked++; if (!range(enc[f])) v.push(`director.json encounter.${f}: a [min, max] range >= 0`); }
+    for (const f of ['reSpotHoldS', 'rewarnAfterS', 'approachSpeedMult', 'approachStopM', 'stalkLoseS', 'hushLeadS', 'hushS', 'lungeMinChaseS', 'windupS', 'loseTrackS', 'chaseSpeedMult', 'catchWarnS', 'seenS', 'seenWindowS', 'ignoredWarnS', 'screenVFovDeg', 'screenAspect', 'doorFreshS']) {
+      checked++;
+      if (!(Number.isFinite(enc[f]) && enc[f] >= 0)) v.push(`director.json encounter.${f}: a number >= 0, got ${enc[f]}`);
+    }
+    checked++;
+    if (!(enc.catchFrontDeg > 0 && enc.catchFrontDeg <= 180)) v.push(`director.json encounter.catchFrontDeg ${enc.catchFrontDeg}: in (0, 180]`);
+    if (!(enc.seenS <= enc.seenWindowS)) v.push(`director.json encounter.seenS ${enc.seenS} > seenWindowS ${enc.seenWindowS}`);
+    if (!(enc.screenAspect >= MIN_SCREEN_ASPECT - 1e-3)) v.push(`director.json encounter.screenAspect ${enc.screenAspect} < 16:9`);
+    for (const k of Object.keys(enc.byMonster ?? {})) { checked++; if (!kinds.includes(k)) v.push(`director.json encounter.byMonster: unknown monster '${k}'`); }
+  }
+  checked++;
+  const known = ['echo', 'door', 'ping', 'figure'];
+  for (const b of director.mimic?.solo?.beats ?? []) if (!known.includes(b)) v.push(`director.json mimic.solo.beats: unknown beat '${b}' (${known.join('|')})`);
+  for (const k of ['spotted', 'battery_low', 'exit_powered', 'echo_step', 'sighting', 'hush']) { checked++; if (!director.scares.kinds[k]) v.push(`director.json scares.kinds: the Sim's cue '${k}' is not in the catalogue`); }
+  // wave 4 review: the staged sighting's numbers, the solo strike weights, the open-chance multipliers
+  const sg = director.peaks?.sighting ?? {};
+  const rng2 = (r, lo, hi) => Array.isArray(r) && r.length === 2 && r.every((x) => Number.isFinite(x) && x >= lo && x <= hi) && r[0] <= r[1];
+  checked++;
+  if (!rng2(sg.revealS, 0, 10)) v.push(`director.json peaks.sighting.revealS: a [min, max] range in 0..10 s, got ${JSON.stringify(sg.revealS)}`);
+  if (!rng2(sg.edgeDeg, 0, 180)) v.push(`director.json peaks.sighting.edgeDeg: a [min, max] range in 0..180, got ${JSON.stringify(sg.edgeDeg)}`);
+  for (const f of ['litWeight', 'vanishRetryS']) if (!(Number.isFinite(sg[f]) && sg[f] >= 0)) v.push(`director.json peaks.sighting.${f}: a number >= 0, got ${sg[f]}`);
+  for (const k of Object.keys(director.peaks?.strikesSolo ?? {})) { checked++; if (!(k in (director.peaks?.strikes ?? {}))) v.push(`director.json peaks.strikesSolo: '${k}' is not a strike kind (${Object.keys(director.peaks?.strikes ?? {}).join('|')})`); }
+  const om = director.ai?.openMult;
+  checked++;
+  if (om && !(['solo', 'coop'].every((k) => Number.isFinite(om[k]) && om[k] >= 0))) v.push(`director.json ai.openMult: solo and coop numbers >= 0, got ${JSON.stringify(om)}`);
 
   // hunt mode abilities
   if (hunt && huntSrc) {
@@ -128,6 +167,7 @@ export function check({ monsters, director, objectives, strings, brainsSrc, dire
       const nf = hunt.noiseToHunter;
       checked++;
       if (!nf || typeof nf.audibleOnly !== 'boolean' || !(Number.isFinite(nf.alwaysWithinM) && nf.alwaysWithinM >= 0)) v.push(`hunt.json noiseToHunter: needs audibleOnly (boolean) and alwaysWithinM >= 0, got ${JSON.stringify(nf)}`);
+      if (nf && !(Number.isFinite(nf.hunterHearingMult) && nf.hunterHearingMult >= 1)) v.push(`hunt.json noiseToHunter.hunterHearingMult must be >= 1 (DECISIONS 21), got ${nf.hunterHearingMult}`);
     }
   }
   // floor pools
@@ -236,6 +276,13 @@ export function selftest() {
   objectives.hideView.overlays.desk.base = 'planted_base';
   const director = JSON.parse(JSON.stringify(d.director));
   director.statue.observerVFovDeg = 100 - 1; // planted: narrower than the widest FOV setting
+  delete strings['obj.panel.generator.done']; // planted wave 4: a panel label missing
+  director.encounter.byMonster.planted_kind = {};
+  director.encounter.catchFrontDeg = 270;
+  director.mimic.solo.beats = [...director.mimic.solo.beats, 'planted_beat'];
+  delete director.scares.kinds.spotted;
+  director.peaks.strikesSolo = { ...director.peaks.strikesSolo, planted_strike: 1 };
+  director.peaks.sighting.revealS = [2, 1];
   const persist = JSON.parse(JSON.stringify(d.persist));
   persist.ranges.fov[1] = 100;
   const r = check({ ...d, monsters, strings, objectives, director, persist, hunt });
@@ -246,6 +293,10 @@ export function selftest() {
     && r.violations.some((x) => x.includes("unknown shot 'planted_shot'")) && r.violations.some((x) => x.includes("'planted_item' is not an ItemKind"))
     && r.violations.some((x) => x.includes("missing 'obj.exit.checkout.done'")) && r.violations.some((x) => x.includes('statue.observerVFovDeg 99'))
     && r.violations.some((x) => x.includes("missing 'obj.shot.none'")) && r.violations.some((x) => x.includes('noiseToHunter'))
-    && r.violations.some((x) => x.includes("'bed_double' has its hide eye inside")) && r.violations.some((x) => x.includes("overlays.desk.base 'planted_base'"));
+    && r.violations.some((x) => x.includes("'bed_double' has its hide eye inside")) && r.violations.some((x) => x.includes("overlays.desk.base 'planted_base'"))
+    && r.violations.some((x) => x.includes("missing 'obj.panel.generator.done'")) && r.violations.some((x) => x.includes("unknown monster 'planted_kind'"))
+    && r.violations.some((x) => x.includes('catchFrontDeg 270')) && r.violations.some((x) => x.includes("'planted_beat'"))
+    && r.violations.some((x) => x.includes("cue 'spotted'")) && r.violations.some((x) => x.includes("'planted_strike'"))
+    && r.violations.some((x) => x.includes('peaks.sighting.revealS'));
   return ok ? r : { checked: r.checked, violations: [] };
 }

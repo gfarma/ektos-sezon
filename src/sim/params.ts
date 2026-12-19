@@ -28,6 +28,25 @@ export const DOWNED_EYE_Y = clientJson.downed.eyeY;
 export const HUNT = huntJson;
 export const STATUE = directorJson.statue;
 export const MIMIC = directorJson.mimic;
+
+/** A hunter-brain encounter (director.json encounter, DECISIONS 17): the spotted moment, the approach, the chase, the
+ *  catch rule. byMonster.<kind> overrides fields for one kind and may add sightCapM / lens. */
+export interface LensConfig { headDegPerS: number; lensVanishS: number; closerM: Range; minDistM: number; everyS: number; tries: number }
+export interface EncounterConfig {
+  spotHoldS: Range; reSpotHoldS: number; rewarnAfterS: number; stalkS: Range; approachSpeedMult: number; approachStopM: number;
+  litHoldsStill: boolean; stalkLoseS: number; hushLeadS: number; hushS: number; lungeMinChaseS: number; windupS: number;
+  loseTrackS: number; chaseSpeedMult: number; catchWarnS: number; seenS: number; seenWindowS: number; ignoredWarnS: number;
+  screenVFovDeg: number; screenAspect: number; catchFrontDeg: number; doorFreshS: number; doorBlockedS: Range;
+  sightCapM?: number; lens?: LensConfig;
+}
+const ENCOUNTER_BASE = (() => { const { _doc: _d, byMonster: _b, coop: _c, ...rest } = directorJson.encounter; void _d; void _b; void _c; return rest as unknown as EncounterConfig; })();
+/** The encounter numbers of one monster kind: director.json encounter, its coop block on top with more than one survivor
+ *  (a group warns each other: a shorter middle), then the kind's byMonster entry. */
+export function encounterConfig(kind: MonsterKind, coop = false): EncounterConfig {
+  const over = (directorJson.encounter.byMonster as unknown as Record<string, Partial<EncounterConfig>>)[kind] ?? {};
+  const group = coop ? (directorJson.encounter.coop as unknown as Partial<EncounterConfig>) : {};
+  return { ...ENCOUNTER_BASE, ...group, ...over };
+}
 export const REEL = objectivesJson.reel;
 export const SCORING = objectivesJson.scoring;
 

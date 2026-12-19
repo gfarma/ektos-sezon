@@ -64,7 +64,7 @@ describe('LightPool assignment', () => {
     let prev: number[] | null = null;
     const run = (s: number): void => {
       for (let i = 0; i < Math.round(s / 0.016); i++) {
-        pool.update(0.016, v, 10);
+        pool.update(0.016, v, 10 + t); // the shared clock runs: mode changes are latched on the flicker grid
         t += 0.016;
         bad.push(...checkFrame(pool, byId, prev, 0.016, t));
         prev = pool.assignment().map((x) => x.weight);
@@ -73,7 +73,12 @@ describe('LightPool assignment', () => {
     pool.setFixtures(list); run(0.6);
     expect(pool.assignment().map((s) => s.fixture).sort()).toEqual(['W', 'X', 'Z']);
     pool.setFixtureMode('Y', 'on'); byId.set('Y', { ...byId.get('Y')!, mode: 'on' }); run(0.1);
-    pool.setFixtureMode('X', 'off'); pool.setFixtureMode('W', 'off'); run(1.5);
+    // switched off: each keeps its slot while its light fades on the grid (<= one slot to the event + offRampS, then
+    // dark at the next slot), then the slot is freed
+    pool.setFixtureMode('X', 'off'); pool.setFixtureMode('W', 'off'); run(0.3);
+    const held = pool.assignment().map((s) => s.fixture);
+    expect(held).toContain('X'); // not dropped at once: a slot falling to 0 in one frame was a cut to black
+    run(2.2);
     const per: Record<string, number> = {};
     for (const s of pool.assignment()) if (s.fixture) per[s.fixture] = (per[s.fixture] ?? 0) + s.intensity;
     expect(bad).toEqual([]);
@@ -176,8 +181,9 @@ describe('LightPool visibility, rooms and minor kinds', () => {
   const visible = (a: Vec3, b: Vec3): boolean => { rays++; return !crossesWall(a, b); };
   const roomOf = (p: Vec3): string | null => (p.z > -5 ? 'A' : 'B');
   const fk = (id: string, x: number, z: number, kind = 'fluo', mode: LightMode = 'on'): FixtureLike => ({ ...fx(id, z, mode, x), kind });
+  let clock = 0; // the shared flicker clock runs (a mode change shows at a grid event, an 'off' fixture fades first)
   const lit = (pool: LightPool, v: THREE.Vector3): string[] => {
-    for (let k = 0; k < 120; k++) pool.update(1 / 60, v, 0);
+    for (let k = 0; k < 180; k++) pool.update(1 / 60, v, (clock += 1 / 60));
     return pool.assignment().filter((s) => s.weight > 0).map((s) => s.fixture!).sort();
   };
 
@@ -372,7 +378,8 @@ describe('Flashlight gear (strong_flashlight: unlocks.json flashIntensityMult / 
     const before = lights.map((f) => ({ angle: f.light.angle, map: f.light.map, cast: f.light.castShadow, len: f.cone!.material.uniforms.uLength.value as number }));
     const n0 = sceneLightCount(scene);
     const v = new THREE.Vector3();
-    const run = (): void => { for (const f of lights) f.setOn(true); pool.update(0.016, v, 1); };
+    // four frames: switching on ramps over flashlight.switchRampS (45 ms)
+    const run = (): void => { for (const f of lights) f.setOn(true); for (let i = 0; i < 4; i++) pool.update(0.016, v, 1); };
     run();
     lights.forEach((f, i) => {
       expect(f.gear).toEqual({ intensityMult: 1, rangeMult: 1 });
@@ -428,5 +435,112 @@ describe('Flashlight gear (strong_flashlight: unlocks.json flashIntensityMult / 
     for (let i = 0; i < pos.count; i++) { p.fromBufferAttribute(pos, i).applyMatrix4(cone.matrixWorld); minY = Math.min(minY, p.y); }
     expect(minY).toBeGreaterThanOrEqual(RCFG.atmosphere.floorY - 1e-3);
     pool.dispose();
+  });
+});
+
+describe('LightPool photosensitivity (DECISIONS 18)', () => {
+  /** WCAG 2.3.1 general flash count (see flicker.test.ts maxFlashesPerSecond): most flashes in any 1 s window. */
+  function flashes(arr: number[], hz: number): number {
+    const ev: number[] = [];
+    let dir = 0, hi = arr[0], lo = arr[0];
+    for (let i = 1; i < arr.length; i++) {
+      const v = arr[i];
+      if (dir >= 0) {
+        if (v > hi) hi = v;
+        else if (hi - v >= 0.1 && v < 0.8) { ev.push(i); dir = -1; lo = v; continue; }
+      }
+      if (dir <= 0) {
+        if (v < lo) lo = v;
+        else if (v - lo >= 0.1 && lo < 0.8) { ev.push(i); dir = 1; hi = v; }
+      }
+    }
+    let best = 0;
+    for (let i = 0, j = 0; i < ev.length; i++) { while (j < ev.length && ev[j] - ev[i] < hz) j++; best = Math.max(best, j - i); }
+    return best / 2;
+  }
+
+  /** One fixture whose line of sight flips at every reassign (a head bobbing at a door edge), 30 s at 60 Hz: the
+   *  pool light's level (its full intensity = luminance 1) and its WCAG flash count. */
+  const losFlip = (): { f: number; max: number; min: number } => {
+    const scene = new THREE.Scene();
+    const pool = new LightPool(scene, QUALITY.medium);
+    pool.setFixtures([fx('A', -3)]);
+    let k = 0;
+    pool.setVisibility(() => (k & 1) === 0, () => null);
+    const v = new THREE.Vector3(0, 1.6, 0);
+    const hz = 60, out: number[] = [];
+    let lastAssign = -1;
+    for (let i = 0; i < 30 * hz; i++) {
+      const t = i / hz;
+      const slot = Math.floor(t / RCFG.lights.assignIntervalS);
+      if (slot !== lastAssign) { lastAssign = slot; k++; }
+      pool.update(1 / hz, v, t);
+      const sum = pool.assignment().reduce((s, a) => s + a.intensity, 0);
+      out.push(sum / (9 * RCFG.lights.fixtureIntensityScale));
+    }
+    pool.dispose();
+    return { f: flashes(out, hz), max: Math.max(...out), min: Math.min(...out.slice(hz)) };
+  };
+
+  it('cross-fades cannot strobe: a fixture whose line of sight flips at every reassign gives at most 1 flash/s (minHoldS); PLANTED minHoldS 0 gives more', () => {
+    const r = losFlip();
+    const hold = RCFG.lights.minHoldS;
+    let planted: { f: number; max: number; min: number };
+    try {
+      RCFG.lights.minHoldS = 0;
+      planted = losFlip();
+    } finally {
+      RCFG.lights.minHoldS = hold;
+    }
+    console.log(`[lights] LOS flipping every ${RCFG.lights.assignIntervalS} s: light ${r.min.toFixed(2)}-${r.max.toFixed(2)}, ${r.f} flashes in the worst second; PLANTED minHoldS 0: ${planted.f}`);
+    expect(r.max).toBeGreaterThan(0.3); // exercised: the light does come and go
+    expect(r.f).toBeLessThanOrEqual(1);
+    expect(planted.f).toBeGreaterThan(r.f);
+  });
+
+  /** Three fixtures whose power is flipped every 0.5 s (adversarial cut_lights), 40 s at 240 Hz: the pool's light level
+   *  (1 = all three at full intensity), its largest step per sample and its WCAG flash count. */
+  const powerFlip = (): { out: number[]; worst: number; f: number } => {
+    const scene = new THREE.Scene();
+    const pool = new LightPool(scene, QUALITY.medium);
+    const ids = ['P1', 'P2', 'P3'];
+    pool.setFixtures(ids.map((id, i) => fx(id, -2 - i)));
+    const v = new THREE.Vector3(0, 1.6, 0);
+    const hz = 240, dt = 1 / hz, full = 9 * RCFG.lights.fixtureIntensityScale;
+    const out: number[] = [];
+    let worst = 0, prev = -1, mode: LightMode = 'on';
+    for (let i = 0; i < 40 * hz; i++) {
+      const t = 700 + i * dt;
+      const want: LightMode = Math.floor(i * dt / 0.5) % 2 ? 'off' : 'on';
+      if (want !== mode) { mode = want; for (const id of ids) pool.setFixtureMode(id, mode); }
+      pool.update(dt, v, t);
+      const lvl = pool.assignment().reduce((s, a) => s + a.intensity, 0) / (ids.length * full);
+      if (i > hz && prev >= 0) worst = Math.max(worst, Math.abs(lvl - prev));
+      prev = lvl;
+      out.push(lvl);
+    }
+    pool.dispose();
+    return { out, worst, f: flashes(out, hz) };
+  };
+
+  it("a power cut (cut_lights, light_die) fades the pool light on the flicker grid: no step beyond the off ramp, toggled power <= 2.5 flashes/s; PLANTED a cut fails", () => {
+    const r = powerFlip();
+    const dt = 1 / 240;
+    const rampBound = 1.5 * dt / RCFG.lights.flicker.grid.offRampS + RCFG.lights.fadePerS * dt + 1e-9;
+    const grid = RCFG.lights.flicker.grid;
+    const off = grid.offRampS;
+    let planted: { worst: number };
+    try {
+      grid.offRampS = 1e-4; // PLANTED: a power cut in one sample
+      planted = powerFlip();
+    } finally {
+      grid.offRampS = off;
+    }
+    console.log(`[lights] power flipped every 0.5 s: largest step per 1/240 s ${r.worst.toFixed(4)} (bound ${rampBound.toFixed(4)}), ${r.f} flashes in the worst second; PLANTED cut: step ${planted.worst.toFixed(3)}`);
+    expect(Math.max(...r.out)).toBeGreaterThan(0.9); // exercised: full light and dark
+    expect(Math.min(...r.out.slice(240))).toBeLessThan(0.05);
+    expect(r.worst).toBeLessThanOrEqual(rampBound);
+    expect(r.f).toBeLessThanOrEqual(2.5);
+    expect(planted.worst).toBeGreaterThan(rampBound * 5);
   });
 });

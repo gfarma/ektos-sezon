@@ -10,7 +10,10 @@
 // Every page records its own main-thread stalls (box.stalls, ?stallMs=150); ?stallEveryMs/&stallLenMs/&stallId make one
 // player's page freeze periodically during a round (to check how the e2e test tells a starved tab from a network fault).
 // ?blockOnStartMs=N&blockId=pK|all: that page's main thread is busy N ms in one piece the moment its roundStart arrives
-// (what a level build does on a slow laptop: 0.5-8 s measured), box.blocks. Reel start (RoundResult.reelStartAt): every
+// (what a level build does on a slow laptop: 0.5-8 s measured), box.blocks. ?loadMs=p2:3000,p3:8000: that page's "game"
+// loads its round that long without blocking (it keeps answering pings), then sends its first intent (box.firstIntentAt).
+// Every page records Session.roundHold() (DECISIONS 22: who the round still waits for) as it changes (box.holdLog), and
+// netStats().gone (why it called the host gone). Reel start (RoundResult.reelStartAt): every
 // page records when its session clock reaches it (box.reelStart: predicted from serverTime() when the roundEnd came,
 // and fired = a timer + poll until serverTime() >= reelStartAt), in page-clock ms (performance.timeOrigin + now).
 
@@ -39,6 +42,8 @@ const BUSY_AFTER_END_MS = Number(q.get('busyAfterEndMs') ?? 0); // host: main th
 const BUSY_CHUNK_MS = Number(q.get('busyChunkMs') ?? 250); // in chunks of this length with a free moment between (other tasks get in)
 const BLOCK_ON_START_MS = Number(q.get('blockOnStartMs') ?? 0); // this page's main thread busy this long when its roundStart arrives
 const BLOCK_ID = q.get('blockId') ?? 'p2'; // whose page ('all' = every page)
+/** ?loadMs=p2:3000,p3:8000: per player, how long its "game" takes to load a round (not blocking) */
+const LOAD_MS = new Map((q.get('loadMs') ?? '').split(',').filter(Boolean).map((kv) => [kv.split(':')[0], Number(kv.split(':')[1]) || 0] as [string, number]));
 const reelHash = (r: ReelData) => protocolFingerprint(r);
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const abs = () => performance.timeOrigin + performance.now();
@@ -103,6 +108,11 @@ const box = {
    *  predicted = when the roundEnd came, now + (reelStartAt - serverTime()); fired = when a timer + poll saw
    *  serverTime() >= reelStartAt; leadMs = how far ahead the start was when the roundEnd came */
   reelStart: null as { startAt: number; predicted: number; fired: number | null; leadMs: number; role: string } | null,
+  /** this page's first intent of its last round (page clock), and its roundStart */
+  firstIntentAt: 0,
+  roundStartAt: 0,
+  /** Session.roundHold() each time it changed: [page clock, waiting ids (null = runs), serverTime() then] */
+  holdLog: [] as Array<[number, string[] | null, number]>,
 
   opts(): SessionOptions {
     const broker = BROKER ? { host: BROKER.split(':')[0], port: Number(BROKER.split(':')[1] ?? 9000), secure: false } : undefined;
@@ -189,7 +199,10 @@ const box = {
   hang(ms: number) { const end = performance.now() + ms; while (performance.now() < end) { /* busy */ } },
   stats() {
     const s = box.session;
-    return { localId: s?.localId ?? null, role: s?.role ?? null, lobby: s?.lobby() ?? null, net: s?.netStats() ?? null, snaps: box.snaps, frames: box.frames, intents: box.intents, modes: { ...box.modes }, modesPing: { ...box.modesPing }, full: box.full, closed: box.closed, closedCode: box.closedCode, errors: box.errors, notices: box.notices, events: box.events.length, ticker: s?.netStats().host?.ticker ?? null, visibility: document.visibilityState, reel: box.reel, reelSent: box.reelSent, endedAt: box.endedAt, roundEndAt: box.roundEndAt, died: box.died, diedAt: box.diedAt, stalls: [...box.stalls], simStalls: [...box.simStalls], blocks: [...box.blocks], reelStart: box.reelStart };
+    // host: the players its Sim was told have loaded (FakeSim records SimLike.markLoaded), and its clock now
+    const fake = s?.debugSim() as unknown as { loaded?: string[]; clockStarts?: string[][] } | null;
+    const loaded = fake?.loaded ?? null;
+    return { localId: s?.localId ?? null, role: s?.role ?? null, lobby: s?.lobby() ?? null, net: s?.netStats() ?? null, snaps: box.snaps, frames: box.frames, intents: box.intents, modes: { ...box.modes }, modesPing: { ...box.modesPing }, full: box.full, closed: box.closed, closedCode: box.closedCode, errors: box.errors, notices: box.notices, events: box.events.length, ticker: s?.netStats().host?.ticker ?? null, visibility: document.visibilityState, reel: box.reel, reelSent: box.reelSent, endedAt: box.endedAt, roundEndAt: box.roundEndAt, died: box.died, diedAt: box.diedAt, stalls: [...box.stalls], simStalls: [...box.simStalls], blocks: [...box.blocks], reelStart: box.reelStart, firstIntentAt: box.firstIntentAt, roundStartAt: box.roundStartAt, holdLog: box.holdLog.map((h) => [...h]), hold: s?.roundHold?.() ?? null, serverTime: s?.serverTime() ?? null, at: abs(), simLoaded: loaded ? [...loaded] : null, simClockStarts: fake?.clockStarts ? fake.clockStarts.map((l) => [...l]) : null };
   },
   async iceRtt(): Promise<number | null> {
     const s = box.session as (Session & { iceRtt?: () => Promise<number | null> }) | null;
@@ -309,10 +322,18 @@ let stallLast = performance.now();
 // host: Sim steps that stopped for STALL_MS or more while a round ran (box.simStalls), whatever the main thread did
 let simSteps = -1;
 let simStepAt = 0;
+let holdSig = 'none';
 setInterval(() => {
   const now = performance.now();
   const gap = now - stallLast;
   stallLast = now;
+  // Session.roundHold() as it changes (DECISIONS 22)
+  const hs = box.session;
+  if (hs && !box.closed) {
+    const h = hs.roundHold();
+    const sig = h ? h.waiting.join(',') : 'run';
+    if (sig !== holdSig) { holdSig = sig; box.holdLog.push([abs(), h ? [...h.waiting] : null, hs.serverTime()]); if (box.holdLog.length > 200) box.holdLog.shift(); }
+  }
   if (gap >= STALL_MS) { box.stalls.push([performance.timeOrigin + now - gap, Math.round(gap)]); if (box.stalls.length > 500) box.stalls.shift(); }
   const h = box.session && box.session.role !== 'client' ? box.session.netStats().host : null;
   if (!h || !intentTimer) { simSteps = -1; return; }
@@ -337,6 +358,7 @@ let interp = new SnapshotInterpolator();
 const pingClock = () => (box.session ? box.session.serverTime() * 1000 : 0);
 let interpPing = new SnapshotInterpolator({ clock: pingClock });
 let intentTimer: ReturnType<typeof setInterval> | null = null;
+let loadTimer: ReturnType<typeof setTimeout> | null = null;
 let latestPlayers = new Map<string, PlayerSnap>();
 let latestMonsters = new Map<string, MonsterSnap>();
 
@@ -347,7 +369,16 @@ function attach(s: Session) {
   s.on('lobby', () => render());
   s.on('event', (ev) => {
     box.events.push({ at: abs(), e: ev.e, n: ev.e === 'scare' ? Number(ev.params?.n) : undefined });
-    if (ev.e === 'roundStart') { interp = new SnapshotInterpolator(); interpPing = new SnapshotInterpolator({ clock: pingClock }); startWalking(); say(`roundStart seed ${ev.start.seed}, roster ${ev.start.roster.map((r) => `${r.id}:${r.role}`).join(' ')}`); }
+    if (ev.e === 'roundStart') {
+      interp = new SnapshotInterpolator(); interpPing = new SnapshotInterpolator({ clock: pingClock });
+      box.roundStartAt = abs(); box.firstIntentAt = 0;
+      // the page's "game" builds the round for ?loadMs of its id (not blocking), then walks: its first intent
+      const loadMs = LOAD_MS.get(s.localId) ?? 0;
+      if (loadTimer) clearTimeout(loadTimer);
+      stopWalking();
+      if (loadMs > 0) { say(`planted: this page loads its round for ${loadMs} ms`); loadTimer = setTimeout(() => { loadTimer = null; startWalking(); }, loadMs); } else startWalking();
+      say(`roundStart seed ${ev.start.seed}, roster ${ev.start.roster.map((r) => `${r.id}:${r.role}`).join(' ')}`);
+    }
     if (ev.e === 'roundEnd' || (ev.e === 'phase' && ev.phase === 'lobby')) stopWalking();
     if (ev.e === 'full') box.full = { lights: ev.state.lights.length, last: ev.state.lights[ev.state.lights.length - 1]?.id ?? '' };
     if (ev.e === 'roundEnd') {
@@ -388,11 +419,17 @@ function startWalking() {
     const t = performance.now() / 1000;
     const x = 10 + WALK_R * Math.cos(WALK_W * t + phase), z = 10 + WALK_R * Math.sin(WALK_W * t + phase);
     s.sendIntent({ seq: ++seq, pos: { x, y: 0, z }, yaw: WALK_W * t + phase + Math.PI, pitch: 0, stance: 'stand', gait: 'walk', flashlight: true, camcorder: false, holdBreath: false });
+    if (!box.firstIntentAt) box.firstIntentAt = abs();
     push(box.own, [abs(), x, z]);
     box.intents++;
   }, 1000 / TUNING.net.intentHz);
 }
-function stopWalking() { if (intentTimer) clearInterval(intentTimer); intentTimer = null; }
+function stopWalking() {
+  if (intentTimer) clearInterval(intentTimer);
+  intentTimer = null;
+  if (loadTimer) clearTimeout(loadTimer);
+  loadTimer = null;
+}
 
 // view loop: setInterval (not rAF) so background pages keep sampling in the Playwright run
 setInterval(() => {

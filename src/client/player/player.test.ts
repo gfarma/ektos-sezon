@@ -7,7 +7,7 @@ import { BoxRoomWorld } from './testworld';
 import { clampHideLook, HideTween } from './hiding';
 import { PingWheel, PING_ORDER } from './pings';
 import { pingSegmentAt } from '../../ui/overlays';
-import { catchCamPose, catchDuration, lookAtAngles } from './catchcam';
+import { catchCamPose, catchDuration, catchLightLevel, catchLightPos, faceViewDir, frameFace, lookAtAngles, snapTime } from './catchcam';
 import { pickDowned, pickInteractable, promptKey, type InteractTarget } from './interact';
 import { patchLift, ViewModel, VM_LIFT_KEY } from './viewmodel';
 import * as THREE from 'three';
@@ -15,6 +15,7 @@ import { nextTarget } from './spectator';
 import { ringKey } from './rings';
 import { hasString } from '../../core/strings';
 import OBJECTIVES from '../../config/objectives.json';
+import { panelText } from '../../sim/objective';
 
 const P = TUNING.player;
 const DT = 1 / 60;
@@ -275,30 +276,98 @@ describe('ping wheel', () => {
 });
 
 describe('catch cam', () => {
+  const c = CLIENT.catchCam, f = c.framing;
+  const open = () => true;
   const start = { pos: { x: 0, y: 1.62, z: 0 }, yaw: 0, pitch: 0, roll: 0, fov: 75 };
-  const head = { x: 1.15, y: 1.9, z: 0 }; // to the right (+X), at catch range
   const feet = { x: 0, y: 0, z: 0 };
-  it('snaps to face the head, holds at faceDistM, ends in the downed pose', () => {
-    const p0 = catchCamPose(0, start, head, feet, 75);
+  // a monster 0.4 m in front (-Z), its face at 1.9 m, looking back at the victim (+Z)
+  const face = { x: 0, y: 1.9, z: -0.4 };
+  const len = (v: { x: number; y: number; z: number }) => Math.hypot(v.x, v.y, v.z);
+
+  it('frames the face along the head\'s own forward, its tilt held, upright', () => {
+    const level = faceViewDir({ x: 0, y: 0, z: 1 }, Math.PI);
+    expect(level.z).toBeCloseTo(1, 9);
+    // bent over the victim (looking 60 degrees down): seen from under it, at most elevDownDeg
+    const bent = faceViewDir({ x: 0, y: -Math.sin(60 * DEG), z: Math.cos(60 * DEG) }, Math.PI);
+    expect(Math.asin(bent.y) / DEG).toBeCloseTo(-f.elevDownDeg, 6);
+    expect(bent.z).toBeGreaterThan(0);
+    // thrown back (looking 70 degrees up): never from the ceiling
+    expect(Math.asin(faceViewDir({ x: 0, y: Math.sin(70 * DEG), z: Math.cos(70 * DEG) }, 0).y) / DEG).toBeCloseTo(f.elevUpDeg, 6);
+    // a head hanging straight down: the body's facing (yaw PI faces +Z), from under it
+    const hung = faceViewDir({ x: 0, y: -1, z: 0.01 }, Math.PI);
+    expect(hung.z).toBeGreaterThan(0.7);
+    expect(hung.y).toBeLessThan(0);
+    expect(len(hung)).toBeCloseTo(1, 9);
+  });
+
+  it('stands faceDistM out, looks back at the face; turns around it, then comes closer, where walls are', () => {
+    const shot = frameFace(face, { x: 0, y: 0, z: 1 }, open);
+    expect(shot.dist).toBe(c.faceDistM);
+    expect(shot.pos.z).toBeCloseTo(face.z + c.faceDistM, 9);
+    expect(shot.pos.y).toBeCloseTo(face.y, 9);
+    expect(shot.yaw).toBeCloseTo(0, 9); // looking toward -Z, at the face
+    expect(shot.pitch).toBeCloseTo(0, 9);
+    // a wall right in front of the face (z > -0.3): the way straight out is blocked, a turned one is free
+    const wall = (a: { z: number; x: number }, b: { z: number; x: number }) => Math.abs(b.x - a.x) > 0.05 || Math.max(a.z, b.z) < -0.3;
+    const turned = frameFace(face, { x: 0, y: 0, z: 1 }, wall);
+    expect(turned.dist).toBe(c.faceDistM);
+    expect(Math.abs(turned.pos.x - face.x)).toBeGreaterThan(0.1);
+    const back = lookAtAngles(turned.pos, face);
+    expect(turned.yaw).toBeCloseTo(back.yaw, 9);
+    // boxed in on every side but a little: closer, never closer than minDistM
+    const box = (a: typeof face, b: typeof face) => len({ x: b.x - a.x, y: b.y - a.y, z: b.z - a.z }) < f.minDistM + f.padM * 0.6;
+    const close = frameFace(face, { x: 0, y: 0, z: 1 }, box);
+    expect(close.dist).toBeLessThan(c.faceDistM);
+    expect(close.dist).toBeGreaterThanOrEqual(f.minDistM - 1e-9);
+    // never under the floor margin
+    expect(frameFace({ x: 0, y: 0.2, z: 0 }, { x: 0, y: -0.6, z: 0.8 }, open).pos.y).toBeGreaterThanOrEqual(f.minY);
+  });
+
+  it('cuts when the camera starts inside or behind the head, travels when it starts in front', () => {
+    const shot = frameFace(face, { x: 0, y: 0, z: 1 }, open);
+    expect(snapTime(start.pos, shot, open)).toBe(c.snapS); // the victim's eye 0.4 m in front of the face
+    expect(snapTime({ x: 0, y: 1.62, z: -0.45 }, shot, open)).toBe(0); // inside / behind the head
+    expect(snapTime(start.pos, shot, () => false)).toBe(0); // something in the way
+  });
+
+  it('snaps (or cuts) to the face, holds still for the clean look, then shakes, ends in the downed pose', () => {
+    const shot = frameFace(face, { x: 0, y: 0, z: 1 }, open);
+    const p0 = catchCamPose(0, start, shot, feet, 75, c.snapS);
     expect(p0.pos).toEqual(start.pos);
-    const face = lookAtAngles(start.pos, head);
-    expect(face.yaw).toBeCloseTo(-Math.PI / 2, 9); // +X is yaw -PI/2
-    const c = CLIENT.catchCam;
-    const ph = catchCamPose(c.snapS + c.holdS * 0.5, start, head, feet, 75);
+    const cut = catchCamPose(0, start, shot, feet, 75, 0);
+    expect(cut.pos).toEqual(shot.pos);
+    expect(cut.roll).toBe(0);
+    expect(cut.fov).toBe(c.fov);
+    const clean = catchCamPose(c.snapS + c.cleanS * 0.5, start, shot, feet, 75, c.snapS);
+    expect(clean.pos).toEqual(shot.pos);
+    expect(clean.roll).toBe(0);
+    const ph = catchCamPose(c.snapS + c.holdS * 0.5, start, shot, feet, 75, c.snapS);
     expect(ph.phase).toBe('hold');
-    const d = Math.hypot(head.x - ph.pos.x, head.y - ph.pos.y, head.z - ph.pos.z);
-    expect(Math.abs(d - c.faceDistM)).toBeLessThan(c.shake * 2);
-    expect(Math.abs(ph.yaw - face.yaw)).toBeLessThan(0.05);
-    expect(ph.fov).toBe(c.fov);
-    // a far monster: the camera turns to it but travels at most maxTravelM
-    const far = catchCamPose(c.snapS + c.holdS * 0.5, start, { x: 8, y: 1.9, z: 0 }, feet, 75);
-    const travelled = Math.hypot(far.pos.x - start.pos.x, far.pos.y - start.pos.y, far.pos.z - start.pos.z);
-    expect(travelled).toBeLessThanOrEqual(c.maxTravelM + c.shake * 2);
-    const pd = catchCamPose(catchDuration() + 0.01, start, head, feet, 75);
+    expect(len({ x: face.x - ph.pos.x, y: face.y - ph.pos.y, z: face.z - ph.pos.z }) - c.faceDistM).toBeLessThan(c.shake * 2);
+    expect(Math.abs(ph.roll)).toBeLessThanOrEqual(c.shake);
+    const pd = catchCamPose(catchDuration() + 0.01, start, shot, feet, 75, c.snapS);
     expect(pd.phase).toBe('done');
     expect(pd.pos.y).toBeCloseTo(CLIENT.downed.eyeY, 9);
     expect(pd.roll).toBeCloseTo(CLIENT.downed.rollDeg * DEG, 9);
     expect(pd.fov).toBe(75);
+  });
+
+  it('lights the face from below and to the side, from light.distM; closer (and dimmed to match) behind walls', () => {
+    const shot = frameFace(face, { x: 0, y: 0, z: 1 }, open);
+    const L = f.light;
+    const lp = catchLightPos(shot, open);
+    expect(lp.dist).toBeCloseTo(L.distM, 9);
+    expect(len({ x: lp.pos.x - face.x, y: lp.pos.y - face.y, z: lp.pos.z - face.z })).toBeCloseTo(L.distM, 6);
+    expect(lp.pos.x).toBeGreaterThan(face.x + 0.3); // right of a camera looking toward -Z is +X
+    expect(face.y - lp.pos.y).toBeCloseTo(L.distM * Math.sin(L.downDeg * DEG), 6); // under the face
+    expect(lp.pos.z).toBeGreaterThan(face.z); // on the camera's side
+    expect(catchLightLevel(lp.dist)).toBe(L.level);
+    // a wall 0.9 m out: it comes closer, and is dimmed so the face gets the same light
+    const wall = (a: typeof face, b: typeof face) => Math.max(a.z, b.z) < face.z + 0.9;
+    const near = catchLightPos(shot, wall);
+    expect(near.dist).toBeLessThan(L.distM);
+    expect(wall(near.pos, face)).toBe(true);
+    expect(catchLightLevel(near.dist)).toBeCloseTo(L.level * (near.dist / L.distM) ** 2, 9);
   });
 });
 
@@ -341,19 +410,28 @@ describe('interact', () => {
     expect(promptKey(null, { ...ctx, hidden: true })?.key).toBe('client.prompt.unhide');
     expect(promptKey({ id: 'panel:1', kind: 'panel', dist: 1 }, { ...ctx, carrying: ['fuse'] })?.key).toBe('client.prompt.panel_insert');
   });
-  it('the exit target prompt names what every exit kind needs (a string per objectives.json panelKind)', () => {
+  it('the exit target prompt: the Sim\'s own label for each target (what it takes, running once open); the insert names every carried item', () => {
     const ctx = { doors: new Map(), items: new Map(), carrying: [], exitItemKind: 'keycard' as const, exitOpen: false, hidden: false };
     const kinds = [...new Set(Object.values(OBJECTIVES.exits as Record<string, { panelKind?: string }>).map((e) => e.panelKind).filter((k): k is string => !!k && k !== 'bell'))];
     expect(kinds.length).toBeGreaterThan(1);
-    for (const k of kinds) {
-      const key = promptKey({ id: 'panel:1', kind: 'panel', dist: 1 }, { ...ctx, panelKind: k })!.key;
-      expect(key).toBe(`client.prompt.panel.${k}`);
-      expect(hasString(key), `missing string ${key}`).toBe(true);
+    for (const exitKind of Object.keys(OBJECTIVES.exits as Record<string, unknown>)) {
+      for (const open of [false, true]) {
+        const s = { exit: { kind: exitKind, itemKind: 'fuse', required: 3, inserted: open ? 3 : 1, targetId: 'panel:1', open }, shot: { kind: 'anomaly', params: {}, progress: 0, done: false, by: null } } as unknown as Parameters<typeof panelText>[0];
+        const label = panelText(s);
+        if (!label) continue;
+        const key = promptKey({ id: 'panel:1', kind: 'panel', dist: 1 }, { ...ctx, exitOpen: open, panelLabel: label })!.key;
+        expect(key).toBe(label.key);
+        expect(hasString(key), `missing string ${key}`).toBe(true);
+        if (open) expect(key.endsWith('.done')).toBe(true);
+      }
     }
     // planted: an unknown panel kind has no string (the check above can fail)
-    expect(hasString('client.prompt.panel.toaster')).toBe(false);
+    expect(hasString('obj.panel.toaster')).toBe(false);
     const ins = promptKey({ id: 'panel:1', kind: 'panel', dist: 1 }, { ...ctx, carrying: ['keycard'], panelKind: 'card_reader' })!;
-    expect(ins).toEqual({ key: 'client.prompt.panel_insert', params: { item: 'keycard' } });
+    expect(ins).toEqual({ key: 'client.prompt.panel_insert', params: { item: 'keycard', items: 'keycard' } });
+    // the generator: one E puts in the key AND the fuel, the prompt says both
+    const gen = promptKey({ id: 'panel:1', kind: 'panel', dist: 1 }, { ...ctx, exitItemKind: 'manager_key', exitItemKinds: ['manager_key', 'fuel_can'], carrying: ['fuel_can', 'manager_key'] })!;
+    expect(gen).toEqual({ key: 'client.prompt.panel_insert', params: { item: 'manager_key', items: 'manager_key,fuel_can' } });
   });
   it('picks the downed teammate in front within reviveRange', () => {
     const feet = { x: 0, y: 0, z: 0 };
@@ -437,7 +515,20 @@ describe('first-person viewmodel', () => {
     expect(at).toBeLessThan(frag.indexOf('#include <lights_physical_fragment>'));
     expect(frag).toContain('dot( normal, vmL )');
     expect(sh.uniforms.vmBounce).toBe(u.vmBounce);
+    // wave 4: the scene's lights reach the hands at viewmodel.light (after the lights are summed, before the emissive
+    // adds the bounce), and the floor is shaded by the face's facing (not a flat pale term)
+    const end = frag.indexOf('#include <lights_fragment_end>');
+    const scaled = frag.indexOf('reflectedLight.indirectDiffuse *= vmLight');
+    expect(scaled).toBeGreaterThan(end);
+    expect(frag.indexOf('reflectedLight.directDiffuse *= vmLight')).toBeGreaterThan(end);
+    expect(sh.uniforms.vmLight).toBe(u.vmLight);
+    expect(u.vmLight.value).toBeCloseTo(CLIENT.viewmodel.light, 9);
+    // wave 4 review: 0.4 left the arm a black cut-out over a lit floor; the dark-room fix is the floor term (ambient)
+    expect(CLIENT.viewmodel.light).toBeGreaterThanOrEqual(0.8);
+    expect(CLIENT.viewmodel.ambient).toBeLessThanOrEqual(0.005);
+    expect(frag).toContain('mix( vmUnder, 1.0, vmUp )');
     expect(() => patchLift({ uniforms: {}, fragmentShader: 'void main() {}' }, u)).toThrow();
+    expect(() => patchLift({ uniforms: {}, fragmentShader: '#include <common>\n#include <emissivemap_fragment>\nvoid main() {}' }, u)).toThrow();
     // no bounce brings it back to the ambient floor
     step(vm, false, 0.016, 0);
     expect(u.vmBounce.value).toBe(0);

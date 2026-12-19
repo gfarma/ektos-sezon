@@ -7,6 +7,7 @@
 import { describe, expect, it } from 'vitest';
 import { NodeIO } from '@gltf-transform/core';
 import { parseGLB, setAvatarAssets } from './assets';
+import { parseGLBFileNoTextures } from './testglb';
 import { HumanoidView, outfitTable } from './humanoid';
 import { MonsterView } from './clerk';
 import {
@@ -20,10 +21,6 @@ import type { AvatarBody } from './body';
 // node:fs without @types/node in tsconfig: untyped dynamic import (vitest runs in Node)
 const fs = (await import(/* @vite-ignore */ `node:${'fs'}`)) as { readFileSync(p: string): Uint8Array };
 const fsx = fs as unknown as { existsSync(p: string): boolean };
-const load = async (p: string) => {
-  const b = fs.readFileSync(p);
-  return parseGLB(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer);
-};
 // held.glb (kit-props) carries an AO texture GLTFLoader cannot decode in Node: strip textures, keep the geometry.
 // Placeholders are used (and checked) when the file is missing.
 const HELD = 'public/assets/models/held.glb';
@@ -35,7 +32,7 @@ async function loadHeldGeometry(): Promise<Awaited<ReturnType<typeof parseGLB>> 
   const bytes = await io.writeBinary(doc);
   return parseGLB(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
 }
-setAvatarAssets(await load('public/assets/models/characters.glb'), await loadHeldGeometry());
+setAvatarAssets(await parseGLBFileNoTextures('public/assets/models/characters.glb'), await loadHeldGeometry());
 console.log(`[floor] held items: ${fsx.existsSync(HELD) ? HELD : 'placeholders'}`);
 
 function report(title: string, rows: SweepRow[]): void {

@@ -424,14 +424,43 @@ function displayParam(v: string | number): string | number {
   return String(Math.round(v * 10) / 10).replace('.', OBJECTIVES.text.decimalSeparator);
 }
 
+/** How many of the exit's items are FOUND: put in, or carried by a survivor now (wave 3 playtest: the 'find' line counted only
+ *  what was put in). carried = item kinds the survivors carry (PlayerSnap.carrying of every survivor, concatenated);
+ *  each kind counts up to what the exit takes of it (a spare fuel can is not a second item). Capped at required.
+ *  insertedByKind (the Sim's ObjectiveRuntime.delivered; insertedByKind() below): exact per kind. Without it (the
+ *  client: ObjectiveState has only the total, contract request) an exit of one kind is still exact; an exit of two kinds
+ *  counts a kind put in AND carried again (a spare) twice. */
+export function foundCount(s: ObjectiveState, carried: readonly ItemKind[] = [], inserted?: Readonly<Partial<Record<ItemKind, number>>>): number {
+  const ex = EXIT_CFG[s.exit.kind];
+  const has = (k: string) => carried.filter((c) => c === k).length;
+  const ins = inserted as Readonly<Record<string, number | undefined>> | undefined;
+  if (ins) {
+    let f = 0;
+    for (const it of ex?.items ?? []) f += Math.min(it.count, (ins[it.kind] ?? 0) + has(it.kind));
+    return Math.min(s.exit.required, f);
+  }
+  let n = s.exit.inserted;
+  for (const it of ex?.items ?? []) n += Math.min(it.count, has(it.kind));
+  return Math.min(s.exit.required, n);
+}
+
+/** The items put into the exit's target so far, per kind (from the Sim's objective runtime). */
+export function insertedByKind(o: Pick<ObjectiveRuntime, 'delivered'>): Partial<Record<ItemKind, number>> {
+  const out: Partial<Record<ItemKind, number>> = {};
+  for (const k of Object.keys(o.delivered).sort()) out[k as ItemKind] = o.delivered[k];
+  return out;
+}
+
 /** String keys + params for the HUD. Keys live in src/config/strings/objectives.el.json. A round without a shot
- *  (hasShot false) gets shot.key NO_SHOT_TEXT_KEY and shot.none = true: the HUD leaves that line out. */
-export function objectiveText(s: ObjectiveState, monster: MonsterKind): { exit: { key: string; params: Record<string, string | number> }; shot: { key: string; params: Record<string, string | number>; none?: true } } {
+ *  (hasShot false) gets shot.key NO_SHOT_TEXT_KEY and shot.none = true: the HUD leaves that line out. The exit line's
+ *  params: required, inserted, found (foundCount with the item kinds the survivors carry, and the per-kind inserted counts
+ *  when known; none given = inserted). */
+export function objectiveText(s: ObjectiveState, monster: MonsterKind, carried: readonly ItemKind[] = [], inserted?: Readonly<Partial<Record<ItemKind, number>>>): { exit: { key: string; params: Record<string, string | number> }; shot: { key: string; params: Record<string, string | number>; none?: true } } {
   const ex = EXIT_CFG[s.exit.kind];
   // a finale exit is done when its items are in (its exit door never opens: the round ends there)
   const done = s.exit.open || (!!ex.finale && s.exit.required > 0 && s.exit.inserted >= s.exit.required);
   const exitKey = done ? ex.openTextKey ?? 'obj.exit.open' : ex.textKey;
-  const exitText = { key: exitKey, params: { required: s.exit.required, inserted: s.exit.inserted } };
+  const exitText = { key: exitKey, params: { required: s.exit.required, inserted: s.exit.inserted, found: foundCount(s, carried, inserted) } };
   if (!hasShot(s)) return { exit: exitText, shot: { key: NO_SHOT_TEXT_KEY, params: {}, none: true } };
   const sc = SHOT_CFG[s.shot.kind];
   let shotKey = sc.textKey;
@@ -443,6 +472,16 @@ export function objectiveText(s: ObjectiveState, monster: MonsterKind): { exit: 
   for (const k of Object.keys(s.shot.params).sort()) params[k] = displayParam(s.shot.params[k]);
   return { exit: exitText, shot: { key: shotKey, params } };
 }
+/** The label of the exit's target (the panel, the card reader, the generator) for the client's prompt: what it still
+ *  takes, and a new label once the exit is open (the generator: 'running'). Key obj.panel.<panelKind>[.done] in
+ *  objectives.el.json; null when the target is not a panel (the finale's bell). */
+export function panelText(s: ObjectiveState): { key: string; params: Record<string, string | number> } | null {
+  const ex = EXIT_CFG[s.exit.kind];
+  if (!ex || ex.targetProp) return null;
+  return { key: `${PANEL_TEXT_PREFIX}${ex.panelKind}${s.exit.open ? '.done' : ''}`, params: { required: s.exit.required, inserted: s.exit.inserted } };
+}
+export const PANEL_TEXT_PREFIX = 'obj.panel.';
+
 /** objectives.el.json key of a shotless round's (hidden) shot line. */
 export const NO_SHOT_TEXT_KEY = 'obj.shot.none';
 

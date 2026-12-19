@@ -27,6 +27,14 @@ export class StatueBrain extends HunterBrain {
   private noise: { pos: Vec3; t: number } | null = null;
   private wasMoving = false;
   private repositions = 0;
+  /** Seconds since a survivor last observed it (it moves only after statue.moveAfterUnseenS). */
+  private sinceObs = 0;
+  /** Discrete steps: metres left of the current step, the pause after it. */
+  private stepLeft = 0;
+  private pauseT = 0;
+  /** Its rank among the bodies (id order) and, on the first body, the active count rolled for the round. */
+  private rank = 0;
+  private activeRoll = 0;
 
   constructor(init: BrainInit) {
     super(init);
@@ -53,6 +61,29 @@ export class StatueBrain extends HunterBrain {
 
   override frozen(): boolean { return this.observed; }
 
+  /** Round start: its rank among the bodies; the first body rolls how many start active (statue.activeStart[Solo]). */
+  override start(w: AIWorld): void {
+    super.start(w);
+    const ids = w.monsters().filter((m) => m instanceof StatueBrain).map((m) => m.id).sort();
+    this.rank = Math.max(0, ids.indexOf(this.id));
+    if (this.rank === 0) {
+      const a = w.solo ? (STATUE.activeStartSolo as Range) : [STATUE.activeStart, STATUE.activeStart];
+      this.activeRoll = this.rng.int(a[0], a[1]);
+    }
+  }
+
+  /** Only the first activeStart(+ addPerPeak per director peak) bodies may wake; the closing wakes them all. */
+  private isActive(w: AIWorld): boolean {
+    if (w.relentless) return true;
+    const first = w.monsters().find((m) => m instanceof StatueBrain && m.rank === 0) as StatueBrain | undefined;
+    const n = (first?.activeRoll ?? STATUE.activeStart) + w.peaks * STATUE.addPerPeak;
+    return this.rank < n;
+  }
+
+  /** The director's peaks wake bodies instead (isActive): no call, no staged sighting. */
+  override call(): boolean { return false; }
+  override stage(): boolean { return false; }
+
   override update(w: AIWorld, dt: number, heard: readonly HeardNoise[]): void {
     this.t = w.time;
     this.stateT += dt;
@@ -70,7 +101,7 @@ export class StatueBrain extends HunterBrain {
     }
     // Dormant in the arrival and, per body, for wakeS more seconds of play: what stood still while the survivors
     // looked around wakes up one by one, never all at once next to them.
-    if (w.phase === 'arrival' || w.phase === 'lobby' || w.phase === 'loading' || w.huntMode || (w.playTime < this.wakeS && !w.relentless)) {
+    if (w.phase === 'arrival' || w.phase === 'lobby' || w.phase === 'loading' || w.huntMode || (w.playTime < this.wakeS && !w.relentless) || !this.isActive(w)) {
       this.movedLast = 0;
       this.speedNow = 0;
       this.ai = 'dormant';
@@ -89,11 +120,15 @@ export class StatueBrain extends HunterBrain {
       this.speedNow = 0;
       this.pose = 'frozen';
       this.unseenT = 0;
+      this.sinceObs = 0;
+      this.stepLeft = 0;
+      this.pauseT = 0;
       this.wasMoving = false;
       this.catchLook = {};
       return;
     }
     this.unseenT += dt;
+    this.sinceObs += dt;
 
     // Where to go: relentless = the nearest survivor; else the nearest survivor it noticed; else the last noise.
     const sn = this.cfg.senses;
@@ -122,13 +157,26 @@ export class StatueBrain extends HunterBrain {
     // stand and creep closer by relocating while unseen. Ranked on last tick's distances: deterministic, no order bias.
     this.wantDist = goal && !w.relentless ? dist2(this.pos, goal) : goal ? 0 : Infinity;
     if (goal && !w.relentless && !this.mayMove(w)) { goal = null; this.ai = 'patrol'; }
+    // a body moves only after being unobserved for moveAfterUnseenS (a quick glance back resets it) and in discrete
+    // steps (stepM, then stepPauseS still); the closing (relentless) walks on
+    let holdStill = false;
+    if (goal && !w.relentless) {
+      if (this.sinceObs < STATUE.moveAfterUnseenS) holdStill = true;
+      else if (this.pauseT > 0) { this.pauseT -= dt; holdStill = true; }
+    }
 
-    if (goal) {
-      if (!this.wasMoving) this.newVariant();
+    if (goal && holdStill) {
+      this.movedLast = 0;
+      this.speedNow = 0;
+      this.wasMoving = false;
+    } else if (goal) {
+      if (!this.wasMoving || this.stepLeft <= 0) { this.newVariant(); this.stepLeft = this.rng.float(STATUE.stepM[0], STATUE.stepM[1]); }
       const r = this.moveTo(w, goal, speed, dt, false);
       if (!target && r !== 'moving' && r !== 'door') this.noise = null; // reached (or cannot reach) the noise
       this.wasMoving = this.movedLast > 0;
       if (this.wasMoving) this.unseenT = 0; // relocation is for bodies that stand unseen, not for walkers
+      this.stepLeft -= this.movedLast;
+      if (this.stepLeft <= 0 && !w.relentless) { this.pauseT = this.rng.float(STATUE.stepPauseS[0], STATUE.stepPauseS[1]); this.wasMoving = false; }
     } else {
       this.ai = 'patrol';
       this.movedLast = 0;
@@ -232,7 +280,7 @@ export class StatueBrain extends HunterBrain {
 
   override debug(): MonsterDebug {
     const d = super.debug();
-    d.detail = { ...d.detail, observed: this.observed, variant: this.variant, unseenT: round2(this.unseenT), repositionDue: round2(this.repositionDue), repositions: this.repositions, noise: this.noise };
+    d.detail = { ...d.detail, observed: this.observed, variant: this.variant, unseenT: round2(this.unseenT), repositionDue: round2(this.repositionDue), repositions: this.repositions, noise: this.noise, sinceObs: round2(this.sinceObs), rank: this.rank, activeRoll: this.activeRoll };
     return d;
   }
 }

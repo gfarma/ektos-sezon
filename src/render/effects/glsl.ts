@@ -25,6 +25,12 @@ float vignetteOf(vec2 uv, float radius, float strength) {
   float len = length(d);
   return 1.0 - clamp(strength, 0.0, 1.0) * smoothstep(radius * 0.45, radius * 1.55, len);
 }
+// 0 in the middle of the screen, 1 toward the edges (render.json post.proximity.centre): the monster you look at
+// is never hidden by the proximity distortion. r in screen heights from the centre (0.5 = top edge).
+float edgeMaskOf(vec2 uv) {
+  vec2 d = (uv - 0.5) * vec2(aspect, 1.0);
+  return smoothstep(${glslFloat(RCFG.post.proximity.centre.clearR)}, ${glslFloat(RCFG.post.proximity.centre.fullR)}, length(d));
+}
 `;
 
 /**

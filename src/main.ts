@@ -14,7 +14,7 @@ import {
 import {
   createHostSession, createSoloSession, joinSession, NetError, type HostStartOptions, type Profile, type Session, type SessionOptions,
 } from './net/session';
-import { normalizeRoomCode } from './net/roomcode';
+import { displayRoomCode, normalizeRoomCode, roomFromHash } from './net/roomcode';
 import type * as THREE from 'three';
 import type { Sim as SimClass } from './sim/sim';
 import type { GameEvent, RoundResult, RoundStart } from './sim/types';
@@ -134,8 +134,33 @@ export class App {
 
     if (this.params.autostart) { await this.autostart(); return; }
     await this.firstLaunch();
-    if (this.params.joinCode) { this.openJoin(this.params.joinCode); return; }
+    this.launched = true;
+    // an invite link (#join=CODE) joins by itself once the first-launch screens are done (BRIEF 4: open the link and
+    // land in the lobby); opening another link in this tab later (hashchange) does the same from the menu
+    window.addEventListener('hashchange', () => this.onHashChange());
+    const id = roomFromHash(location.hash);
+    if (id) { void this.joinFromLink(id); return; }
     this.menu();
+  }
+
+  /** the first-launch screens are done (a link opened before that waits for them) */
+  private launched = false;
+
+  private onHashChange(): void {
+    const id = roomFromHash(location.hash);
+    if (!id || !this.launched) return;
+    // only from outside a session: a lobby or a round is not left behind for a link
+    if (this.session && (this.screen === 'lobby' || this.screen === 'loading' || this.screen === 'round' || this.screen === 'debrief')) {
+      console.info(`[client] invite link ${id} ignored: already in a session`);
+      return;
+    }
+    void this.joinFromLink(id);
+  }
+
+  /** Join the room of an invite link, saying which room (its Greek code, as the lobby shows it). */
+  async joinFromLink(id: string): Promise<Session | null> {
+    this.ui.toast(t('client.join.link', { code: displayRoomCode(id) }), 'info');
+    return this.startJoin(id);
   }
 
   private async firstLaunch(): Promise<void> {
@@ -259,7 +284,9 @@ export class App {
 
   openJoin(code: string): void {
     this.screen = 'other';
-    this.ui.joinDialog(code, {
+    // a code is shown the way the lobby shows it (Greek letters), whatever form it came in
+    const id = code ? normalizeRoomCode(code) : null;
+    this.ui.joinDialog(id ? displayRoomCode(id) : code, {
       submit: (c) => void this.startJoin(c),
       cancel: () => this.menu(),
       normalize: normalizeRoomCode,
@@ -367,19 +394,36 @@ export class App {
     switch (ev.e) {
       case 'roundStart': void this.beginRound(ev.start); break;
       case 'roundEnd': this.onRoundEnd(ev.result); break;
-      case 'phase': if (ev.phase === 'lobby') { this.game?.endRound(); this.showLobby(); } break;
+      case 'phase': if (ev.phase === 'lobby') { this.game?.abortLoad(); this.game?.endRound(); this.showLobby(); } break;
       case 'hostLeft': this.onClosed('host_left'); break;
       default: break;
     }
   }
 
+  /** counts round starts: a build that finishes after its round ended (or after a newer start) is not shown */
+  private roundToken = 0;
+  /** the round token whose result (roundEnd) has arrived */
+  private endedToken = -1;
+
   private async beginRound(start: RoundStart): Promise<void> {
     if (!this.game) return;
+    const token = ++this.roundToken;
     this.disposeReel();
     this.screen = 'loading';
     this.lastResult = null;
+    this.lastRoundStart = start;
     try {
-      await this.game.startRound(start);
+      const built = await this.game.startRound(start);
+      // never a dead round: a build abandoned because its round ended (the debrief comes), the group went back to the
+      // lobby or a newer round began, shows nothing; a build that came up after its round ended waits for the debrief;
+      // one that finished under another screen (lobby, error) is dropped
+      if (!built || token !== this.roundToken) return;
+      // built after its result came: the debrief timer takes the stage for the reel; once the debrief is up there is
+      // nothing to play it in
+      // (the screen may have changed while the build awaited: read it afresh)
+      const now = this.screen as Screen;
+      if (this.endedToken === token) { if (now === 'debrief') this.game.endRound(); return; }
+      if (now !== 'loading') { this.game.endRound(); return; }
       this.screen = 'round';
       this.roundStartedAt = performance.now();
       this.frames.clear();
@@ -389,9 +433,15 @@ export class App {
     }
   }
 
+  /** the last roundStart this page saw (a debrief for a round that never finished loading here still has its roster) */
+  private lastRoundStart: RoundStart | null = null;
+
   private onRoundEnd(result: RoundResult): void {
     this.lastResult = result;
+    this.endedToken = this.roundToken;
     this.resultAt = this.session?.serverTime() ?? 0;
+    // still loading the round that just ended: stop building it, nothing of it will be played
+    if (this.game?.isLoading) this.game.abortLoad();
     const delay = TUNING.round.endScreenDelayS * 1000; // the catch cam / last moments play out first
     window.setTimeout(() => this.showDebrief(result), delay);
   }
@@ -400,9 +450,14 @@ export class App {
     const s = this.session;
     const g = this.game;
     if (!s || !g) return;
+    // a newer round began meanwhile ('again' before this page's debrief came up): this result is stale
+    if (this.lastResult !== result) return;
+    if (g.isLoading) g.abortLoad();
     const round = g.currentRound;
-    const roster = round?.start.roster ?? [];
-    const mode = round?.start.mode ?? 'coop';
+    // a round that never finished loading here still has its players (its roundStart)
+    const start = round?.start ?? this.lastRoundStart;
+    const roster = start?.roster ?? [];
+    const mode = start?.mode ?? 'coop';
     const notes = round ? [...round.model.notes] : [];
     // the level stays built: the reel replays the round inside it
     const stage = g.detachStage();
@@ -426,6 +481,8 @@ export class App {
     this.disposeReel();
     this.screen = 'debrief';
     const hostish = s.role !== 'client';
+    // the round's toasts (someone went down ...) do not stay over the debrief (nor its HUD, prompt or OSD)
+    this.ui.clear();
     const el = this.ui.debrief({
       outcome: result.outcome,
       mode,

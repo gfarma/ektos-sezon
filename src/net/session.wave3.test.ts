@@ -45,10 +45,12 @@ function record(s: Session): Rec {
 const kinds = (r: Rec) => r.events.map((e) => e.e).filter((k) => k !== 'scare' && k !== 'noise');
 const roundEnds = (r: Rec) => r.events.filter((e): e is { e: 'roundEnd'; result: RoundResult } => e.e === 'roundEnd');
 
+// loadHoldMaxS 0: these rounds' players mostly never send a first intent, so a round would wait for them (DECISIONS 22,
+// tested in session.wave4.test.ts); here it starts at once, as in wave 3.
 async function room(players: number, opts: FakeSimOptions = {}, cond: LinkConditions = {}) {
   const hub = new LoopbackHub();
   const sim = fakeSimFactory(opts);
-  const host = await createHostSession(prof('Host'), { transport: new LoopbackTransport(hub, cond), simFactory: sim, simHost: memoryAIHost(), ticker: 'interval' });
+  const host = await createHostSession(prof('Host'), { transport: new LoopbackTransport(hub, cond), simFactory: sim, simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
   const id = host.netStats().roomId!;
   const clients: Session[] = [];
   for (let i = 0; i < players - 1; i++) {
@@ -143,7 +145,7 @@ describe('an action that ends the round between two steps', () => {
 describe('a paused round still delivers what the Sim raises', () => {
   it('solo, paused: the round ended from outside any call goes out on the next tick (planted: paused ticks return early)', async () => {
     const sim = fakeSimFactory();
-    const solo = createSoloSession(prof('Solo'), { simFactory: sim, simHost: memoryAIHost(), ticker: 'interval' });
+    const solo = createSoloSession(prof('Solo'), { simFactory: sim, simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
     const rec = record(solo);
     solo.hostStart();
     await flush(500);
@@ -190,7 +192,7 @@ describe('RoundResult.reelStartAt', () => {
 
   it('solo: no network margin (the reel starts with the debrief); absent on nothing else', async () => {
     const sim = fakeSimFactory({ endAfterS: 1 });
-    const solo = createSoloSession(prof('Solo'), { simFactory: sim, simHost: memoryAIHost(), ticker: 'interval' });
+    const solo = createSoloSession(prof('Solo'), { simFactory: sim, simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
     const rec = record(solo);
     solo.hostStart();
     await flush(1500);
@@ -226,7 +228,7 @@ describe('Hunt needs hunt.json minPlayers (DECISIONS 14)', () => {
   it("below the minimum hostStart refuses with error 'hunt_needs_players' and starts nothing; at the minimum it starts; a refusal leaves a debrief alone", async () => {
     expect(HUNT_JSON.minPlayers).toBe(2);
     // solo: one player
-    const solo = createSoloSession(prof('Solo'), { simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval' });
+    const solo = createSoloSession(prof('Solo'), { simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
     const sr = record(solo);
     solo.hostSetup({ mode: 'hunt' });
     const warn = console.warn;
@@ -291,6 +293,7 @@ describe('silence: a page stalled by a long task is not a peer gone (net.json st
     host.hostStart();
     await flush(300);
     host.sendIntent(intent(1, 1));
+    for (const c of clients) c.sendIntent(intent(1, 1)); // wave 4: a page still loading its round would wait longer
     await flush(1500);
     sleepPage(10_000);
     await flush(500);
@@ -332,7 +335,9 @@ describe('silence: a peer loading its round (net.json loadSilenceS)', () => {
       const { hub, host, clients } = await room(2);
       const rec = record(clients[0]);
       host.hostStart();
-      await flush(2500); // a few pings: every pong says l = 1
+      await flush(10);
+      clients[0].sendIntent(intent(1, 1)); // wave 4: this page has loaded (only the host's game still loads)
+      await flush(2490); // a few pings: every pong says l = 1
       expect(clients[0].netStats().hostLoading).toBe(true);
       for (const l of hub.links) l.severed = true;
       const t0 = performance.now();
@@ -350,6 +355,7 @@ describe('silence: a peer loading its round (net.json loadSilenceS)', () => {
       host.hostStart();
       await flush(300);
       host.sendIntent(intent(1, 1));
+      clients[0].sendIntent(intent(1, 1)); // wave 4: this page has loaded too (while it loads it waits longer)
       await flush(2500);
       expect(clients[0].netStats().hostLoading).toBe(false);
       for (const l of hub.links) l.severed = true;

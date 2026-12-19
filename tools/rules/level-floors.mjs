@@ -3,7 +3,10 @@
 // the generator's literal sign keys exist; every floor with notes in notes.el.json can place them. Floors are read with
 // their 'extends' chain applied (as level/catalog.ts does); 'bands' plans name only existing templates (the start hall
 // a 'hall'); the exit's panel template holds a prop rule of that name; objective item kinds exist in props.json items;
-// zone kit pieces exist in kit.json pieces or kit.glb.
+// zone kit pieces exist in kit.json pieces or kit.glb. Door aim spheres (view.interact door / double / exit) never show a
+// prompt the Sim refuses (radius + margin <= objectives.json rules.interactSlackM: the prompt shows within
+// interactRange + radius of the centre, the Sim acts within interactRange + slack) and a level look from the standing
+// and the crouched eye (tuning.json) hits them; lightStates.oldTubeScale and the groups' overrides lie in (0, 1].
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -26,7 +29,9 @@ function resolved(floors, id, depth = 0) {
   return { ...b, ...d, params: mergeDeep(b.params, d.params), zones: { ...(b.zones ?? {}), ...(d.zones ?? {}) }, templates: { ...(b.templates ?? {}), ...(d.templates ?? {}) } };
 }
 
-export function check({ floors, props, materials, strings, notes, generatorSrc, kitPieces }) {
+const PROMPT_MARGIN_M = 0.05;
+
+export function check({ floors, props, materials, strings, notes, generatorSrc, kitPieces, objectives, tuning }) {
   const v = [];
   let checked = 0;
   const propKinds = new Set(Object.keys(props.props));
@@ -48,6 +53,20 @@ export function check({ floors, props, materials, strings, notes, generatorSrc, 
   for (const [slot, id] of Object.entries(floors.kitSlots)) if (!slot.startsWith('_')) mat(`kitSlots.${slot}`, id);
   if (floors.view?.chain) { mat('view.chain.material', floors.view.chain.material); mat('view.chain.padlockMaterial', floors.view.chain.padlockMaterial); }
   for (const k of Object.keys(floors.surfaces)) if (!k.startsWith('_')) prop('surfaces', k);
+  // item surfaces: only where a searching player looks (surfaceBand), and on top of the prop's collision (an item set
+  // into the solid box is out of sight and out of reach)
+  const band = floors.surfaceBand;
+  if (!Array.isArray(band) || band.length !== 2) v.push('surfaceBand: [min, max] missing');
+  for (const [k, sf] of Object.entries(floors.surfaces)) {
+    if (k.startsWith('_') || !props.props[k] || !band) continue;
+    checked++;
+    const pc = props.props[k];
+    const y = sf.y === 'top' ? pc.size[1] : sf.y;
+    if (!(y >= band[0] && y <= band[1])) v.push(`surfaces.${k}: height ${y} m outside surfaceBand [${band[0]}, ${band[1]}]`);
+    const cols = pc.col ?? null;
+    const top = cols ? Math.max(...cols.map((c) => c[4])) : pc.size[1];
+    if (cols && cols.length && y < top - 1e-6) v.push(`surfaces.${k}: height ${y} m is inside its collision box (top ${top} m)`);
+  }
   for (const fid of Object.keys(floors.floors)) {
     const f = resolved(floors, fid);
     if (!f || !f.templates || !f.generator) continue;
@@ -99,6 +118,19 @@ export function check({ floors, props, materials, strings, notes, generatorSrc, 
       if (!hasKey(to)) v.push(`${fid}.params.signKeys: no string '${to}'`);
     }
   }
+  // door prompts: never one E would not act on, always hit by a level look (standing / crouched)
+  const slack = objectives.rules.interactSlackM, eyes = [tuning.player.eyeStand, tuning.player.eyeCrouch];
+  for (const k of ['door', 'double', 'exit']) {
+    const a = floors.view?.interact?.[k];
+    checked++;
+    if (!a) { v.push(`view.interact.${k} missing`); continue; }
+    if (!(a.radius + PROMPT_MARGIN_M <= slack + 1e-9)) v.push(`view.interact.${k}: radius ${a.radius} m + ${PROMPT_MARGIN_M} > interactSlackM ${slack} (the prompt shows where the Sim refuses E)`);
+    for (const e of eyes) if (!(Math.abs(e - a.y) < a.radius)) v.push(`view.interact.${k}: a level look from the eye at ${e} m misses the sphere (y ${a.y}, r ${a.radius})`);
+  }
+  // weak old tubes: a share of the kind's intensity
+  const scales = [['lightStates', floors.lightStates.oldTubeScale], ['lightStates.emergency', floors.lightStates.emergency?.oldTubeScale]];
+  for (const fid of Object.keys(floors.floors)) for (const [zid, z] of Object.entries(floors.floors[fid].zones ?? {})) if (z?.lights) scales.push([`${fid}.zones.${zid}.lights`, z.lights.oldTubeScale]);
+  for (const [where, x] of scales) { checked++; if (x !== undefined && !(x > 0 && x <= 1)) v.push(`${where}.oldTubeScale ${x} outside (0, 1]`); }
   // literal sign keys in the generator
   for (const m of generatorSrc.matchAll(/'(sign\.[a-z_.]+)'/g)) { checked++; if (!hasKey(m[1])) v.push(`generator.ts: no string '${m[1]}'`); }
   // notes: every note's floor resolves to a buildable floor
@@ -133,14 +165,18 @@ function load() {
     notes: read('src/config/notes.el.json'),
     strings,
     generatorSrc: readFileSync('src/level/generator.ts', 'utf8'),
+    objectives: read('src/config/objectives.json'),
+    tuning: read('src/config/tuning.json'),
     kitPieces: kitPieceNames(),
   };
 }
 
 export function run() { return check(load()); }
 
-/** Seven planted violations, every one must be reported: a prop kind, a material, a sign key, a plan template, a panel
- *  template without its prop rule, a zone kit piece, a sign key remap target. */
+/** Eleven planted violations, every one must be reported: a prop kind, a material, a sign key, a plan template, a panel
+ *  template without its prop rule, a zone kit piece, a sign key remap target, an item surface below the band, the first
+ *  wave-4 door sphere (r 0.75: 'E' shown up to 2.85 m, the Sim acts within 2.7), wave 3's (y 1.0 / r 0.6: a level look
+ *  from the standing eye passes over it), an old tube brighter than new. */
 export function selftest() {
   const d = load();
   d.floors.floors.lobby.templates.guest_room.props.push({ kind: 'no_such_prop', at: 'wall' });
@@ -150,8 +186,12 @@ export function selftest() {
   d.floors.floors.basement.params.panel.template = 'kitchen';
   d.floors.floors.lobby.zones.stair.pieces.leaf = 'KIT_no_such_leaf';
   d.floors.floors.finale.params.signKeys = { 'sign.directory': 'sign.no_such_remap' };
+  d.floors.surfaces.coffee_table = { y: 'top', offset: [0, 0], area: [0.4, 0.18] }; // 0.45 m: below the band (wave 3)
+  d.floors.view.interact.door = { y: 1.15, radius: 0.75 };
+  d.floors.view.interact.exit = { y: 1.0, radius: 0.55 };
+  d.floors.floors.pool.zones.spa.lights = { ...d.floors.floors.pool.zones.spa.lights, oldTubeScale: 1.4 };
   const r = check(d);
-  const want = ['no_such_prop', 'no_such_material', 'sign.no_such_key', 'no_such_template', "no prop rule named 'panel'", 'KIT_no_such_leaf', 'sign.no_such_remap'];
+  const want = ['no_such_prop', 'no_such_material', 'sign.no_such_key', 'no_such_template', "no prop rule named 'panel'", 'KIT_no_such_leaf', 'sign.no_such_remap', 'surfaces.coffee_table: height', 'view.interact.door: radius 0.75', 'view.interact.exit: a level look from the eye at 1.62', 'pool.zones.spa.lights.oldTubeScale 1.4'];
   const missed = want.filter((w) => !r.violations.some((x) => x.includes(w)));
   return { checked: r.checked, violations: missed.length ? [] : r.violations };
 }

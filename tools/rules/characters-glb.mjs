@@ -12,7 +12,11 @@
 //   survivor material M_<slot> (Blender's '.001' suffix ignored); the normal and wrong face meshes of the clerk and the
 //   survivor (the Guest in 214 wears it) exist;
 // - every monsters.json model resolves (anim.json monsterViews.modelAlias) to a characters.glb node with a presenter;
-// - first-person arms: CHR_fp_arm_R / _L are plain meshes (no skin) with an ANCHOR_fp_hand_<side> child each.
+// - first-person arms: CHR_fp_arm_R / _L are plain meshes (no skin) with an ANCHOR_fp_hand_<side> child each;
+// - the realistic heads (wave 4): every <node>_face_normal / _wrong of the clerk and the survivor is a whole head of at
+//   most HEAD_TRIS triangles (eyes included) with UVs and tangents, a skin material carrying a colour map AND a normal
+//   map, and an eyeball material with a colour map; every map at most MAX_TEX px a side; the bodies carry no maps;
+//   every tangent finite and of unit length (the eye sockets' faces sample a tiny UV block: no degenerate tangents).
 import { readFileSync } from 'node:fs';
 import { NodeIO } from '@gltf-transform/core';
 
@@ -26,6 +30,39 @@ export const BONES = [
 const BUDGET = { CHR_survivor: 8000, CHR_clerk: 9000, CHR_pool_lady: 9000, CHR_mannequin: 6000 };
 const FP_BUDGET = 3000;
 const FACES = { CHR_clerk: ['CHR_clerk_face_normal', 'CHR_clerk_face_wrong'], CHR_survivor: ['CHR_survivor_face_normal', 'CHR_survivor_face_wrong'] };
+export const HEAD_TRIS = 3000;
+export const MAX_TEX = 1024;
+
+/** One head mesh node (a face node): triangles, per-material maps, UV/tangent presence, broken tangents. */
+export function measureHead(node) {
+  let tris = 0, uv = true, tangent = true, badTangents = 0;
+  const mats = [];
+  for (const n of [node, ...descendants(node)]) {
+    const m = n.getMesh();
+    if (!m) continue;
+    for (const prim of m.listPrimitives()) {
+      const idx = prim.getIndices();
+      tris += (idx ? idx.getCount() : prim.getAttribute('POSITION').getCount()) / 3;
+      if (!prim.getAttribute('TEXCOORD_0')) uv = false;
+      const tan = prim.getAttribute('TANGENT');
+      if (!tan) tangent = false;
+      else {
+        const a = tan.getArray();
+        for (let i = 0; i < a.length; i += 4) {
+          const l = Math.hypot(a[i], a[i + 1], a[i + 2]);
+          if (!Number.isFinite(l) || Math.abs(l - 1) > 0.05 || Math.abs(Math.abs(a[i + 3]) - 1) > 1e-3) badTangents++;
+        }
+      }
+      const mat = prim.getMaterial();
+      const size = (t) => (t ? t.getSize() : null);
+      mats.push({
+        name: (mat?.getName() ?? '').replace(/\.\d+$/, ''),
+        color: size(mat?.getBaseColorTexture() ?? null), normal: size(mat?.getNormalTexture() ?? null),
+      });
+    }
+  }
+  return { tris, uv, tangent, badTangents, mats };
+}
 const json = (p) => JSON.parse(readFileSync(p, 'utf8'));
 
 function descendants(n, out = []) {
@@ -143,11 +180,36 @@ export function check(doc, cfg) {
       if (!surv.mats.includes(`M_${s}`)) violations.push(`CHR_survivor: no material M_${s} for outfit colour '${s}'`);
     }
   }
+  const heads = [];
   for (const [node, faces] of Object.entries(FACES)) {
     const r = reports.find((x) => x.node === node);
     if (r) for (const f of faces) {
       checked++;
-      if (!r.meshes.includes(f)) violations.push(`${node}: ${f} missing`);
+      if (!r.meshes.includes(f)) { violations.push(`${node}: ${f} missing`); continue; }
+      const h = measureHead(doc.getRoot().listNodes().find((x) => x.getName() === f));
+      heads.push({ node: f, ...h });
+      const v = (cond, msg) => { checked++; if (!cond) violations.push(`${f}: ${msg}`); };
+      v(h.tris <= HEAD_TRIS, `${h.tris} triangles > ${HEAD_TRIS} (head with its eyes)`);
+      v(h.uv, 'a primitive without TEXCOORD_0');
+      v(h.tangent, 'a primitive without TANGENT (the normal map needs the baker\'s tangents)');
+      v(h.badTangents === 0, `${h.badTangents} tangents not finite and of unit length`);
+      const skin = h.mats.find((m) => m.name.startsWith('M_skin'));
+      const eye = h.mats.find((m) => m.name.startsWith('M_eyeball'));
+      v(!!skin?.color && !!skin?.normal, `skin material ${skin?.name ?? '(none)'} lacks a colour map or a normal map`);
+      v(!!eye?.color, 'no eyeball material with a colour map');
+      const sizes = h.mats.flatMap((m) => [m.color, m.normal]).filter(Boolean);
+      v(sizes.every(([w, hh]) => w <= MAX_TEX && hh <= MAX_TEX), `a map larger than ${MAX_TEX}px: ${JSON.stringify(sizes)}`);
+    }
+  }
+  // the bodies (everything that is not a head) carry no maps
+  for (const c of ['CHR_survivor', 'CHR_clerk', 'CHR_pool_lady', 'CHR_mannequin']) {
+    const root = doc.getRoot().listNodes().find((n) => n.getName() === c);
+    if (!root) continue;
+    for (const n of descendants(root)) {
+      if (!n.getMesh() || /_face_(normal|wrong)$/.test(n.getName())) continue;
+      checked++;
+      const tex = n.getMesh().listPrimitives().some((pr) => pr.getMaterial()?.getBaseColorTexture() || pr.getMaterial()?.getNormalTexture());
+      if (tex) violations.push(`${n.getName()}: a body mesh with a texture map (only the heads carry maps)`);
     }
   }
   // monsters.json models -> characters.glb nodes with a presenter (anim.json monsterViews)
@@ -178,7 +240,7 @@ export function check(doc, cfg) {
   }
   checked++;
   if (fpTris > FP_BUDGET) violations.push(`first-person arms ${fpTris} triangles > ${FP_BUDGET}`);
-  return { checked, violations, reports, fpTris };
+  return { checked, violations, reports, fpTris, heads };
 }
 
 export function configs() {
@@ -199,7 +261,8 @@ export async function run() {
  * Planted: a vertex 5 cm under the floor, a renamed joint, a broken weight, a missing part, the survivor's armature
  * node lowered 5 cm (only visible through the joint matrices), a moved skinned mesh node, a suffixed material name,
  * the survivor's wrong face missing, the lady's head joint 4 cm high, a first-person anchor renamed, a monster model
- * that resolves to nothing. Must report all.
+ * that resolves to nothing; wave 4: the Clerk's naked-eye head without its normal map, the survivor's head without
+ * UVs (TEXCOORD_0 dropped), the Clerk's camcorder head without its eyeball map. Must report all.
  */
 export async function selftest() {
   const io = new NodeIO();
@@ -228,6 +291,15 @@ export async function selftest() {
   const ladyHead = lady && descendants(lady).find((n) => n.getName() === 'head');
   if (ladyHead) { const h = ladyHead.getTranslation(); ladyHead.setTranslation([h[0], h[1] + 0.04, h[2]]); }
   root.listNodes().find((n) => n.getName() === 'ANCHOR_fp_hand_L')?.setName('ANCHOR_fp_hand_left');
+  // wave 4 heads
+  const prims = (name) => { const n = root.listNodes().find((x) => x.getName() === name); return n ? [n, ...descendants(n)].flatMap((d) => d.getMesh()?.listPrimitives() ?? []) : []; };
+  for (const pr of prims('CHR_clerk_face_normal')) { const m = pr.getMaterial(); if (m?.getName().startsWith('M_skin')) m.setNormalTexture(null); }
+  for (const pr of prims('CHR_survivor_face_normal')) pr.setAttribute('TEXCOORD_0', null);
+  for (const pr of prims('CHR_clerk_face_wrong')) { const m = pr.getMaterial(); if (m?.getName().startsWith('M_eyeball')) m.setBaseColorTexture(null); }
+  for (const pr of prims('CHR_clerk_face_normal')) {   // (the survivor's wrong face is renamed away above)
+    const tan = pr.getAttribute('TANGENT');
+    if (tan) { const a = tan.getArray().slice(); a[0] = NaN; a[5] = 0; a[6] = 0; a[4] = 0; tan.setArray(a); }
+  }
   const cfg = configs();
   cfg.monsters = { ...cfg.monsters, pool_lady: { ...cfg.monsters.pool_lady, model: 'CHR_pool_lady_gone' } };
   return check(doc, cfg);

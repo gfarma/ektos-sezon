@@ -11,10 +11,13 @@ Output
                   CHR_pool_lady (armature) > CHR_pool_lady_body (robe, swimsuit, bare feet, wet hair over the face)
                   CHR_mannequin (armature) > CHR_mannequin_body (featureless dummy with seams)
                   CHR_fp_arms   (empty)    > CHR_fp_arm_<R|L> (plain mesh) > ANCHOR_fp_hand_<R|L> (the held item's grip)
-                  Skins on, no animations, no textures. Each armature has exactly the 22 bones in BONES.
-                  *_face_wrong: the camcorder face (build_wrong_face): an ashen grey mask over the head and a grey
-                  sleeve down the neck into the collar (no colour seam at the jaw), black hollows too far apart and
-                  at different heights, a smile split almost ear to ear, the features slid off the face.
+                  Skins on, no animations. Each armature has exactly the 22 bones in BONES.
+                  *_face_normal / *_face_wrong (wave 4): each is a WHOLE realistic head (skull, face, ears, neck down
+                  into the collar, two eyeball caps): sculpted as a signed distance field, baked (Cycles) into a
+                  1024 colour map and a 1024 tangent normal map, decimated to <= 3k triangles (build_realistic_head).
+                  The wrong (camcorder) head is the same mesh warped (eyes lower and further apart, the smile stretched,
+                  the lower face slid) with its own colour map, darker eyes, the shared normal map. Only the heads
+                  carry maps; the survivor's colour map holds multipliers (the client applies the outfit's skin).
   rig.json        what the GLB cannot carry, per rig (survivor, clerk, lady, mannequin): head length (top of head),
                   eye point, hand grip anchors. Written by this script; never edited by hand.
   --preview       Eevee renders: lineup, every face variant, the heads, the first-person arms holding held.glb items.
@@ -34,7 +37,9 @@ import re
 import struct
 import sys
 
+import bmesh
 import bpy
+import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
@@ -55,7 +60,8 @@ OUT_GLB = arg("--out", os.path.join(REPO, "public", "assets", "models", "charact
 OUT_RIG = arg("--rig", os.path.join(REPO, "src", "client", "avatar", "rig.json"))
 PREVIEW = arg("--preview")
 AUTOPROBE = arg("--autoweights-probe")
-PLANT_FAIL = "--plant-fail" in ARGS  # test hook: a failing check must leave the previous outputs untouched
+PLANT_FAIL = "--plant-fail" in ARGS
+HEADS_ONLY_PREVIEW = "--heads-preview-only" in ARGS  # test hook: a failing check must leave the previous outputs untouched
 
 BONES = [
     "root", "pelvis", "spine", "chest", "neck", "head",
@@ -467,13 +473,8 @@ SURVIVOR = dict(
         "M_skin_wrong": ("#b9bcb8", 0.6, 0.0), "M_void": ("#000000", 1.0, 0.0), "M_socket": ("#262422", 0.95, 0.0),
         "M_lip_wrong": ("#8d8a88", 0.6, 0.0),
     },
-    # the Guest in 214's camcorder face (build_wrong_face); u/v in metres on the head (u + = character's left)
-    wrong=dict(eye_L=(0.040, -0.010, 0.16, (0.0, 0.0)), eye_R=(0.044, -0.022, -0.12, (0.003, -0.003)),
-               eye_r=(0.021, 0.017), socket_scale=(1.3, 1.4), nose=(0.0, -0.036, 0.8, 0.28),
-               slide=(0.009, -0.007, 0.09),
-               smile=dict(v0=-0.074, half_w=0.086, corner_rise=0.034, lip_up=0.0026, lip_lo=0.0030, seam_w=0.0050,
-                          seam_ext=0.010, split_open=0.021, skew=0.003, n=19),
-               mask_add=0.0006, mask_tuck=0.05, ear_size=1.03, decal_lift=0.0016),
+    # build_realistic_head: the local head frame's origin (between the eyeballs) in the character's space
+    head_origin=(0.0, -0.079, 1.628),
 )
 
 CLERK = dict(
@@ -485,20 +486,14 @@ CLERK = dict(
     foot_fwd=0.15, ball_z=0.022, toe_len=0.085,
     head=dict(c=(0.0, 0.0, 1.945), rx=0.071, ry_f=0.100, ry_b=0.104, rz_t=0.105, rz_b=0.125, jaw=0.34),
     mats={
-        "M_skin": ("#c9bfad", 0.5, 0.0), "M_uniform": ("#5a2a2c", 0.8, 0.0), "M_shirt": ("#d3cbb8", 0.75, 0.0),
-        "M_hair": ("#1c1a18", 0.45, 0.0), "M_eye": ("#090808", 0.3, 0.0), "M_mouth": ("#8c5f58", 0.55, 0.0),
+        "M_skin": ("#a19b92", 0.40, 0.0), "M_uniform": ("#5a2a2c", 0.8, 0.0), "M_shirt": ("#d3cbb8", 0.75, 0.0),
+        "M_hair": ("#1c1a18", 0.58, 0.0), "M_eye": ("#090808", 0.3, 0.0), "M_mouth": ("#8c5f58", 0.55, 0.0),
         "M_brass": ("#b08d3c", 0.35, 0.9), "M_trousers": ("#211f22", 0.8, 0.0), "M_shoes": ("#0c0c0d", 0.22, 0.0),
         "M_sclera": ("#d8d1c2", 0.4, 0.0),
-        "M_skin_wrong": ("#a9aaa2", 0.6, 0.0), "M_void": ("#000000", 1.0, 0.0), "M_socket": ("#262422", 0.95, 0.0),
-        "M_lip_wrong": ("#8d8a88", 0.6, 0.0),
+        "M_skin_wrong": ("#8c8d86", 0.6, 0.0),
     },
-    # the camcorder face (BRIEF 10), build_wrong_face; the normal face is build_face('normal')
-    wrong=dict(eye_L=(0.042, 0.004, 0.18, (0.0, 0.0)), eye_R=(0.046, -0.010, -0.10, (0.003, -0.003)),
-               eye_r=(0.023, 0.0185), socket_scale=(1.3, 1.4), nose=(0.0, -0.032, 0.9, 0.28),
-               slide=(0.010, -0.008, 0.10),
-               smile=dict(v0=-0.066, half_w=0.088, corner_rise=0.036, lip_up=0.0028, lip_lo=0.0032, seam_w=0.0050,
-                          seam_ext=0.010, split_open=0.023, skew=0.004, n=19),
-               mask_add=0.0006, mask_tuck=0.05, ear_size=1.08 * 1.03, decal_lift=0.0016),
+    # the camcorder face (BRIEF 10) is the realistic head warped (head_clerk()['warp']); origin as the survivor's
+    head_origin=(0.0, -0.081, 1.927),
 )
 
 # The Lady at the Pool: 1.70 m, barefoot, a faded hotel bathrobe over a modest one-piece, long wet hair over the face.
@@ -841,6 +836,56 @@ def shell(mb, shape, center, dirs, faces, scale, add, lo, mat, wfn, smooth=True,
         mb.face(ids, mat, center, smooth)
 
 
+# the hair shell: finer than the hats' (a chord between two border vertices 18 deg apart sank ~0.9 mm into the convex
+# scalp: the skin poked through along the hairline in a zigzag); its border sits HAIR_EDGE over the scalp, more than
+# the chord sag at 11 deg (~0.35 mm), so it never crosses the skin
+HAIR_DIRS = (32, 16)
+HAIR_EDGE = 0.0006
+
+
+def hair_lumps(d):
+    """smooth deterministic bumps over the sphere of directions, about -1..1: hair is not a turned cap"""
+    return (math.sin(7.1 * d.x + 1.9 * d.z + 0.6) * math.sin(6.3 * d.y - 2.3 * d.x + 1.1)
+            + 0.6 * math.sin(11.3 * d.z + 4.1 * d.y + 2.0) * math.sin(9.7 * d.x + 0.4)) / 1.3
+
+
+def hair_shell(mb, shape, center, dirs, faces, scale, add, lo, mat, wfn, band=0.10, edge_add=-0.0015, hi=None,
+               vol=0.0, lump=0.0):
+    """shell() whose thickness tapers to edge_add over `band` (in dir.z) above the hairline lo(dir): the hair lies on
+    the scalp at its edge instead of ending in a step; edge_add < 0 sinks the very edge under the skin, so the
+    hairline seen is where the shell crosses the scalp (smooth) and not the shell's stepped border. vol (m) adds
+    volume toward the crown, lump (m) gentle bumps (hair_lumps), both zero at the edge."""
+    def inside(d):
+        return lo(d) <= d.z <= (hi(d) if hi else 2.0)
+
+    def clip(d):
+        z = min(max(d.z, lo(d)), hi(d) if hi else 2.0)
+        xy = math.hypot(d.x, d.y)
+        if xy < 1e-9:
+            return d
+        r = math.sqrt(max(0.0, 1.0 - z * z))
+        return Vector((d.x / xy * r, d.y / xy * r, z))
+
+    idmap = {}
+    for f in faces:
+        if not any(inside(dirs[i]) for i in f):
+            continue
+        ids = []
+        for i in f:
+            if i not in idmap:
+                d = dirs[i] if inside(dirs[i]) else clip(dirs[i])
+                w = smoothstep(lo(d), lo(d) + band, d.z)
+                p = shape(d)
+                p = center + (p - center) * (1.0 + (scale - 1.0) * w)
+                extra = vol * smoothstep(lo(d) + band, lo(d) + band + 0.45, d.z) + lump * hair_lumps(d) * w
+                p = p + (p - center).normalized() * (edge_add + (add - edge_add) * w + extra)
+                idmap[i] = mb.v(p, wfn(p))
+            ids.append(idmap[i])
+        if len(set(ids)) < 3 or len({tuple(round(c, 6) for c in mb.co[i]) for i in ids}) < 3:
+            continue
+        mb.face(ids, mat, center, True)
+
+
 def build_head(mb, P, mat_skin):
     H = P["head"]
     shape = head_shape(H)
@@ -868,14 +913,23 @@ def build_ears(mb, P, mat, size=1.0):
         ellipsoid(mb, ec, (ax, ay, az), (0.011 * size, 0.019 * size, 0.030 * size), mat, wfn, 8, 6, ref=ec - ax * 0.01)
 
 
-def hairline(front, side, back):
-    """threshold on dir.z as a function of the azimuth: front (-Y), sides, back (+Y)"""
+def hairline(front, side, back, temple=0.0):
+    """threshold on dir.z as a function of the azimuth: front (-Y), sides, back (+Y); temple raises it a little
+    either side of the forehead (a hairline is not a cap's rim)"""
     def h(d):
         xy = math.hypot(d.x, d.y) or 1e-6
         fr = max(0.0, -d.y / xy)
         bk = max(0.0, d.y / xy)
-        return side + (front - side) * fr ** 1.5 + (back - side) * bk ** 1.2
+        az = math.atan2(abs(d.x), -d.y)
+        return side + (front - side) * fr ** 1.5 + (back - side) * bk ** 1.2 + temple * math.exp(-((az - 0.75) / 0.22) ** 2)
     return h
+
+
+def hair_line_of(H, raise_=True):
+    """the hairline of H: painted (raise_=False) or the hair shell's border (shell_raise higher)"""
+    hh = H["hair"]
+    r = hh["shell_raise"] if raise_ else 0.0
+    return hairline(hh["line"][0] + r, hh["line"][1] + r, hh["line"][2] + r, hh.get("temple", 0.0))
 
 
 def nose(mb, proj, u, v, size, mat, wfn, tilt=0.0):
@@ -916,46 +970,1470 @@ def smile(mb, proj, v0, half_w, corner_rise, lip_up, lip_lo, seam_w, seam_ext, m
     decal_band(mb, proj, sc, sw, mat_seam, wfn, 0.0020 + lift)
 
 
-def neck_sleeve(fm, W, pts, radii, ry_scale, add=0.0010):
-    """the camcorder face's grey skin over the body's neck tube (same path, add metres out, neck weights): its lower
-    end is inside the collar, so the grey never meets the warm skin where it can be seen"""
-    tube(fm, pts, [r + add for r in radii], ["M_skin_wrong"] * (len(pts) - 1), W.neck, 12, hint=Vector((1, 0, 0)),
-         ry_scale=ry_scale)
+# ───────────────────────────── realistic heads (wave 4) ─────────────────────────────
+# The survivor's and the Clerk's heads are sculpted as a signed distance field (numpy): skull, brow, cheekbones,
+# jaw, nose, lips, eyelids around a real eyeball socket, ears, neck. The field is meshed with surface nets (~1 mm),
+# painted per vertex (skin variation, lips, brows, sockets), ambient occlusion is baked into that paint (Cycles),
+# then a symmetric decimation gives the game mesh (<= 3k triangles with the eyes), which gets its own UV layout and
+# two baked maps: a tangent-space normal map (forms + pores) and a colour map. The camcorder ("wrong") head is the
+# SAME mesh and UVs warped (eyes lower and further apart, the smile stretched, the lower face slid) with its own
+# colour bake; it shares the normal map. Eyeballs are separate caps with a painted iris and a wet material.
+# Local head frame: origin between the eyeball centres, +x = the character's left, +y = back, +z = up (metres).
+
+F32 = np.float32
 
 
-def build_wrong_face(fm, P, proj, shape, hc, dirs, faces, hair_hi, wfn):
-    """The face only the camcorder sees (BRIEF 10): a greyer skin mask over the whole head below the hair, black
-    eye hollows too far apart and at different heights, a smile split almost ear to ear, every feature slid a
-    little off the face (down and to the character's left, rotated). Uncanny, no blood. Parameters: P['wrong']."""
-    Wf = P["wrong"]
-    # greyer skin: a shell 0.8 mm over the head, tucked under the hair (hair_hi raised), and greyer ears on top
-    lift = Wf["mask_tuck"]
-    shell(fm, shape, hc, dirs, faces, 1.0, Wf["mask_add"], lambda d: -2.0, "M_skin_wrong", wfn,
-          hi=lambda d: hair_hi(d) + lift)
-    build_ears(fm, P, "M_skin_wrong", Wf["ear_size"])
-    du, dv, rot = Wf["slide"]
-    cr, sr = math.cos(rot), math.sin(rot)
+def _len(v):
+    return np.sqrt(np.einsum("ij,ij->i", v, v))
 
-    def slid(u, v, extra=(0.0, 0.0)):
-        """the feature layout slides off the face: rotate about the face centre, then shift"""
-        return (u * cr - v * sr + du + extra[0], u * sr + v * cr + dv + extra[1])
-    # black hollows: a dark socket ring under each void; the right eye sits lower and slid further than the left
-    for sx, (eu, ev, erot, slide2) in (( 1.0, Wf["eye_L"]), (-1.0, Wf["eye_R"])):
-        cu, cv = slid(sx * eu, ev, slide2)
-        ru, rv = Wf["eye_r"]
-        su, sv = Wf["socket_scale"]
-        # decals sit well above the mask: a flat decal triangle across a crease of the head dips ~0.8 mm
-        decal_ellipse(fm, proj, cu, cv - rv * 0.15, ru * su, rv * sv, "M_socket", wfn, Wf["decal_lift"] + 0.0004, seg=16, rings_n=3, rot=erot)
-        decal_ellipse(fm, proj, cu, cv, ru, rv, "M_void", wfn, Wf["decal_lift"] + 0.0010, seg=16, rings_n=3, rot=erot)
-    nu, nv_, nsize, ntilt = Wf["nose"]
-    nc = slid(nu, nv_)
-    nose(fm, proj, nc[0], nc[1], nsize, "M_skin_wrong", wfn, tilt=ntilt)
-    S = Wf["smile"]
-    # the smile is laid along the slid frame: sample its centre curve there, then hand it to smile() through skew
-    v0 = slid(0.0, S["v0"])[1]
-    smile(fm, proj, v0, S["half_w"], S["corner_rise"], S["lip_up"], S["lip_lo"], S["seam_w"], S["seam_ext"],
-          "M_lip_wrong", "M_void", wfn, n=S["n"], split_open=S["split_open"], skew=S["skew"] + math.tan(rot) * S["half_w"],
-          u0=slid(0.0, S["v0"])[0], lift=Wf["decal_lift"])
+
+def smin(a, b, k):
+    if k <= 0:
+        return np.minimum(a, b)
+    h = np.maximum(k - np.abs(a - b), 0.0) / k
+    return np.minimum(a, b) - h * h * k * 0.25
+
+
+def smax(a, b, k):
+    return -smin(-a, -b, k)
+
+
+def axes_rows(fwd, up=(0, 0, 1)):
+    """rows = (side, fwd, up) of a frame: local = (P - c) @ M.T"""
+    f = np.asarray(fwd, float)
+    f = f / np.linalg.norm(f)
+    u = np.asarray(up, float)
+    u = u - f * u.dot(f)
+    u = u / np.linalg.norm(u)
+    return np.array([np.cross(u, f), f, u])
+
+
+def sd_ellipsoid(P, c, r, M=None):
+    q = P - np.asarray(c, F32)
+    if M is not None:
+        q = q @ np.asarray(M, F32).T
+    r = np.asarray(r, F32)
+    k0 = _len(q / r)
+    k1 = _len(q / (r * r))
+    return k0 * (k0 - 1.0) / np.maximum(k1, 1e-9)
+
+
+def sd_sphere(P, c, r):
+    return _len(P - np.asarray(c, F32)) - r
+
+
+def sd_capsule(P, a, b, ra, rb=None):
+    a = np.asarray(a, F32)
+    b = np.asarray(b, F32)
+    rb = ra if rb is None else rb
+    pa = P - a
+    ba = b - a
+    h = np.clip(pa @ ba / float(ba @ ba), 0.0, 1.0)
+    return _len(pa - h[:, None] * ba) - (ra + (rb - ra) * h)
+
+
+def sd_polyline(P, pts, radii):
+    d = None
+    for i in range(len(pts) - 1):
+        e = sd_capsule(P, pts[i], pts[i + 1], radii[i], radii[i + 1])
+        d = e if d is None else np.minimum(d, e)
+    return d
+
+
+class Box:
+    """influence box of a feature (padded): it is evaluated only for points inside"""
+
+    def __init__(self, lo, hi, pad=0.02):
+        self.lo = np.asarray(lo, F32) - pad
+        self.hi = np.asarray(hi, F32) + pad
+
+    def mask(self, P):
+        return np.all((P >= self.lo) & (P <= self.hi), axis=1)
+
+
+def sdf_apply(d, P, box, fn, op, k):
+    m = box.mask(P)
+    if not m.any():
+        return d
+    v = fn(P[m])
+    if op == "union":
+        d[m] = smin(d[m], v, k)
+    else:
+        d[m] = smax(d[m], -v, k)
+    return d
+
+
+def mirrored(fn):
+    """a left-side feature (x > 0) evaluated on both sides"""
+    def g(Q):
+        Q = Q.copy()
+        Q[:, 0] = np.abs(Q[:, 0])
+        return fn(Q)
+    return g
+
+
+def lid_curves(E):
+    A0, A1 = E["a_med"], E["a_lat"]
+
+    def curves(a):
+        t = np.clip((a - (A0 + A1) * 0.5) / ((A1 - A0) * 0.5), -1.0, 1.0)
+        tilt = E["tilt"] * t
+        up = E["up"] * np.power(np.maximum(1.0 - t * t, 0.0), E["up_pow"]) * (1.0 - E["up_skew"] * t) + tilt
+        lo = -E["lo"] * np.power(np.maximum(1.0 - t * t, 0.0), E["lo_pow"]) * (1.0 + E["lo_skew"] * t) + tilt
+        return t, up, lo
+    return curves
+
+
+def eye_angles(Q, e):
+    """about the left eye centre e: a (+ = lateral), b (+ = up), radius"""
+    v = Q - np.asarray(e, F32)
+    r = _len(v)
+    return np.arctan2(v[:, 0], -v[:, 1]), np.arcsin(np.clip(v[:, 2] / np.maximum(r, 1e-9), -1, 1)), r
+
+
+def lip_curves(M):
+    w = M["half_w"]
+    up, upr, lo, lor, ln = [], [], [], [], []
+    for i in range(9):
+        s = -1.0 + 2.0 * i / 8
+        rise = M["corner_rise"] * s * s
+        yb = M["y0"] + M["y_curve"] * s * s
+        taper = max(0.0, 1.0 - abs(s) ** M["taper_pow"])
+        bow = M["bow"] * math.exp(-((abs(s) - 0.22) / 0.16) ** 2) - M["bow"] * 0.6 * math.exp(-(s / 0.08) ** 2)
+        up.append((s * w, yb + M["up_dy"], M["z0"] + M["up_dz"] + rise + bow * taper))
+        upr.append(M["up_r"] * taper ** 0.6 + 0.0008)
+        lo.append((s * w, yb + M["lo_dy"], M["z0"] - M["lo_dz"] + rise))
+        lor.append(M["lo_r"] * taper ** 0.55 + 0.0008)
+    for i in range(13):
+        s = -1.0 + 2.0 * i / 12
+        ln.append((s * w, M["y0"] + M["y_curve"] * s * s + M["up_dy"] - M["up_r"] * (1 - abs(s) ** 2), M["z0"] + M["corner_rise"] * s * s))
+    return up, upr, lo, lor, ln
+
+
+def lip_dist(Q, M):
+    """distance to the upper and the lower lip: tubes along lip_curves, flattened front-to-back by lip_ys (lips are
+    wedges, not sausages); divided by lip_ys so the field stays a distance bound"""
+    up, upr, lo, lor, _ln = lip_curves(M)
+    ys = M["lip_ys"]
+    S = np.array([1.0, ys, 1.0], F32)
+    sc = lambda pts: [(p[0], p[1] * ys, p[2]) for p in pts]  # noqa: E731
+    Qs = Q * S
+    return sd_polyline(Qs, sc(up), upr) / ys, sd_polyline(Qs, sc(lo), lor) / ys
+
+
+def ear_rows(E):
+    """rows (a: toward the back of the ear, h: up it, n: out of its face) of the LEFT ear"""
+    fl, tb = math.radians(E["flare_deg"]), math.radians(E["tilt_deg"])
+    n = np.array([math.cos(fl), -math.sin(fl), 0.0])
+    h = np.array([0.0, math.sin(tb), math.cos(tb)])
+    h = h - n * h.dot(n)
+    h /= np.linalg.norm(h)
+    a = np.cross(h, n)
+    if a[1] < 0:
+        a = -a
+    return np.array([a, h, n])
+
+
+def ear_sdf(Q, E):
+    s = E.get("scale", 1.0)
+    q = (Q - np.asarray(E["c"], F32)) @ np.asarray(ear_rows(E), F32).T / s
+    plate = sd_ellipsoid(q, (0.003, 0.007, 0.0), (0.0145, 0.023, 0.0045))
+    plate = smin(plate, sd_ellipsoid(q, (0.0015, -0.019, 0.0), (0.0095, 0.0105, 0.004)), 0.006)
+    pts, rr = [], []
+    for i in range(14):
+        th = math.radians(165 - 235 * i / 13)
+        pts.append((0.0035 + 0.0125 * math.cos(th), 0.006 + 0.022 * math.sin(th), 0.0035 + 0.0005 * math.cos(th)))
+        rr.append(0.0030 if i > 1 else 0.0022)
+    ear = smin(plate, sd_polyline(q, pts, rr), 0.0025)
+    ah = [(0.0075, -0.012, 0.0045), (0.0085, -0.002, 0.0052), (0.0065, 0.009, 0.0050), (0.0015, 0.016, 0.0042), (-0.004, 0.018, 0.0035)]
+    ear = smin(ear, sd_polyline(q, ah, [0.0022, 0.0024, 0.0022, 0.0018, 0.0014]), 0.002)
+    ear = smax(ear, -sd_ellipsoid(q, (-0.0005, -0.0035, 0.0085), (0.0075, 0.0095, 0.0068)), 0.0025)
+    sc = [(0.011, -0.010, 0.0075), (0.0125, 0.004, 0.0075), (0.0085, 0.017, 0.0075), (0.001, 0.0225, 0.0072)]
+    ear = smax(ear, -sd_polyline(q, sc, [0.0016, 0.0018, 0.0018, 0.0015]), 0.0015)
+    ear = smin(ear, sd_ellipsoid(q, (-0.0095, -0.007, 0.004), (0.0032, 0.0048, 0.0030)), 0.002)
+    ear = smin(ear, sd_ellipsoid(q, (-0.008, 0.0, -0.004), (0.006, 0.020, 0.006)), 0.004)
+    return ear * s
+
+
+def skull_sdf(H):
+    """cranium + forehead + face mass: what hair, hats and hoods sit on (no ears, nose or brows)"""
+    def f(P):
+        P = np.asarray(P, F32)
+        C, Fc = H["cranium"], H["face"]
+        d = smin(sd_ellipsoid(P, C["back_c"], C["back_r"]), sd_ellipsoid(P, C["front_c"], C["front_r"]), C["k"])
+        return smin(d, sd_ellipsoid(P, Fc["mid_c"], Fc["mid_r"]), Fc["k"])
+    return f
+
+
+def neck_sdf(H):
+    def f(P):
+        N = H["neck"]
+        neck = sd_capsule(P, N["top"], N["bot"], N["r"][0], N["r"][1])
+        neck = smin(neck, sd_capsule(P, N["throat_top"], N["throat_bot"], N["throat_r"]), 0.02)
+        for sx in (1.0, -1.0):
+            a, b = N["scm_top"], N["scm_bot"]
+            neck = smin(neck, sd_capsule(P, (sx * a[0], a[1], a[2]), (sx * b[0], b[1], b[2]), N["scm_r"], N["scm_r"] * 0.8), 0.012)
+        if N.get("adam_r"):
+            neck = smin(neck, sd_ellipsoid(P, N["adam_c"], N["adam_r"]), 0.008)
+        return neck
+    return f
+
+
+def temple_sub(H, d, P):
+    T = H.get("temple")
+    if T:
+        d = sdf_apply(d, P, Box((-0.09, -0.02, -0.02), (0.09, 0.07, 0.06)), mirrored(lambda Q: sd_ellipsoid(Q, T["c"], T["r"])), "sub", T["k"])
+    return d
+
+
+def scalp_sdf(H):
+    """what the hair lies on: the skull, the back of the neck blended in (the nape), the temples' hollows"""
+    skull, neck = skull_sdf(H), neck_sdf(H)
+
+    def f(P):
+        P = np.asarray(P, F32)
+        return temple_sub(H, smin(skull(P), neck(P), H["neck"]["k"]), P)
+    return f
+
+
+def head_sdf(H, core=False):
+    E = H["eye"]
+    e = np.array([E["x"], 0.0, 0.0])
+    re = E["r"]
+    curves = lid_curves(E)
+    skull = skull_sdf(H)
+    neck = neck_sdf(H)
+
+    def f(P):
+        P = np.asarray(P, F32)
+        z = P[:, 2]
+        Fc = H["face"]
+        d = smin(skull(P), sd_ellipsoid(P, Fc["low_c"], Fc["low_r"]), Fc["k"])
+        J = H["jaw"]
+        jaw = None
+        for sx in (1.0, -1.0):
+            g = (sx * J["gonion"][0], J["gonion"][1], J["gonion"][2])
+            cf = (sx * J["chin_side"][0], J["chin_side"][1], J["chin_side"][2])
+            co = (sx * J["condyle"][0], J["condyle"][1], J["condyle"][2])
+            part = smin(sd_capsule(P, g, cf, J["r_body"][0], J["r_body"][1]), sd_capsule(P, g, co, J["r_ramus"], J["r_ramus"] * 0.85), 0.01)
+            jaw = part if jaw is None else smin(jaw, part, 0.01)
+        cs = J["chin_side"]
+        jaw = smin(jaw, sd_capsule(P, (-cs[0], cs[1], cs[2]), cs, J["r_body"][1]), 0.012)
+        jaw = smin(jaw, sd_ellipsoid(P, J["chin_c"], J["chin_r"]), 0.010)
+        d = smin(d, jaw, J["k"])
+        N = H["neck"]
+        d = smin(d, neck(P), N["k"])
+        d = np.maximum(d, N["cut_z"] - z)
+        d = temple_sub(H, d, P)
+        B = H["brow"]
+        d = sdf_apply(d, P, Box((-0.07, -0.05, -0.01), (0.07, 0.02, 0.045)), mirrored(lambda Q: sd_polyline(Q, B["pts"], B["radii"])), "union", B["k"])
+        d = sdf_apply(d, P, Box((-0.06, -0.04, -0.01), (0.06, 0.02, 0.03)), mirrored(lambda Q: sd_ellipsoid(Q, B["fat_c"], B["fat_r"])), "union", B["fat_k"])
+        K = H["cheek"]
+        d = sdf_apply(d, P, Box((-0.075, -0.05, -0.07), (0.075, 0.03, 0.01)),
+                      mirrored(lambda Q: sd_ellipsoid(Q, K["bone_c"], K["bone_r"], K["bone_M"])), "union", K["bone_k"])
+        d = sdf_apply(d, P, Box((-0.065, -0.05, -0.08), (0.065, 0.02, 0.0)),
+                      mirrored(lambda Q: sd_ellipsoid(Q, K["pad_c"], K["pad_r"], K["pad_M"])), "union", K["pad_k"])
+        d = sdf_apply(d, P, Box((-0.07, -0.03, -0.09), (0.07, 0.06, -0.03)),
+                      mirrored(lambda Q: sd_ellipsoid(Q, K["bucc_c"], K["bucc_r"])), "union", K["bucc_k"])
+        M = H["mouth"]
+        bm_ = Box((-0.065, -0.05, -0.11), (0.065, 0.045, -0.03))
+        d = sdf_apply(d, P, bm_, lambda Q: sd_ellipsoid(Q, M["muzzle_c"], M["muzzle_r"]), "union", M["muzzle_k"])
+        if M.get("smile_r"):
+            d = sdf_apply(d, P, bm_, mirrored(lambda Q: sd_ellipsoid(Q, M["smile_c"], M["smile_r"])), "union", M["smile_k"])
+        d = sdf_apply(d, P, bm_, lambda Q: lip_dist(Q, M)[0], "union", M["lip_k"])
+        d = sdf_apply(d, P, bm_, lambda Q: lip_dist(Q, M)[1], "union", M["lip_k"])
+        # the skin between the nose and the upper lip, and the philtrum's shallow groove in it
+        d = sdf_apply(d, P, bm_, lambda Q: sd_ellipsoid(Q, M["philtrum_c"], M["philtrum_r"]), "union", 0.006)
+        if M["groove_r"][0] > 0.0005:
+            d = sdf_apply(d, P, bm_, lambda Q: sd_ellipsoid(Q, M["groove_c"], M["groove_r"]), "sub", 0.002)
+        d = sdf_apply(d, P, bm_, mirrored(lambda Q: sd_sphere(Q, M["corner_c"], M["corner_r"])), "sub", M["corner_k"])
+        d = sdf_apply(d, P, bm_, lambda Q: sd_ellipsoid(Q, M["sulcus_c"], M["sulcus_r"]), "sub", M["sulcus_k"])
+        Nz = H["nose"]
+        bn = Box((-0.035, -0.06, -0.06), (0.035, 0.0, 0.012))
+        if Nz.get("nasion_r"):
+            d = sdf_apply(d, P, bn, lambda Q: sd_ellipsoid(Q, Nz["nasion_c"], Nz["nasion_r"]), "sub", Nz["nasion_k"])
+        xs = np.array([Nz["bridge_xs"], 1, 1], F32)
+        d = sdf_apply(d, P, bn, lambda Q: sd_capsule(Q * xs, Nz["root"], Nz["dorsum"], Nz["bridge_r"][0], Nz["bridge_r"][1]), "union", Nz["bridge_k"])
+        d = sdf_apply(d, P, bn, lambda Q: sd_ellipsoid(Q, Nz["base_c"], Nz["base_r"]), "union", Nz["base_k"])
+        d = sdf_apply(d, P, bn, lambda Q: sd_ellipsoid(Q, Nz["tip_c"], Nz["tip_r"]), "union", Nz["tip_k"])
+        d = sdf_apply(d, P, bn, mirrored(lambda Q: sd_ellipsoid(Q, Nz["ala_c"], Nz["ala_r"], Nz["ala_M"])), "union", Nz["ala_k"])
+        d = sdf_apply(d, P, bn, lambda Q: sd_capsule(Q, Nz["col_a"], Nz["col_b"], Nz["col_r"]), "union", 0.006)
+        d = sdf_apply(d, P, bn, mirrored(lambda Q: sd_ellipsoid(Q, Nz["nostril_c"], Nz["nostril_r"], Nz["nostril_M"])), "sub", Nz["nostril_k"])
+        d = sdf_apply(d, P, Box((-0.105, 0.02, -0.075), (0.105, 0.13, 0.035)), mirrored(lambda Q: ear_sdf(Q, H["ear"])), "union", H["ear"]["k"])
+        be = Box((-0.065, -0.04, -0.035), (0.065, 0.03, 0.035))
+        O = H["orbit"]
+        d = sdf_apply(d, P, be, mirrored(lambda Q: sd_ellipsoid(Q, O["c"], O["r"])), "sub", O["k"])
+
+        def almond(Q):
+            a, b, r = eye_angles(Q, e)
+            t, up_, lo_ = curves(a)
+            inside = np.maximum(b - up_, lo_ - b) * r
+            beyond = (np.abs(a - (E["a_med"] + E["a_lat"]) * 0.5) - (E["a_lat"] - E["a_med"]) * 0.5) * r
+            return np.where(np.abs(t) >= 1.0, np.maximum(inside, beyond), inside), r, a, t, up_, lo_, b
+
+        def socket(Q):
+            # the opening: the almond's cone, cut only through the lids and the skin just in front of them. Unbounded,
+            # its tips ran on along the corners' angles: through the bridge of the nose into the other eye's cone and
+            # out through the temple (a slit 13 mm deep across the face at eye height, read as spectacles).
+            inside, r, _a, t, *_ = almond(Q)
+            reach = re + E["gap"] + E["lid_t"] + E["cut_e"] + E["cut_c"] * np.power(np.maximum(1.0 - t * t, 0.0), 0.75)
+            cone = np.maximum(np.maximum(np.maximum(inside, re * 0.6 - r), Q[:, 1] - e[1]), r - reach)
+            # the cavity the eyeball sits in: just over the eyeball (cav_t), so it cannot break out through the skin
+            # beside the lids' corners (it did at lid_t: a dark slot past the outer corner)
+            return np.minimum(r - (re + E["gap"] + E["cav_t"]), cone)
+        d = sdf_apply(d, P, be, mirrored(socket), "sub", E["socket_k"])
+
+        def lids(Q):
+            inside, r, a, *_ = almond(Q)
+            lid = smax(np.abs(r - (re + E["gap"] + E["lid_t"] * 0.5)) - E["lid_t"] * 0.5, -inside, E["margin_k"])
+            lid = np.maximum(lid, (E["shell_cos"] + (Q[:, 1] - e[1]) / np.maximum(r, 1e-9)) * 0.02)
+            lat = np.maximum(a - (E["a_lat"] + E["shell_ext"]), (E["a_med"] - E["shell_ext"]) - a) * r
+            return smax(lid, lat, E["shell_side_k"])
+        d = sdf_apply(d, P, be, mirrored(lids), "union", E["lid_k"])
+
+        def crease(Q):
+            _i, r, a, t, up_, lo_, b = almond(Q)
+            g = np.sqrt(((b - (up_ + E["crease_db"])) * r) ** 2 + (r - (re + E["gap"] + E["lid_t"] + E["crease_dr"])) ** 2) - E["crease_r"]
+            return g + np.clip((np.abs(t) - 0.70) / 0.25, 0.0, 1.0) ** 2 * 0.004
+        d = sdf_apply(d, P, be, mirrored(crease), "sub", E["crease_k"])
+
+        def tear(Q):
+            _i, r, a, t, up_, lo_, b = almond(Q)
+            g = np.sqrt(((b - (lo_ - E["tear_db"])) * r) ** 2 + (r - (re + E["gap"] + E["lid_t"] + E["tear_dr"])) ** 2) - E["tear_r"]
+            return g + (np.clip((-t - 0.75) / 0.2, 0.0, 1.0) ** 2 + np.clip((t - 0.35) / 0.3, 0.0, 1.0) ** 2) * 0.004
+        d = sdf_apply(d, P, be, mirrored(tear), "sub", E["tear_k"])
+        return d
+    if core:
+        return f
+    M = H["mouth"]
+    pts, radii = mouth_line(f, M)
+    bm2 = Box((-0.065, -0.05, -0.11), (0.065, 0.045, -0.03))
+
+    def g(P):
+        P = np.asarray(P, F32)
+        return sdf_apply(f(P), P, bm2, lambda Q: sd_polyline(Q, pts, radii), "sub", M["line_k"])
+    return g
+
+
+_CORE = {}
+
+
+def head_sdf_core_cache(H):
+    """the head's field without the mouth line (what mouth_line marches on), cached per parameter set"""
+    key = id(H)
+    if key not in _CORE:
+        _CORE[key] = head_sdf(H, core=True)
+    return _CORE[key]
+
+
+SCULPT_NOTCH_MAX = 0.004    # m: the deepest valley allowed across the face between the eyes (the nasion is ~2 mm)
+
+
+def sculpt_checks(H, name):
+    """the sculpt's own failure modes, measured on the field: a valley across the face between the eyes (the eye
+    openings once ran on through the bridge of the nose: a 13 mm slit, read as spectacles) and skin in front of the
+    eyeball inside the opening (an opening cut too short: a blind eye) -> (fails, stats)"""
+    f = head_sdf(H, core=True)
+    E = H["eye"]
+    ys = np.arange(-0.07, 0.03, 0.0001).astype(F32)
+    zs = np.arange(0.020, -0.0151, -0.0005)
+    worst, at = 0.0, None
+    for x in (0.0, 0.003, 0.006, 0.009):          # the bridge, medial to both inner corners
+        prof = []
+        for z in zs:
+            v = f(np.stack([np.full_like(ys, x), ys, np.full_like(ys, z)], -1))
+            prof.append(float(ys[int(np.argmax(v < 0))]))
+        prof = np.array(prof)
+        for i in range(1, len(prof) - 1):
+            depth = prof[i] - max(prof[:i].min(), prof[i + 1:].min())
+            if depth > worst:
+                worst, at = depth, (x, float(zs[i]))
+    curves = lid_curves(E)
+    mid, half = (E["a_med"] + E["a_lat"]) * 0.5, (E["a_lat"] - E["a_med"]) * 0.5
+    rs = np.arange(E["r"] + E["gap"] + E["lid_t"] + 0.0008, E["r"] + 0.011, 0.0004)   # the lids and the skin just over them
+    rays = blocked = 0
+    for t in np.linspace(-0.7, 0.7, 15):
+        a = mid + t * half
+        _t, up_, lo_ = curves(np.array([a]))
+        for k in np.linspace(0.2, 0.8, 5):
+            b = float(lo_[0] + (up_[0] - lo_[0]) * k)
+            dv = np.array([math.sin(a) * math.cos(b), -math.cos(a) * math.cos(b), math.sin(b)])
+            pts = (np.array([E["x"], 0.0, 0.0])[None, :] + rs[:, None] * dv[None, :]).astype(F32)
+            rays += 1
+            blocked += int((f(pts) < 0).any())
+    fails = []
+    if worst > SCULPT_NOTCH_MAX:
+        fails.append(f"{name}: a valley {worst * 1000:.1f} mm deep across the face at x={at[0] * 1000:.0f} mm "
+                     f"z={at[1] * 1000:.1f} mm (> {SCULPT_NOTCH_MAX * 1000:.0f} mm)")
+    if blocked:
+        fails.append(f"{name}: skin in front of the eyeball on {blocked}/{rays} rays through the opening")
+    return fails, {"notchMm": round(worst * 1000, 2), "notchAt": at, "eyeRays": rays, "eyeBlocked": blocked}
+
+
+def mouth_line(f, M):
+    """the mouth's line where the lips meet, ON the sculpted surface: for each point along the smile curve the front
+    surface is found by marching f along +y, and the groove's tube sits line_inset behind it (a tube placed by guess
+    inside the head would cut a tunnel, one in front of it would cut nothing)"""
+    w = M["half_w"]
+    ys = np.arange(-0.06, 0.02, 0.0001)
+    pts, radii = [], []
+    n = 15
+    for i in range(n):
+        s_ = -M["line_ext"] + 2 * M["line_ext"] * i / (n - 1)
+        x = s_ * w
+        z = M["z0"] + M["corner_rise"] * min(1.0, s_ * s_) + M["corner_hook"] * max(0.0, abs(s_) - 1.0)
+        v = f(np.stack([np.full_like(ys, x), ys, np.full_like(ys, z)], -1).astype(F32))
+        k = int(np.argmax(v < 0))
+        pts.append((x, float(ys[k]) + M["line_inset"], z))
+        radii.append(M["line_r"] * (1.0 - 0.45 * min(1.0, abs(s_)) ** 3))
+    return pts, radii
+
+
+def grid_eval(f, lo, hi, h, B=6, chunk=300000, margin=1.6):
+    """f on a coarse lattice (every B cells), then every fine point of the blocks within margin x the block diagonal
+    of the surface (f is a distance bound: no surface is missed). Far blocks hold +-threshold."""
+    lo = np.asarray(lo, float)
+    nbk = np.ceil((np.asarray(hi, float) - lo) / (h * B)).astype(int)
+    n = nbk * B + 1
+    cx = [lo[a] + np.arange(nbk[a] + 1) * B * h for a in range(3)]
+    CX, CY, CZ = np.meshgrid(cx[0], cx[1], cx[2], indexing="ij")
+    Fc = f(np.stack([CX, CY, CZ], -1).reshape(-1, 3).astype(F32)).reshape(CX.shape)
+    thr = margin * B * h * math.sqrt(3.0)
+    near_c = np.abs(Fc) < thr
+    sgn = Fc < 0
+    shp = tuple(nbk)
+    near, mixed, allin = np.zeros(shp, bool), np.zeros(shp, bool), np.ones(shp, bool)
+    for dx in (0, 1):
+        for dy in (0, 1):
+            for dz in (0, 1):
+                sl = (slice(dx, dx + nbk[0]), slice(dy, dy + nbk[1]), slice(dz, dz + nbk[2]))
+                near |= near_c[sl]
+                allin &= sgn[sl]
+                mixed |= sgn[sl] != sgn[:nbk[0], :nbk[1], :nbk[2]]
+    near |= mixed
+    F = np.empty(tuple(n), F32)
+    blk = np.where(allin, -thr, thr).astype(F32)
+    F[:-1, :-1, :-1] = np.repeat(np.repeat(np.repeat(blk, B, 0), B, 1), B, 2)
+    F[-1, :, :] = thr
+    F[:, -1, :] = thr
+    F[:, :, -1] = thr
+    bi = np.argwhere(near)
+    off = np.stack(np.meshgrid(np.arange(B + 1), np.arange(B + 1), np.arange(B + 1), indexing="ij"), -1).reshape(-1, 3)
+    step = max(1, chunk // len(off))
+    for s0 in range(0, len(bi), step):
+        idx = (bi[s0:s0 + step, None, :] * B + off[None, :, :]).reshape(-1, 3)
+        F[idx[:, 0], idx[:, 1], idx[:, 2]] = f((lo + idx * h).astype(F32))
+    return F, lo
+
+
+def surface_nets(F, origin, h):
+    """one vertex per sign-changing cell (mean of its edge crossings), one quad per sign-changing edge"""
+    s = F < 0
+    cnt = np.zeros(tuple(np.array(F.shape) - 1), F32)
+    pc = [np.zeros_like(cnt) for _ in range(3)]
+    masks = []
+    for ax in range(3):
+        a0 = [slice(None)] * 3
+        a1 = [slice(None)] * 3
+        a0[ax] = slice(None, -1)
+        a1[ax] = slice(1, None)
+        m = s[tuple(a0)] != s[tuple(a1)]
+        F0, F1 = F[tuple(a0)], F[tuple(a1)]
+        t = np.where(m, F0 / np.where(m, F0 - F1, 1.0), 0.0).astype(F32)
+        mf = m.astype(F32)
+        o = [b for b in range(3) if b != ax]
+
+        def corners(arr):
+            out = []
+            for d0 in (0, 1):
+                for d1 in (0, 1):
+                    sl = [slice(None)] * 3
+                    sl[o[0]] = slice(d0, arr.shape[o[0]] - 1 + d0)
+                    sl[o[1]] = slice(d1, arr.shape[o[1]] - 1 + d1)
+                    out.append(((d0, d1), arr[tuple(sl)]))
+            return out
+        for (d0, d1), part in corners(mf):
+            cnt += part
+            if d0:
+                pc[o[0]] += part
+            if d1:
+                pc[o[1]] += part
+        for _dd, part in corners(t):
+            pc[ax] += part
+        masks.append(m)
+    idx = np.nonzero(cnt > 0)
+    ids = -np.ones(cnt.shape, np.int64)
+    ids[idx] = np.arange(len(idx[0]))
+    c = cnt[idx]
+    V = np.stack([idx[0] + pc[0][idx] / c, idx[1] + pc[1][idx] / c, idx[2] + pc[2][idx] / c], -1) * h + np.asarray(origin)
+    quads = []
+    e = np.nonzero(masks[0][:, 1:-1, 1:-1])
+    i, j, k = e[0], e[1] + 1, e[2] + 1
+    q = np.stack([ids[i, j - 1, k - 1], ids[i, j, k - 1], ids[i, j, k], ids[i, j - 1, k]], -1)
+    fl = ~s[i, j, k]
+    q[fl] = q[fl][:, ::-1]
+    quads.append(q)
+    e = np.nonzero(masks[1][1:-1, :, 1:-1])
+    i, j, k = e[0] + 1, e[1], e[2] + 1
+    q = np.stack([ids[i - 1, j, k - 1], ids[i - 1, j, k], ids[i, j, k], ids[i, j, k - 1]], -1)
+    fl = ~s[i, j, k]
+    q[fl] = q[fl][:, ::-1]
+    quads.append(q)
+    e = np.nonzero(masks[2][1:-1, 1:-1, :])
+    i, j, k = e[0] + 1, e[1] + 1, e[2]
+    q = np.stack([ids[i - 1, j - 1, k], ids[i, j - 1, k], ids[i, j, k], ids[i - 1, j, k]], -1)
+    fl = ~s[i, j, k]
+    q[fl] = q[fl][:, ::-1]
+    quads.append(q)
+    return V.astype(np.float64), np.concatenate(quads)
+
+
+def sdf_project(V, f, h, iters=2):
+    """Newton steps onto the zero set (tetrahedral gradient), each step clamped to half a cell"""
+    eps = h * 0.25
+    T = np.array([[1, -1, -1], [-1, -1, 1], [-1, 1, -1], [1, 1, 1]], float)
+    for _ in range(iters):
+        vals = [f((V + t * eps).astype(F32)).astype(np.float64) for t in T]
+        dd = sum(vals) * 0.25
+        g = sum(v[:, None] * t[None, :] for v, t in zip(vals, T)) / (4 * eps)
+        gl = np.maximum((g * g).sum(1), 1e-12)
+        V = V - g * (np.clip(dd, -h * 0.5, h * 0.5) / gl)[:, None]
+    return V
+
+
+def ray_shape(sdf, center, rmax=0.2, steps=64):
+    """shape(dir) -> the first zero of sdf along the ray center + t*dir (bisection), for shells over the skull"""
+    c = np.asarray(center, float)
+    cache = {}
+
+    def shape(dv):
+        key = (round(dv.x, 7), round(dv.y, 7), round(dv.z, 7))
+        if key in cache:
+            return cache[key].copy()
+        d = np.array(key)
+        d /= np.linalg.norm(d)
+        ts = np.linspace(0.0, rmax, steps)
+        v = sdf((c[None, :] + ts[:, None] * d[None, :]).astype(F32))
+        k = int(np.argmax(v > 0))
+        a, b = ts[k - 1], ts[k]
+        for _ in range(30):
+            m = 0.5 * (a + b)
+            if sdf((c + m * d)[None, :].astype(F32))[0] > 0:
+                b = m
+            else:
+                a = m
+        p = Vector(tuple(c + 0.5 * (a + b) * d))
+        cache[key] = p
+        return p.copy()
+    return shape
+
+
+# ── parameters: a neutral adult survivor; the Clerk derives from it ──
+
+HEAD_SURVIVOR = dict(
+    cranium=dict(back_c=(0, 0.090, 0.036), back_r=(0.0765, 0.087, 0.082),
+                 front_c=(0, 0.045, 0.034), front_r=(0.066, 0.064, 0.080), k=0.03),
+    face=dict(mid_c=(0, 0.036, -0.030), mid_r=(0.056, 0.052, 0.045),
+              low_c=(0, 0.030, -0.072), low_r=(0.043, 0.044, 0.031), k=0.03),
+    jaw=dict(gonion=(0.052, 0.054, -0.076), chin_side=(0.014, -0.006, -0.103), condyle=(0.054, 0.075, -0.018),
+             r_body=(0.0095, 0.0105), r_ramus=0.010, chin_c=(0, -0.010, -0.099), chin_r=(0.0175, 0.011, 0.013), k=0.03),
+    neck=dict(top=(0, 0.085, -0.04), bot=(0, 0.090, -0.17), r=(0.050, 0.047),
+              throat_top=(0, 0.052, -0.108), throat_bot=(0, 0.072, -0.17), throat_r=0.030,
+              scm_top=(0.048, 0.085, -0.045), scm_bot=(0.020, 0.060, -0.165), scm_r=0.012,
+              adam_c=None, adam_r=None, k=0.03, cut_z=-0.16),
+    temple=None,
+    brow=dict(pts=[(0.006, -0.0125, 0.0150), (0.026, -0.0115, 0.0185), (0.044, -0.0050, 0.0170), (0.056, 0.0060, 0.0100)],
+              radii=[0.0068, 0.0062, 0.0055, 0.0045], k=0.018,
+              fat_c=(0.033, -0.0075, 0.0105), fat_r=(0.015, 0.0065, 0.0055), fat_k=0.006),
+    cheek=dict(bone_c=(0.046, 0.006, -0.019), bone_r=(0.016, 0.010, 0.010), bone_M=axes_rows((0.6, -1, 0)), bone_k=0.02,
+               pad_c=(0.028, -0.002, -0.045), pad_r=(0.019, 0.012, 0.021), pad_M=axes_rows((0.3, -1, 0)), pad_k=0.02,
+               bucc_c=(0.037, 0.020, -0.062), bucc_r=(0.014, 0.024, 0.022), bucc_k=0.02),
+    mouth=dict(z0=-0.068, half_w=0.025, y0=-0.0185, y_curve=0.012,
+               up_dy=-0.0031, up_dz=0.0040, up_r=0.0056, lo_dy=-0.0026, lo_dz=0.0052, lo_r=0.0063,
+               corner_rise=0.0005, bow=0.0012, taper_pow=2.2, lip_ys=1.45,
+               line_ext=1.06, line_inset=0.0004, line_r=0.0009, line_k=0.0007, corner_hook=0.002,
+               muzzle_c=(0, -0.002, -0.067), muzzle_r=(0.026, 0.016, 0.021), muzzle_k=0.018, lip_k=0.0035,
+               philtrum_c=(0, -0.0125, -0.0575), philtrum_r=(0.016, 0.0105, 0.0100),
+               groove_c=(0, -0.0290, -0.0605), groove_r=(0.0, 0.0, 0.0),
+               corner_c=(0.0262, -0.0068, -0.0685), corner_r=0.0016, corner_k=0.003,
+               sulcus_c=(0.0, -0.0300, -0.0855), sulcus_r=(0.016, 0.0085, 0.0045), sulcus_k=0.006),
+    nose=dict(root=(0, -0.0120, 0.002), dorsum=(0, -0.0335, -0.034), bridge_r=(0.0052, 0.0078), bridge_xs=1.2, bridge_k=0.010,
+              base_c=(0, -0.0215, -0.0405), base_r=(0.0150, 0.0095, 0.0105), base_k=0.008,
+              tip_c=(0, -0.0330, -0.0405), tip_r=(0.0085, 0.0080, 0.0080), tip_k=0.009,
+              ala_c=(0.0120, -0.0210, -0.0448), ala_r=(0.0052, 0.0075, 0.0050), ala_M=axes_rows((0.45, -1, 0)), ala_k=0.004,
+              col_a=(0, -0.032, -0.0465), col_b=(0, -0.0215, -0.0495), col_r=0.0034,
+              nostril_c=(0.0068, -0.0278, -0.0505), nostril_r=(0.0022, 0.0034, 0.0013), nostril_M=axes_rows((0.15, -1, 0.25)),
+              nostril_k=0.002, nasion_c=(0, -0.0255, 0.005), nasion_r=(0.010, 0.0045, 0.008), nasion_k=0.006),
+    orbit=dict(c=(0.032, -0.010, 0.001), r=(0.019, 0.010, 0.014), k=0.008),
+    ear=dict(c=(0.071, 0.083, -0.010), flare_deg=25.0, tilt_deg=15.0, k=0.003),
+    eye=dict(x=0.032, r=0.0122, gap=0.0003, lid_t=0.0025, a_med=-1.30, a_lat=1.38, up=0.34, lo=0.40,
+             up_pow=0.65, lo_pow=0.85, up_skew=0.22, lo_skew=-0.05, tilt=0.05,
+             socket_k=0.003, margin_k=0.0012, shell_cos=-0.2, lid_k=0.0055, shell_ext=0.12, shell_side_k=0.004,
+             crease_db=0.30, crease_dr=0.0012, crease_r=0.0010, crease_k=0.0015,
+             tear_db=0.30, tear_dr=0.0012, tear_r=0.0007, tear_k=0.004, iris_r=0.0058, pupil_r=0.0024,
+             cut_e=0.0025, cut_c=0.009, cav_t=0.0010, cap_dr=0.0006),
+    # paint (multipliers on the material colour) and the camcorder head's warp, both in the local frame
+    paint=dict(lip=(0.84, 0.60, 0.60), seam=(0.62, 0.50, 0.50), ring=(0.93, 0.89, 0.91), margin=(0.92, 0.82, 0.81), brow=(0.34, 0.30, 0.28),
+               beard=(0.88, 0.89, 0.93), beard_k=0.6, forehead_lines=0.15, neck_lines=0.3, ao_floor=0.25,
+               brow_z=0.0205, brow_th=0.0040, hair_strength=1.0, hair_col=(0.34, 0.29, 0.26), cheek=(0.95, 0.86, 0.86), ao=0.42,
+               wrong_ring=(0.24, 0.23, 0.25), wrong_lip=(0.66, 0.58, 0.58), wrong_seam=(0.26, 0.23, 0.23), wrong_ao=0.9,
+               wrong_eye_dark=0.85, wrong_seam_w=1.8),
+    warp=dict(eye=(0.0, 0.0, 0.0), eye_sigma=0.016,
+              corner=(0.0115, -0.003, 0.0075), corner_sigma=0.012, cheek=(0.002, -0.001, 0.0035),
+              slide=(0.0, 0.0), slide_rot_deg=0.0),
+    skin_rgb=None, roughness=0.52, eye_iris=(0.20, 0.13, 0.08),
+    # hairline(front, side, back) of the painted hairline, seen from center (local frame = the old egg head's centre);
+    # the hair shell starts shell_raise higher in dir.z
+    hair=dict(line=(0.50, 0.10, -0.78), center=(0.0, 0.079, 0.012), shell_raise=0.04, vol=0.0015, lump=0.0010, temple=0.06),
+)
+
+
+def head_clerk():
+    """the Clerk: long gaunt face, eyes a little too far apart, a closed-lip smile a little too wide that never
+    reaches the eyes, a long thin neck with an Adam's apple, waxy grey-pale skin"""
+    H = json.loads(json.dumps(HEAD_SURVIVOR, default=lambda o: o.tolist()))
+    for k in ("bone_M", "pad_M"):
+        H["cheek"][k] = np.array(H["cheek"][k])
+    for k in ("ala_M", "nostril_M"):
+        H["nose"][k] = np.array(H["nose"][k])
+    H["cranium"]["back_r"] = [0.073, 0.088, 0.084]
+    H["cranium"]["front_r"] = [0.063, 0.064, 0.082]
+    H["face"]["mid_r"] = [0.053, 0.052, 0.048]
+    H["face"]["low_c"] = [0, 0.032, -0.078]
+    H["face"]["low_r"] = [0.039, 0.044, 0.033]
+    H["jaw"].update(gonion=[0.045, 0.058, -0.084], chin_side=[0.010, -0.006, -0.113], chin_c=[0, -0.011, -0.108],
+                    chin_r=[0.014, 0.011, 0.013], r_body=[0.0085, 0.0095])
+    H["neck"].update(top=[0, 0.086, -0.05], bot=[0, 0.090, -0.215], r=[0.046, 0.045], throat_top=[0, 0.054, -0.118],
+                     throat_bot=[0, 0.070, -0.215], throat_r=0.028, scm_top=[0.045, 0.086, -0.05], scm_bot=[0.019, 0.058, -0.21],
+                     scm_r=0.011, adam_c=[0, 0.039, -0.150], adam_r=[0.0062, 0.0055, 0.0095], cut_z=-0.205)
+    H["temple"] = dict(c=[0.071, 0.026, 0.020], r=[0.005, 0.020, 0.020], k=0.025)
+    H["cheek"].update(bone_c=[0.047, 0.004, -0.019], bone_r=[0.016, 0.010, 0.010],
+                      pad_c=[0.030, -0.004, -0.050], pad_r=[0.017, 0.011, 0.018], bucc_r=[0.009, 0.020, 0.018])
+    # the smile: wider, corners up and tucked into small pits, lips pressed thin
+    H["mouth"].update(line_ext=1.04, corner_hook=0.0006, line_r=0.0010,
+                      z0=-0.074, half_w=0.0315, y_curve=0.0150, corner_rise=0.0050, up_r=0.0044, lo_r=0.0050, lip_ys=1.6,
+                      up_dz=0.0036, lo_dz=0.0044, bow=0.0009, corner_c=[0.0330, -0.0045, -0.0695], corner_r=0.0017,
+                      corner_k=0.0035, muzzle_c=[0, -0.002, -0.073], sulcus_c=[0.0, -0.0290, -0.0915],
+                      smile_c=[0.033, -0.009, -0.062], smile_r=[0.012, 0.0075, 0.010], smile_k=0.008,
+                      philtrum_c=[0, -0.0125, -0.0615], philtrum_r=[0.017, 0.0105, 0.0110],
+                      groove_c=[0, -0.0290, -0.0645], groove_r=[0.0, 0.0, 0.0])
+    H["nose"].update(dorsum=[0, -0.0345, -0.037], tip_c=[0, -0.0340, -0.0435], base_c=[0, -0.0215, -0.0430],
+                     ala_c=[0.0118, -0.0210, -0.0475], col_a=[0, -0.032, -0.0495], col_b=[0, -0.0215, -0.0525],
+                     nostril_c=[0.0067, -0.0278, -0.0535])
+    H["eye"].update(x=0.0345, up=0.35, lo=0.38)
+    H["orbit"]["c"] = [0.0345, -0.010, 0.001]
+    H["brow"]["fat_c"] = [0.0355, -0.0075, 0.0105]
+    H["ear"].update(c=[0.068, 0.084, -0.014], scale=1.06)
+    H["paint"].update(lip=(0.80, 0.66, 0.68), seam=(0.66, 0.58, 0.58), cheek=(0.98, 0.94, 0.94), ring=(0.86, 0.83, 0.87),
+                      brow=(0.30, 0.29, 0.29), beard=(0.86, 0.88, 0.92), beard_k=0.9, forehead_lines=0.30, neck_lines=0.5, ao=0.5,
+                      brow_th=0.0030, margin=(0.92, 0.86, 0.86), hair_col=tuple(srgb("#1c1a18")), wrong_ring=(0.22, 0.21, 0.23),
+                      wrong_eye_dark=0.85)
+    H["warp"].update(eye=(0.0045, 0.0, -0.0055), eye_sigma=0.017, corner=(0.0080, -0.001, 0.0035),
+                     corner_sigma=0.012, cheek=(0.001, 0.0, 0.002), slide=(-0.0030, 0.0016), slide_rot_deg=2.5)
+    H["skin_rgb"] = "#a19b92"
+    H["hair"] = dict(line=(0.48, 0.05, -0.78), center=(0.0, 0.081, 0.018), shell_raise=0.04, vol=0.0035, lump=0.0016, temple=0.07)
+    H["roughness"] = 0.40
+    H["eye_iris"] = (0.11, 0.09, 0.08)
+    return H
+
+
+HEAD_TRI_MARGIN = 24
+SURVIVOR_WRONG_TRIS = 820
+
+
+def ray_shape_world(H, hc, O):
+    """shape(dir) for shell(): the scalp (skull + nape, scalp_sdf) seen from hc (world), for hair and hats"""
+    sh = ray_shape(scalp_sdf(H), np.array(hc) - np.array(O))
+    return lambda dv: sh(dv) + Vector(O)
+
+
+def head_weights(W, O, p_world):
+    """rigid on the head above the jaw/skull-base line; the neck below it blends chest/neck/head like the body's neck"""
+    pl = p_world - O
+    zj = -0.125 + min(max(pl.y - 0.02, 0.0), 0.10) * 0.75
+    t = smoothstep(zj - 0.02, zj + 0.012, pl.z)
+    if t >= 0.999:
+        return {"head": 1.0}
+    return mix_w(W.neck(p_world), {"head": 1.0}, t)
+
+# ── Blender side: high poly, paint, AO, decimate, UV, bakes, eyeballs, the warped camcorder head ──
+
+HEAD_GRID = 0.0011          # surface-nets cell (m): the sculpt's resolution
+HEAD_TEX = 1024             # colour / normal map size per head
+EYE_TEX = 256
+EYE_SEG, EYE_RING = 14, 6
+EYE_TRIS = 2 * (EYE_SEG + (EYE_RING - 1) * EYE_SEG * 2)   # two eyeball caps
+TEX_DIR = os.path.join(REPO, "blender", "_logs", "heads")
+HEAD_TRI_CAP = 3000         # per head mesh, eyes included
+BAKE_CAGE, BAKE_RAY = 0.005, 0.012   # high -> low bake rays (m): deep corners (mouth pits, eye corners) missed at 3/8 mm
+
+
+def mesh_object(name, V, faces):
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(len(V))
+    me.vertices.foreach_set("co", np.asarray(V, np.float32).ravel())
+    n = faces.shape[1]
+    me.loops.add(len(faces) * n)
+    me.loops.foreach_set("vertex_index", faces.astype(np.int32).ravel())
+    me.polygons.add(len(faces))
+    me.polygons.foreach_set("loop_start", np.arange(0, len(faces) * n, n, dtype=np.int32))
+    me.polygons.foreach_set("loop_total", np.full(len(faces), n, np.int32))
+    me.update(calc_edges=True)
+    me.validate()
+    me.polygons.foreach_set("use_smooth", np.ones(len(faces), bool))
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def soft(x, a, b):
+    t = np.clip((x - a) / (b - a), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def head_paint(V, H, wrong):
+    """per-vertex colour multipliers (1 = the material colour) and the eyebrow mask, local frame"""
+    Pp = H["paint"]
+    E = H["eye"]
+    x, y, z = V[:, 0], V[:, 1], V[:, 2]
+    ax = np.abs(x)
+    col = np.ones((len(V), 3))
+
+    def mul(mask, rgb):
+        for c in range(3):
+            col[:, c] *= 1.0 - mask * (1.0 - rgb[c])
+    M = H["mouth"]
+    _up, _upr, _lw, _lwr, ln = lip_curves(M)
+    V32 = V.astype(F32)
+    du, dl = lip_dist(V32, M)
+    front = soft(-(y - (M["y0"] + M["y_curve"] * (x / M["half_w"]) ** 2)), -0.001, 0.003)
+    lip = np.maximum(soft(-du, -0.0024, 0.0009), soft(-dl, -0.0024, 0.0009)) * front * soft(-(ax - M["half_w"] * 1.02), 0, 0.005)
+    mul(lip, Pp["wrong_lip"] if wrong else Pp["lip"])
+    # the mouth line: where the two lips meet (as close to one as to the other, and touching both), darkest at the
+    # corners, which tuck into small shadowed pits
+    lpts, _lr = mouth_line(head_sdf_core_cache(H), M)
+    dln = sd_polyline(V32, lpts, [0.0] * len(lpts))
+    # (the camcorder head's line is wider: night vision's gain and curve flatten a 1 mm line to nothing)
+    sw = Pp["wrong_seam_w"] if wrong else 1.0
+    seam = soft(-dln, -0.0016 * sw, -0.0004 * sw) * soft(-(ax - M["half_w"] * 1.02), 0.0, 0.003)
+    corner = soft(-np.minimum(np.linalg.norm(V - np.asarray(M["corner_c"]), axis=1),
+                              np.linalg.norm(V - np.asarray(M["corner_c"]) * [-1, 1, 1], axis=1)), -0.0040, -0.0008)
+    mul(np.maximum(seam, corner * 0.6), Pp["wrong_seam"] if wrong else Pp["seam"])
+    eL = np.array([E["x"], 0.0, 0.0])
+    rE = np.minimum(np.linalg.norm(V - eL, axis=1), np.linalg.norm(V - eL * [-1, 1, 1], axis=1))
+    mul(soft(-rE, -0.025, -0.016), Pp["wrong_ring"] if wrong else Pp["ring"])
+    mul(soft(-rE, -(E["r"] + E["gap"] + E["lid_t"] * 0.6), -(E["r"] + E["gap"] + 0.0002)), Pp["margin"])
+    car = np.array([E["x"] - 0.0125, -0.006, -0.001])
+    mul(soft(-np.minimum(np.linalg.norm(V - car, axis=1), np.linalg.norm(V - car * [-1, 1, 1], axis=1)), -0.004, -0.0015), (0.86, 0.55, 0.55))
+    ck = np.c_[ax, y, z] - np.array([0.035, -0.005, -0.035])
+    mul(soft(-np.linalg.norm(ck, axis=1), -0.025, -0.005) * 0.6, Pp["cheek"])
+    mul(soft(-np.linalg.norm(V - np.array([0, -0.033, -0.042]), axis=1), -0.014, -0.004) * 0.6, (0.95, 0.83, 0.83))
+    er = np.c_[ax, y, z] - np.asarray(H["ear"]["c"])
+    mul(soft(-np.linalg.norm(er, axis=1), -0.035, -0.015) * 0.7, (0.93, 0.81, 0.81))
+    # eyebrow band (the hairs themselves come from the bake shader's stroke noise)
+    bx = np.clip(ax - (E["x"] - 0.032), 0.008, 0.058)
+    bz = Pp["brow_z"] + 0.006 * np.sin(np.clip((bx - 0.008) / 0.05, 0, 1) * math.pi * 0.85) - 0.004 * soft(bx, 0.045, 0.058)
+    th = Pp["brow_th"] * (1.0 - 0.55 * soft(bx, 0.02, 0.058))
+    brow = soft(-np.abs(z - bz), -th, -th * 0.25) * soft(ax, 0.006, 0.012) * soft(-ax, -(0.060 + E["x"] - 0.032), -(0.050 + E["x"] - 0.032)) * soft(-y, -0.02, 0.0)
+    # the hairline is painted (soft, broken by strands in the bake shader); the hair shell's border sits above it
+    hl = hair_line_of(H, raise_=False)
+    dv = V - np.asarray(H["hair"]["center"])
+    dv /= np.linalg.norm(dv, axis=1)[:, None]
+    hz = np.array([dz - hl(Vector((dx, dy, dz))) for dx, dy, dz in dv])
+    hair = soft(hz, -0.035, 0.022) * Pp["hair_strength"]
+    # an adult's shaved beard: a faint cool shadow over the upper lip, chin and jaw (not on the lips)
+    beard = soft(-z, 0.050, 0.058) * soft(z, -0.128, -0.112) * soft(-y, -0.07, -0.03) * (1.0 - lip) * soft(-(ax - 0.060), 0.0, 0.012)
+    beard *= np.maximum(soft(-z, 0.058, 0.066), soft(ax, 0.012, 0.030))       # the philtrum's centre stays lighter
+    mul(beard * Pp["beard_k"], Pp["beard"])
+    if wrong:
+        # the camcorder head: the eye area sinks into shadow
+        mul(soft(-rE, -0.020, -0.012) * Pp["wrong_eye_dark"], (0.35, 0.33, 0.35))
+    # wrinkle masks for the bake shader's bump: forehead lines (R), neck lines (G)
+    fore = soft(z, 0.028, 0.040) * soft(-z, -0.075, -0.062) * soft(-ax, -0.055, -0.035) * soft(-y, -0.03, 0.0) * Pp["forehead_lines"]
+    neckl = soft(-z, 0.115, 0.13) * soft(z, H["neck"]["cut_z"] + 0.01, H["neck"]["cut_z"] + 0.04) * soft(-y, -0.075, -0.04) * Pp["neck_lines"]
+    return col, brow, hair, fore, neckl
+
+
+def eye_cap(name, c, r, nseg=EYE_SEG, nring=EYE_RING, maxdeg=100.0):
+    """the visible front of an eyeball: a spherical cap with a 0.7 mm cornea bulge; UV = planar polar (iris at 0.5)"""
+    maxang = math.radians(maxdeg)
+    verts = [Vector(c) + Vector((0, -r - 0.0007, 0))]
+    uvs = [(0.5, 0.5)]
+    for j in range(1, nring + 1):
+        th = maxang * j / nring
+        for i in range(nseg):
+            ph = 2 * math.pi * i / nseg
+            rr = r + (0.0007 * (1 - (math.sin(th) / math.sin(math.radians(40))) ** 2) if th < math.radians(40) else 0.0)
+            verts.append(Vector(c) + Vector((math.sin(th) * math.cos(ph), -math.cos(th), math.sin(th) * math.sin(ph))) * rr)
+            uvs.append((0.5 + 0.5 * (th / maxang) * math.cos(ph), 0.5 + 0.5 * (th / maxang) * math.sin(ph)))
+    # wound so the normals point out of the eyeball, toward the viewer (three culls back faces)
+    faces = [[0, 1 + i, 1 + (i + 1) % nseg] for i in range(nseg)]
+    for j in range(nring - 1):
+        b0, b1 = 1 + j * nseg, 1 + (j + 1) * nseg
+        faces += [[b0 + i, b1 + i, b1 + (i + 1) % nseg, b0 + (i + 1) % nseg] for i in range(nseg)]
+    return verts, uvs, faces
+
+
+def eye_image(name, H, dark=0.0):
+    """iris, pupil, limbal ring, sclera with faint vessels, the upper lid's shadow (numpy -> JPEG)"""
+    size = EYE_TEX
+    E = H["eye"]
+    rng = np.random.default_rng(1998)
+    g = (np.arange(size) + 0.5) / size
+    U, Vv = np.meshgrid(g, g, indexing="xy")
+    maxang = math.radians(100)
+    th = np.hypot(U - 0.5, Vv - 0.5) * 2 * maxang
+    ph = np.arctan2(Vv - 0.5, U - 0.5)
+    rho = np.sin(np.minimum(th, math.pi / 2)) * E["r"]
+    img = np.zeros((size, size, 3)) + np.array([0.80, 0.77, 0.72])
+    edge = np.clip((th - 0.6) / 0.8, 0, 1)
+    img *= (1 - 0.18 * edge)[..., None]
+    img[..., 1:] *= (1 - 0.10 * edge)[..., None]
+    fx = np.fft.fftfreq(size)
+    noise = np.real(np.fft.ifft2(np.fft.fft2(rng.random((size, size))) * np.exp(-(fx[:, None] ** 2 + fx[None, :] ** 2) * (size / 18.0) ** 2)))
+    noise = (noise - noise.mean()) / (noise.std() + 1e-9)
+    vessel = np.clip(1 - np.abs(noise) * 6, 0, 1) * np.clip((th - 0.75) / 0.5, 0, 1) * np.clip((1.15 - th) / 0.2, 0, 1)
+    img[..., 1] *= 1 - 0.18 * vessel
+    img[..., 2] *= 1 - 0.18 * vessel
+    ri, rp = E["iris_r"], E["pupil_r"]
+    rad = (rho - rp) / (ri - rp)
+    fib = 0.75 + 0.25 * np.sin(ph * 70 + noise * 3) * np.sin(ph * 23 + 1.3)
+    iris = np.array(H["eye_iris"])[None, None, :] * (fib * (0.8 + 0.5 * np.exp(-((rad - 0.25) / 0.12) ** 2)))[..., None]
+    iris *= (1 - 0.55 * np.clip((rad - 0.82) / 0.18, 0, 1))[..., None]
+    img = np.where((rho < ri)[..., None], iris, img)
+    img = np.where((rho >= ri)[..., None], img * (0.55 + 0.45 * np.clip((rho - ri) / 0.0006, 0, 1))[..., None], img)
+    img = np.where((rho < rp)[..., None], 0.012, img)
+    img *= (1 - 0.45 * np.clip((np.sin(th) * np.sin(ph) - 0.25) / 0.45, 0, 1))[..., None]
+    if dark:
+        img = img * (1 - dark) + np.array([0.03, 0.03, 0.03]) * dark
+    im = bpy.data.images.new(name, size, size, alpha=False)
+    im.pixels.foreach_set(np.c_[np.clip(img, 0, 1).reshape(-1, 3), np.ones(size * size)].astype(np.float32).ravel())
+    return save_image(im, name, "JPEG")
+
+
+def save_image(im, name, fmt):
+    """write to blender/_logs/heads and re-load from disk, so the glTF exporter embeds the exact file bytes"""
+    os.makedirs(TEX_DIR, exist_ok=True)
+    ext = "jpg" if fmt == "JPEG" else "png"
+    path = os.path.join(TEX_DIR, f"{name}.{ext}")
+    im.filepath_raw = path
+    im.file_format = fmt
+    im.save(filepath=path, quality=92 if fmt == "JPEG" else 0)
+    cs = im.colorspace_settings.name
+    bpy.data.images.remove(im)
+    out = bpy.data.images.load(path)
+    out.name = name
+    out.colorspace_settings.name = cs
+    return out
+
+
+FACE_ISLAND_X = 0.068       # m: half-width of the face's UV island (was 0.060: the seam ran down the cheeks)
+SOCKET_UV = 0.982           # the packed islands are scaled into [0, SOCKET_UV]; the socket faces sample the corner
+SOCKET_RGB = (0.14, 0.11, 0.10)          # sRGB: the eye socket seen past the eyeball (multiplier for recoloured heads)
+SOCKET_RGB_WRONG = (0.05, 0.045, 0.045)
+NORMAL_MIN_Z = 0.42         # a baked tangent normal tilts at most ~65 deg: steeper texels are bake rays gone astray
+
+
+def socket_faces(bm, E):
+    """faces of the eyeball's cavity wall (behind the lids, facing the eyeball's centre). Seen past the eyeball's
+    edge; their bake is garbage (cage rays inside the cavity), so they sample one dark flat texel block instead"""
+    rim = E["r"] + E["gap"] + E["cav_t"] + 0.0012
+    out = []
+    for fc in bm.faces:
+        c = fc.calc_center_median()
+        for sx in (1.0, -1.0):
+            to_e = Vector((sx * E["x"], 0.0, 0.0)) - c
+            if to_e.length < rim and fc.normal.dot(to_e.normalized()) > 0.5:
+                out.append(fc)
+                break
+    return out
+
+
+def drop_front_lining(lp, E):
+    """the lids' inner lining in FRONT of the eyeball (what the decimation left of it): the game's eyeball sits right
+    on it, and the two z-fought in a jagged dark line along the lid margins -> faces removed. (The cavity wall behind
+    the eyeball stays: it is what shows past the eyeball's edge.)"""
+    bm = bmesh.new()
+    bm.from_mesh(lp.data)
+    bm.normal_update()
+    kill = [fc for fc in socket_faces(bm, E) if fc.calc_center_median().y < -0.003]
+    bmesh.ops.delete(bm, geom=kill, context="FACES")
+    bm.to_mesh(lp.data)
+    bm.free()
+    return len(kill)
+
+
+def unwrap_head(lp, E):
+    """seams around the face, each ear and down the middle of the rest; angle-based unwrap; the face island gets
+    1.6x the texel density; lone faces the unwrapper blew up are shrunk back; packed into the square, then into
+    [0, SOCKET_UV]; the eye sockets' faces collapse onto the free corner. -> (loose faces removed, socket faces)"""
+    bm = bmesh.new()
+    bm.from_mesh(lp.data)
+    bmesh.ops.dissolve_degenerate(bm, dist=1e-5, edges=bm.edges[:])
+    seen, small = set(), []
+    for f0 in bm.faces:
+        if f0.index in seen:
+            continue
+        comp, stack = [], [f0]
+        seen.add(f0.index)
+        while stack:
+            fc = stack.pop()
+            comp.append(fc)
+            for e in fc.edges:
+                for g in e.link_faces:
+                    if g.index not in seen:
+                        seen.add(g.index)
+                        stack.append(g)
+        if len(comp) < 40:
+            small += comp
+    bmesh.ops.delete(bm, geom=small, context="FACES")
+    bm.faces.ensure_lookup_table()
+    bm.faces.index_update()
+
+    def region(c):
+        if abs(c.x) > 0.058 and ((abs(c.x) - 0.072) ** 2 + (c.y - 0.083) ** 2 + (c.z + 0.012) ** 2) < 0.036 ** 2:
+            return 1 if c.x > 0 else 2
+        # the face island reaches back past the cheekbones: its seam (tangent frames and bake margins meet there)
+        # stays off the cheeks the catch looks at
+        if (c.x / FACE_ISLAND_X) ** 2 + ((c.z + 0.025) / 0.095) ** 2 < 1.0 and c.y < 0.045:
+            return 0
+        return 3 if c.x >= 0 else 4
+    reg = {fc.index: region(fc.calc_center_median()) for fc in bm.faces}
+    for _ in range(3):
+        for fc in bm.faces:
+            nb = [reg[g.index] for e in fc.edges for g in e.link_faces if g is not fc]
+            if nb and reg[fc.index] not in nb:
+                reg[fc.index] = max(sorted(set(nb)), key=nb.count)
+    for e in bm.edges:
+        fs = e.link_faces
+        e.seam = len(fs) == 2 and reg[fs[0].index] != reg[fs[1].index]
+    bm.to_mesh(lp.data)
+    bm.free()
+    for o in bpy.context.scene.objects:
+        o.select_set(False)
+    lp.select_set(True)
+    bpy.context.view_layer.objects.active = lp
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.unwrap(method="ANGLE_BASED", margin=0.01)
+    bpy.ops.uv.average_islands_scale()
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bm = bmesh.new()
+    bm.from_mesh(lp.data)
+    uv = bm.loops.layers.uv.active
+    ratios = []
+    for fc in bm.faces:
+        pts = [l_[uv].uv for l_ in fc.loops]
+        a2 = 0.5 * abs(sum(pts[k].x * pts[(k + 1) % len(pts)].y - pts[(k + 1) % len(pts)].x * pts[k].y for k in range(len(pts))))
+        ratios.append(a2 / max(fc.calc_area(), 1e-12))
+    med = float(np.median(ratios))
+
+    def lone(fc):
+        """no neighbour shares this face's UVs across an edge: the face is an island of its own"""
+        for lp_ in fc.loops:
+            other = lp_.link_loop_radial_next
+            if other is lp_:
+                continue
+            a0, a1 = lp_[uv].uv, lp_.link_loop_next[uv].uv
+            b0, b1 = other.link_loop_next[uv].uv, other[uv].uv
+            if (a0 - b0).length < 1e-6 and (a1 - b1).length < 1e-6:
+                return False
+        return True
+    for fc, rt in zip(bm.faces, ratios):
+        # only lone faces: rescaling a face inside an island tears it from its neighbours (a dark notch in the bake)
+        if (rt > 8 * med or rt < med / 50) and lone(fc):
+            s = math.sqrt(med / max(rt, 1e-12))
+            cx = sum(l_[uv].uv.x for l_ in fc.loops) / len(fc.loops)
+            cy = sum(l_[uv].uv.y for l_ in fc.loops) / len(fc.loops)
+            for l_ in fc.loops:
+                l_[uv].uv.x = cx + (l_[uv].uv.x - cx) * s
+                l_[uv].uv.y = cy + (l_[uv].uv.y - cy) * s
+    face_loops = [l_ for fc in bm.faces if reg[fc.index] == 0 for l_ in fc.loops]
+    cu = sum(l_[uv].uv.x for l_ in face_loops) / len(face_loops)
+    cv = sum(l_[uv].uv.y for l_ in face_loops) / len(face_loops)
+    for l_ in face_loops:
+        l_[uv].uv.x = cu + (l_[uv].uv.x - cu) * 1.6
+        l_[uv].uv.y = cv + (l_[uv].uv.y - cv) * 1.6
+    bm.to_mesh(lp.data)
+    bm.free()
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.uv.select_all(action="SELECT")
+    bpy.ops.uv.pack_islands(rotate=True, scale=True, margin=0.006)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bm = bmesh.new()
+    bm.from_mesh(lp.data)
+    uv = bm.loops.layers.uv.active
+    bm.normal_update()
+    sock = {fc.index for fc in socket_faces(bm, E)}
+    corner = (1.0 + SOCKET_UV) * 0.5
+    for fc in bm.faces:
+        n = len(fc.loops)
+        for k, l_ in enumerate(fc.loops):
+            u_, v_ = l_[uv].uv.x, l_[uv].uv.y
+            if fc.index in sock:       # each its own small polygon in the corner block (never zero-area: tangents)
+                a = 2.0 * math.pi * k / n
+                l_[uv].uv = (corner + 0.005 * math.cos(a), corner + 0.005 * math.sin(a))
+            else:
+                l_[uv].uv = (u_ * SOCKET_UV, v_ * SOCKET_UV)
+    bm.to_mesh(lp.data)
+    bm.free()
+    return small, len(sock)
+
+
+def bad_tangent_faces(me):
+    me.calc_tangents(uvmap=me.uv_layers.active.name)
+    t = np.empty(len(me.loops) * 3, np.float32)
+    me.loops.foreach_get("tangent", t)
+    bad_loop = np.linalg.norm(t.reshape(-1, 3), axis=1) < 0.5
+    me.free_tangents()
+    return {p.index for p in me.polygons if bad_loop[p.loop_start:p.loop_start + p.loop_total].any()}
+
+
+def fix_tangentless(ob, O, E):
+    """faces at the eyes whose loops get no tangent (UV slivers the decimation or the camcorder warp left at a lid's
+    corner): they sample the socket's corner block instead (dark, flat normal), each with its own small UV polygon,
+    so every exported tangent is a unit vector (deleting them opened holes) -> how many were remapped"""
+    me = ob.data
+    bad = bad_tangent_faces(me)
+    if not bad:
+        return 0
+    corner = (1.0 + SOCKET_UV) * 0.5
+    uvl = me.uv_layers.active.data
+    n = 0
+    for p in me.polygons:
+        if p.index not in bad:
+            continue
+        c = Vector(p.center) - Vector(O)
+        if min((c - Vector((sx * E["x"], 0.0, 0.0))).length for sx in (1.0, -1.0)) >= 0.022:
+            continue
+        for k in range(p.loop_total):
+            a = 2.0 * math.pi * k / p.loop_total
+            uvl[p.loop_start + k].uv = (corner + 0.005 * math.cos(a), corner + 0.005 * math.sin(a))
+        n += 1
+    return n
+
+
+def finish_maps(imgs, recoloured):
+    """after the bakes: the socket corner block (dark colour, flat normal); astray normals clamped (NORMAL_MIN_Z)"""
+    for k_, im in imgs.items():
+        w, h = im.size
+        px = np.empty(w * h * 4, np.float32)
+        im.pixels.foreach_get(px)
+        px = px.reshape(h, w, 4)
+        c0 = int(SOCKET_UV * w) + 1
+        if k_ == "normal":
+            n = px[..., :3] * 2.0 - 1.0
+            nz = n[..., 2]
+            bad = nz < NORMAL_MIN_Z
+            if bad.any():
+                xy = n[..., :2]
+                lxy = np.maximum(np.linalg.norm(xy, axis=-1), 1e-6)
+                sxy = math.sqrt(1.0 - NORMAL_MIN_Z ** 2)
+                fixed = np.concatenate([xy / lxy[..., None] * sxy, np.full(nz.shape + (1,), NORMAL_MIN_Z, np.float32)], -1)
+                n = np.where(bad[..., None], fixed, n)
+            px[..., :3] = n * 0.5 + 0.5
+            px[c0:, c0:, :3] = (0.5, 0.5, 1.0)
+            im["clamped"] = int(bad.sum())
+        else:
+            px[c0:, c0:, :3] = SOCKET_RGB_WRONG if k_ == "albedo_w" else SOCKET_RGB
+        im.pixels.foreach_set(px.ravel())
+
+
+def head_warp(Vl, H):
+    """the camcorder head: the same mesh made wrong (local frame). Eyes lower and further apart, the smile's corners
+    pulled out and up, the lower face slid down and turned a little: smooth gaussian fields, nothing torn"""
+    Wp = H["warp"]
+    E = H["eye"]
+    out = Vl.copy()
+    for sx in (1.0, -1.0):
+        e = np.array([sx * E["x"], 0.0, 0.0])
+        g = np.exp(-np.sum((Vl - e) ** 2, 1) / (2 * Wp["eye_sigma"] ** 2))
+        out += g[:, None] * np.array([sx * Wp["eye"][0], Wp["eye"][1], Wp["eye"][2]])
+        M = H["mouth"]
+        cc = np.array([sx * M["half_w"], M["y0"] + M["y_curve"], M["z0"] + M["corner_rise"]])
+        g = np.exp(-np.sum((Vl - cc) ** 2, 1) / (2 * Wp["corner_sigma"] ** 2))
+        out += g[:, None] * np.array([sx * Wp["corner"][0], Wp["corner"][1], Wp["corner"][2]])
+        ck = np.array([sx * 0.030, -0.004, -0.045])
+        g = np.exp(-np.sum((Vl - ck) ** 2, 1) / (2 * 0.015 ** 2))
+        out += g[:, None] * np.array([sx * Wp["cheek"][0], Wp["cheek"][1], Wp["cheek"][2]])
+    # the lower face slides: down, toward one side, and turns a little about the nose (front only, fading out)
+    fr = soft(-(Vl[:, 1]), -0.045, -0.005) * soft(-(Vl[:, 2]), 0.0, 0.035) * soft(Vl[:, 2], -0.14, -0.10)
+    a = math.radians(Wp["slide_rot_deg"])
+    px, pz = Vl[:, 0], Vl[:, 2] + 0.04
+    rx = px * math.cos(a) - pz * math.sin(a) - px
+    rz = px * math.sin(a) + pz * math.cos(a) - pz
+    out[:, 0] += fr * (Wp["slide"][1] + rx)
+    out[:, 2] += fr * (Wp["slide"][0] + rz)
+    return out
+
+
+def bake_material_hp(hp, H, attr):
+    """the high poly's bake shader: painted multipliers x mottling, eyebrow hair strokes, pores as bump"""
+    m = bpy.data.materials.new(f"HP_{attr}")
+    nt = m.node_tree
+    bs = nt.nodes["Principled BSDF"]
+    ca = nt.nodes.new("ShaderNodeVertexColor")
+    ca.layer_name = attr
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    noi = nt.nodes.new("ShaderNodeTexNoise")
+    noi.inputs["Scale"].default_value = 60.0
+    noi.inputs["Detail"].default_value = 4.0
+    nt.links.new(tc.outputs["Object"], noi.inputs["Vector"])
+    mr = nt.nodes.new("ShaderNodeMapRange")
+    mr.inputs["To Min"].default_value = 0.88
+    mr.inputs["To Max"].default_value = 1.04
+    nt.links.new(noi.outputs["Fac"], mr.inputs["Value"])
+    mul = nt.nodes.new("ShaderNodeMix")
+    mul.data_type = "RGBA"
+    mul.blend_type = "MULTIPLY"
+    mul.inputs["Factor"].default_value = 1.0
+    nt.links.new(ca.outputs["Color"], mul.inputs["A"])
+    nt.links.new(mr.outputs["Result"], mul.inputs["B"])
+    # brow hairs: noise stretched along the brow (x), thresholded, masked by the painted band
+    bmask = nt.nodes.new("ShaderNodeVertexColor")
+    bmask.layer_name = "brow"
+    sx = nt.nodes.new("ShaderNodeMapping")
+    sx.inputs["Scale"].default_value = (90.0, 900.0, 1400.0)
+    sx.inputs["Rotation"].default_value = (0.0, 0.35, 0.0)
+    nt.links.new(tc.outputs["Object"], sx.inputs["Vector"])
+    hn = nt.nodes.new("ShaderNodeTexNoise")
+    hn.inputs["Scale"].default_value = 1.0
+    hn.inputs["Detail"].default_value = 2.0
+    nt.links.new(sx.outputs["Vector"], hn.inputs["Vector"])
+    hr = nt.nodes.new("ShaderNodeMapRange")
+    hr.inputs["From Min"].default_value = 0.40
+    hr.inputs["From Max"].default_value = 0.62
+    nt.links.new(hn.outputs["Fac"], hr.inputs["Value"])
+    hm = nt.nodes.new("ShaderNodeMath")
+    hm.operation = "MULTIPLY"
+    nt.links.new(hr.outputs["Result"], hm.inputs[0])
+    sepb = nt.nodes.new("ShaderNodeSeparateColor")
+    nt.links.new(bmask.outputs["Color"], sepb.inputs["Color"])
+    nt.links.new(sepb.outputs["Red"], hm.inputs[1])
+    mixb = nt.nodes.new("ShaderNodeMix")
+    mixb.data_type = "RGBA"
+    nt.links.new(hm.outputs["Value"], mixb.inputs["Factor"])
+    nt.links.new(mul.outputs["Result"], mixb.inputs["A"])
+    mixb.inputs["B"].default_value = (*H["paint"]["brow"], 1.0)
+    # scalp hair along the hairline: strands running back over the head (noise stretched along y/z), G channel
+    sep = nt.nodes.new("ShaderNodeSeparateColor")
+    nt.links.new(bmask.outputs["Color"], sep.inputs["Color"])
+    hx = nt.nodes.new("ShaderNodeMapping")
+    hx.inputs["Scale"].default_value = (1300.0, 120.0, 160.0)
+    nt.links.new(tc.outputs["Object"], hx.inputs["Vector"])
+    hn2 = nt.nodes.new("ShaderNodeTexNoise")
+    hn2.inputs["Scale"].default_value = 1.0
+    hn2.inputs["Detail"].default_value = 3.0
+    nt.links.new(hx.outputs["Vector"], hn2.inputs["Vector"])
+    hr2 = nt.nodes.new("ShaderNodeMapRange")
+    hr2.inputs["From Min"].default_value = 0.30
+    hr2.inputs["From Max"].default_value = 0.55
+    nt.links.new(hn2.outputs["Fac"], hr2.inputs["Value"])
+    ramp = nt.nodes.new("ShaderNodeMapRange")          # the hair mask itself: dense where it is 1, strands at its edge
+    ramp.inputs["From Min"].default_value = 0.0
+    ramp.inputs["From Max"].default_value = 1.0
+    nt.links.new(sep.outputs["Green"], ramp.inputs["Value"])
+    hmx = nt.nodes.new("ShaderNodeMath")
+    hmx.operation = "MULTIPLY"
+    nt.links.new(hr2.outputs["Result"], hmx.inputs[0])
+    nt.links.new(ramp.outputs["Result"], hmx.inputs[1])
+    hmax = nt.nodes.new("ShaderNodeMath")
+    hmax.operation = "MAXIMUM"
+    nt.links.new(hmx.outputs["Value"], hmax.inputs[0])
+    sq = nt.nodes.new("ShaderNodeMath")
+    sq.operation = "POWER"
+    sq.inputs[1].default_value = 3.0
+    nt.links.new(sep.outputs["Green"], sq.inputs[0])
+    nt.links.new(sq.outputs["Value"], hmax.inputs[1])
+    mixh = nt.nodes.new("ShaderNodeMix")
+    mixh.data_type = "RGBA"
+    nt.links.new(hmax.outputs["Value"], mixh.inputs["Factor"])
+    nt.links.new(mixb.outputs["Result"], mixh.inputs["A"])
+    mixh.inputs["B"].default_value = (*H["paint"]["hair_col"], 1.0)
+    nt.links.new(mixh.outputs["Result"], bs.inputs["Base Color"])
+    pore = nt.nodes.new("ShaderNodeTexVoronoi")
+    pore.inputs["Scale"].default_value = 1400.0
+    nt.links.new(tc.outputs["Object"], pore.inputs["Vector"])
+    pn = nt.nodes.new("ShaderNodeTexNoise")
+    pn.inputs["Scale"].default_value = 500.0
+    pn.inputs["Detail"].default_value = 6.0
+    nt.links.new(tc.outputs["Object"], pn.inputs["Vector"])
+    add = nt.nodes.new("ShaderNodeMath")
+    add.operation = "ADD"
+    nt.links.new(pore.outputs["Distance"], add.inputs[0])
+    nt.links.new(pn.outputs["Fac"], add.inputs[1])
+    # orange peel (4 mm), forehead lines (bands along z, wavy), neck lines: all added to the pores' height
+    op = nt.nodes.new("ShaderNodeTexNoise")
+    op.inputs["Scale"].default_value = 260.0
+    op.inputs["Detail"].default_value = 3.0
+    nt.links.new(tc.outputs["Object"], op.inputs["Vector"])
+    opm = nt.nodes.new("ShaderNodeMath")
+    opm.operation = "MULTIPLY"
+    opm.inputs[1].default_value = 1.4
+    nt.links.new(op.outputs["Fac"], opm.inputs[0])
+    wmask = nt.nodes.new("ShaderNodeVertexColor")
+    wmask.layer_name = "wrinkle"
+    wsep = nt.nodes.new("ShaderNodeSeparateColor")
+    nt.links.new(wmask.outputs["Color"], wsep.inputs["Color"])
+    total = opm.outputs["Value"]
+    for ch, scale, dist, depth in (("Red", 105.0, 3.0, -2.5), ("Green", 140.0, 2.0, -2.0)):
+        wv = nt.nodes.new("ShaderNodeTexWave")
+        wv.wave_type = "BANDS"
+        wv.bands_direction = "Z"
+        wv.wave_profile = "SIN"
+        wv.inputs["Scale"].default_value = scale
+        wv.inputs["Distortion"].default_value = dist
+        wv.inputs["Detail"].default_value = 2.0
+        nt.links.new(tc.outputs["Object"], wv.inputs["Vector"])
+        sh = nt.nodes.new("ShaderNodeMath")
+        sh.operation = "POWER"
+        sh.inputs[1].default_value = 6.0
+        nt.links.new(wv.outputs["Fac"], sh.inputs[0])
+        mm = nt.nodes.new("ShaderNodeMath")
+        mm.operation = "MULTIPLY"
+        nt.links.new(sh.outputs["Value"], mm.inputs[0])
+        nt.links.new(wsep.outputs[ch], mm.inputs[1])
+        md = nt.nodes.new("ShaderNodeMath")
+        md.operation = "MULTIPLY"
+        md.inputs[1].default_value = depth
+        nt.links.new(mm.outputs["Value"], md.inputs[0])
+        ad = nt.nodes.new("ShaderNodeMath")
+        ad.operation = "ADD"
+        nt.links.new(total, ad.inputs[0])
+        nt.links.new(md.outputs["Value"], ad.inputs[1])
+        total = ad.outputs["Value"]
+    a2 = nt.nodes.new("ShaderNodeMath")
+    a2.operation = "ADD"
+    nt.links.new(add.outputs["Value"], a2.inputs[0])
+    nt.links.new(total, a2.inputs[1])
+    bump = nt.nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = 0.20
+    bump.inputs["Distance"].default_value = 0.00015
+    nt.links.new(a2.outputs["Value"], bump.inputs["Height"])
+    nt.links.new(bump.outputs["Normal"], bs.inputs["Normal"])
+    return m
+
+
+def build_realistic_head(key, P, W, rig, H, O, tri_target, skin_hex, wrong_skin_hex, recoloured, wrong_tri_target=None):
+    """-> (normal head object, wrong head object, eye midpoint (world), skull shape(dir) for shells, stats).
+    Both objects: the head mesh + its two eyeball caps, skinned to rig (head above the jaw line, the neck blended
+    like the body's neck). Materials: M_skin / M_skin_wrong (colour map, normal map) and M_eyeball / M_eyeball_wrong.
+    recoloured: the client multiplies the colour map by the outfit's skin (survivor), so the map holds multipliers
+    only; otherwise (the Clerk) the skin colour is baked into the map.
+    wrong_tri_target: the camcorder head is the warped mesh decimated further to this many triangles (UVs carried
+    by the decimation, same maps), where the budget cannot hold two full heads (the survivor)."""
+    O = Vector(O)
+    E = H["eye"]
+    f = head_sdf(H)
+    h = HEAD_GRID
+    nx = int(math.ceil(0.105 / h))
+    F, org = grid_eval(f, (-(nx + 0.5) * h, -0.075, H["neck"]["cut_z"] - 0.004), ((nx + 0.5) * h, 0.19, 0.13), h)
+    V, Q = surface_nets(F, org, h)
+    del F
+    V = sdf_project(V, f, h)
+    # the socket wall behind the eyeball and the neck's flat bottom are never seen
+    eL = np.array([E["x"], 0.0, 0.0])
+    rmin = np.minimum(np.linalg.norm(V - eL, axis=1), np.linalg.norm(V - eL * [-1, 1, 1], axis=1))
+    hide = (rmin < E["r"] + E["gap"] + 0.0007) | (V[:, 2] < H["neck"]["cut_z"] + 0.5 * h)
+    Q = Q[~hide[Q].all(axis=1)]
+    used = np.unique(Q)
+    remap = -np.ones(len(V), np.int64)
+    remap[used] = np.arange(len(used))
+    V, Q = V[used], remap[Q]
+    hp = mesh_object(f"HP_{key}", V, Q)
+    stats = {"hpVerts": len(V), "hpQuads": len(Q)}
+    skin = np.array(srgb(skin_hex)) if not recoloured else np.ones(3)
+    skin_w = np.array(srgb(wrong_skin_hex)) if not recoloured else np.ones(3)
+    for name, wrong in (("albedo_n", False), ("albedo_w", True)):
+        col, brow, hair, fore, neckl = head_paint(V, H, wrong)
+        col = col * (skin_w if wrong else skin)[None, :]
+        a = hp.data.color_attributes.new(name, "FLOAT_COLOR", "POINT")
+        a.data.foreach_set("color", np.c_[col, np.ones(len(col))].astype(np.float32).ravel())
+    b = hp.data.color_attributes.new("brow", "FLOAT_COLOR", "POINT")
+    b.data.foreach_set("color", np.c_[brow, hair, brow, np.ones(len(brow))].astype(np.float32).ravel())
+    wr = hp.data.color_attributes.new("wrinkle", "FLOAT_COLOR", "POINT")
+    wr.data.foreach_set("color", np.c_[fore, neckl, np.zeros(len(fore)), np.ones(len(fore))].astype(np.float32).ravel())
+    # eyeballs (occluders for the AO; their caps go into both head meshes)
+    caps = []
+    for sx in (1.0, -1.0):
+        # the game's eyeball is cap_dr larger than the sculpt's: its facets press into the lids' inner side, so no
+        # sliver of socket shows between lid and eye (it did, as a jagged dark line along the margins)
+        verts, uvs, faces = eye_cap(f"EYE_{key}", (sx * E["x"], 0.0, 0.0), E["r"] + E["cap_dr"])
+        caps.append((verts, uvs, faces))
+    occ = []
+    for verts, _uvs, faces in caps:
+        me = bpy.data.meshes.new("EYEOCC")
+        me.from_pydata([tuple(v) for v in verts], [], faces)
+        o = bpy.data.objects.new("EYEOCC", me)
+        bpy.context.scene.collection.objects.link(o)
+        occ.append(o)
+    sc = bpy.context.scene
+    sc.render.engine = "CYCLES"
+    sc.cycles.device = "CPU"
+    sc.cycles.seed = 0
+    if sc.world is None:
+        sc.world = bpy.data.worlds.new("W")
+    sc.world.light_settings.distance = 0.025
+    ao = hp.data.color_attributes.new("ao", "FLOAT_COLOR", "POINT")
+    hp.data.color_attributes.active_color = ao
+    hp.data.materials.append(bpy.data.materials.new("HP_ao"))
+    sc.cycles.samples = 48
+    for o in sc.objects:
+        o.select_set(False)
+    hp.select_set(True)
+    bpy.context.view_layer.objects.active = hp
+    bpy.ops.object.bake(type="AO", target="VERTEX_COLORS")
+    aov = np.empty(len(V) * 4, np.float32)
+    ao.data.foreach_get("color", aov)
+    aov = aov.reshape(-1, 4)[:, 0]
+    for name, k in (("albedo_n", H["paint"]["ao"]), ("albedo_w", H["paint"]["wrong_ao"])):
+        a = hp.data.color_attributes[name]
+        c = np.empty(len(V) * 4, np.float32)
+        a.data.foreach_get("color", c)
+        c = c.reshape(-1, 4)
+        c[:, :3] *= (1 - k * (1 - np.maximum(aov, H["paint"]["ao_floor"])))[:, None]
+        a.data.foreach_set("color", c.ravel())
+    for o in occ:
+        bpy.data.objects.remove(o)
+    # the game mesh: symmetric decimation of a copy
+    lp = hp.copy()
+    lp.data = hp.data.copy()
+    lp.name = f"LP_{key}"
+    sc.collection.objects.link(lp)
+    for a in list(lp.data.color_attributes):
+        lp.data.color_attributes.remove(a)
+    lp.data.materials.clear()
+    mod = lp.modifiers.new("dec", "DECIMATE")
+    mod.decimate_type = "COLLAPSE"
+    mod.ratio = tri_target / sum(len(p.vertices) - 2 for p in lp.data.polygons)
+    mod.use_symmetry = True
+    mod.symmetry_axis = "X"
+    for o in sc.objects:
+        o.select_set(False)
+    lp.select_set(True)
+    bpy.context.view_layer.objects.active = lp
+    bpy.ops.object.modifier_apply(modifier="dec")
+    stats["frontLiningRemoved"] = drop_front_lining(lp, E)
+    loose, nsock = unwrap_head(lp, E)
+    stats["looseRemoved"], stats["socketFaces"] = len(loose), nsock
+    # bakes: normal (high -> low), colour (normal and wrong paint) onto the same UVs
+    imgs = {}
+    for k_, cs in (("normal", "Non-Color"), ("albedo_n", "sRGB"), ("albedo_w", "sRGB")):
+        im = bpy.data.images.new(f"{key}_{k_}", HEAD_TEX, HEAD_TEX, alpha=False)
+        im.colorspace_settings.name = cs
+        imgs[k_] = im
+    bake_m = bpy.data.materials.new(f"LPBAKE_{key}")
+    lp.data.materials.append(bake_m)
+    tnodes = {}
+    for k_, im in imgs.items():
+        n = bake_m.node_tree.nodes.new("ShaderNodeTexImage")
+        n.image = im
+        tnodes[k_] = n
+    hp.data.materials.clear()
+    sc.cycles.samples = 6
+    sc.render.bake.margin = 12
+    for o in sc.objects:
+        o.select_set(False)
+    hp.select_set(True)
+    lp.select_set(True)
+    bpy.context.view_layer.objects.active = lp
+    for k_, attr in (("normal", "albedo_n"), ("albedo_n", "albedo_n"), ("albedo_w", "albedo_w")):
+        hp.data.materials.clear()
+        hp.data.materials.append(bake_material_hp(hp, H, attr))
+        bake_m.node_tree.nodes.active = tnodes[k_]
+        if k_ == "normal":
+            bpy.ops.object.bake(type="NORMAL", normal_space="TANGENT", use_selected_to_active=True, cage_extrusion=BAKE_CAGE, max_ray_distance=BAKE_RAY)
+        else:
+            bpy.ops.object.bake(type="DIFFUSE", pass_filter={"COLOR"}, use_selected_to_active=True, cage_extrusion=BAKE_CAGE, max_ray_distance=BAKE_RAY)
+    finish_maps(imgs, recoloured)
+    stats["normalsClamped"] = imgs["normal"]["clamped"]
+    files = {k_: save_image(im, f"{key}_{k_}", "PNG" if k_ == "normal" else "JPEG") for k_, im in imgs.items()}
+    bpy.data.objects.remove(hp)
+    lp.data.materials.clear()
+    # the low poly in the character's space; eyes appended; both variants
+    Vl = np.empty(len(lp.data.vertices) * 3, np.float32)
+    lp.data.vertices.foreach_get("co", Vl)
+    Vl = Vl.reshape(-1, 3).astype(np.float64)
+    stats["headTris"] = sum(len(p.vertices) - 2 for p in lp.data.polygons)
+    eye_files = {False: eye_image(f"{key}_eye", H), True: eye_image(f"{key}_eye_wrong", H, dark=H["paint"]["wrong_eye_dark"])}
+    out = []
+    for wrong in (False, True):
+        Vw = head_warp(Vl, H) if wrong else Vl
+        ob = lp.copy()
+        ob.data = lp.data.copy()
+        ob.name = f"{P['obj']}_face_{'wrong' if wrong else 'normal'}"
+        ob.data.name = ob.name
+        sc.collection.objects.link(ob)
+        ob.data.vertices.foreach_set("co", (Vw + np.array(O)).astype(np.float32).ravel())
+        ob.data.update()
+        if wrong and wrong_tri_target:
+            dm = ob.modifiers.new("dec", "DECIMATE")
+            dm.decimate_type = "COLLAPSE"
+            dm.ratio = wrong_tri_target / max(1, sum(len(p.vertices) - 2 for p in ob.data.polygons))
+            for o in sc.objects:
+                o.select_set(False)
+            ob.select_set(True)
+            bpy.context.view_layer.objects.active = ob
+            bpy.ops.object.modifier_apply(modifier="dec")
+        bm = bmesh.new()
+        bm.from_mesh(ob.data)
+        uvl = bm.loops.layers.uv.active
+        for (verts, uvs, faces), sx in zip(caps, (1.0, -1.0)):
+            ec = np.array([sx * E["x"], 0.0, 0.0])
+            shift = (head_warp(ec[None, :], H)[0] - ec) if wrong else np.zeros(3)
+            bv = [bm.verts.new(tuple(np.array(v) + shift + np.array(O))) for v in verts]
+            for fc in faces:
+                nf = bm.faces.new([bv[i] for i in fc])
+                nf.smooth = True
+                nf.material_index = 1
+                for l_ in nf.loops:
+                    l_[uvl].uv = uvs[bv.index(l_.vert)]
+        bm.normal_update()
+        bm.to_mesh(ob.data)
+        bm.free()
+        stats["tangentFacesRemapped" + ("Wrong" if wrong else "")] = fix_tangentless(ob, O, E)
+        skin_m = bpy.data.materials.new("M_skin_wrong" if wrong else "M_skin")
+        nt = skin_m.node_tree
+        bs = nt.nodes["Principled BSDF"]
+        ti = nt.nodes.new("ShaderNodeTexImage")
+        ti.image = files["albedo_w" if wrong else "albedo_n"]
+        nt.links.new(ti.outputs["Color"], bs.inputs["Base Color"])
+        tn = nt.nodes.new("ShaderNodeTexImage")
+        tn.image = files["normal"]
+        nm = nt.nodes.new("ShaderNodeNormalMap")
+        nt.links.new(tn.outputs["Color"], nm.inputs["Color"])
+        nt.links.new(nm.outputs["Normal"], bs.inputs["Normal"])
+        bs.inputs["Roughness"].default_value = H["roughness"]
+        eye_m = bpy.data.materials.new("M_eyeball_wrong" if wrong else "M_eyeball")
+        en = eye_m.node_tree
+        eb = en.nodes["Principled BSDF"]
+        te = en.nodes.new("ShaderNodeTexImage")
+        te.image = eye_files[wrong]
+        en.links.new(te.outputs["Color"], eb.inputs["Base Color"])
+        eb.inputs["Roughness"].default_value = 0.06 if not wrong else 0.25
+        ob.data.materials.append(skin_m)
+        ob.data.materials.append(eye_m)
+        ob.parent = rig
+        modn = ob.modifiers.new("Armature", "ARMATURE")
+        modn.object = rig
+        groups = {name: ob.vertex_groups.new(name=name) for name in BONES}
+        co = np.empty(len(ob.data.vertices) * 3, np.float32)
+        ob.data.vertices.foreach_get("co", co)
+        for i, p in enumerate(co.reshape(-1, 3)):
+            for bn, val in norm_w(head_weights(W, O, Vector(p))).items():
+                groups[bn].add([i], val, "REPLACE")
+        ob["tris"] = sum(len(p.vertices) - 2 for p in ob.data.polygons)
+        out.append(ob)
+    bpy.data.objects.remove(lp)
+    eye_world = O + Vector((0.0, -E["r"], 0.0))
+    shape = ray_shape(skull_sdf(H), np.array(P["head"]["c"]) - np.array(O))
+
+    def shape_world(dv):
+        return shape(dv) + O
+    stats["normalTris"] = out[0]["tris"]
+    stats["wrongTris"] = out[1]["tris"]
+    return out[0], out[1], eye_world, shape_world, stats
 
 
 # ───────────────────────────── the survivor ─────────────────────────────
@@ -1026,45 +2504,29 @@ def build_survivor():
     for side in ("L", "R"):
         build_shoe(mb, W, side, J, P, prof, "M_shoes")
 
-    # neck
+    # the head and neck are their own meshes (build_realistic_head); the body keeps the hair, laid over the skull
     nb = J["neck_base"]
-    tube(mb, [Vector((0, 0.008, nb - 0.05)), Vector((0, 0.008, nb + 0.04)), Vector((0, 0.004, J["head_base"] + 0.04))],
-         [0.050, 0.048, 0.046], ["M_skin", "M_skin"], W.neck, 12, hint=Vector((1, 0, 0)), ry_scale=1.08)
-
-    shape, hc, dirs, faces = build_head(mb, P, "M_skin")
-    build_ears(mb, P, "M_skin")
-    headw = Weights.rigid("head")
-    # hair: a shell over the skull above the hairline
-    hair_line = hairline(0.55, 0.12, -0.50)
-    shell(mb, shape, hc, dirs, faces, 1.055, 0.002, hair_line, "M_hair", headw)
-    proj = CylProj(mb.bvh("head"), hc, 0.080)
+    hc = Vector(P["head"]["c"])
+    H = HEAD_SURVIVOR
+    O = Vector(P["head_origin"])
+    shape = ray_shape_world(H, hc, O)
+    dirs, faces = sphere_dirs(20, 14)
+    # the hair is weighted like the skin under it (head_weights): at the nape the neck bends it with the skin
+    hairw = lambda p: norm_w(head_weights(W, O, p))  # noqa: E731
+    hdirs, hfaces = sphere_dirs(*HAIR_DIRS)
+    hair_shell(mb, shape, hc, hdirs, hfaces, 1.050, 0.002, hair_line_of(H), "M_hair", hairw, band=0.12, edge_add=HAIR_EDGE,
+               vol=H["hair"]["vol"], lump=H["hair"]["lump"])
     body_obj = finish(mb, rig, P)
-
-    # faces are their own meshes (layers per role: a player's normal face is seen by everyone; the Guest in 214
-    # wears it on EYE_ONLY and the wrong one on CAM_ONLY)
-    ev = -0.015
-    fm = MB(f"{P['obj']}_face_normal")
-    for sx in (1.0, -1.0):
-        decal_ellipse(fm, proj, sx * 0.031, ev, 0.0115, 0.0052, "M_eye", headw, 0.0012, seg=10, rings_n=1)
-        decal_band(fm, proj, [(sx * 0.014, ev + 0.020), (sx * 0.030, ev + 0.024), (sx * 0.046, ev + 0.020)],
-                   [0.0045, 0.0055, 0.0035], "M_hair", headw, 0.0014)
-    nose(fm, proj, 0.0, ev - 0.012, 0.85, "M_skin", headw)
-    decal_band(fm, proj, [(-0.020, -0.073), (-0.008, -0.0755), (0.008, -0.0755), (0.020, -0.073)],
-               [0.0025, 0.0035, 0.0035, 0.0025], "M_eye", headw, 0.0012)
-    face_objs = [finish(fm, rig, P)]
-    wm = MB(f"{P['obj']}_face_wrong")
-    build_wrong_face(wm, P, proj, shape, hc, dirs, faces, hair_line, headw)
-    # the grey goes down the neck under the collar: no colour seam at the jaw
-    neck_sleeve(wm, W, [Vector((0, 0.008, nb - 0.05)), Vector((0, 0.008, nb + 0.04)), Vector((0, 0.004, J["head_base"] + 0.04))],
-                [0.050, 0.048, 0.046], 1.08)
-    face_objs.append(finish(wm, rig, P))
-
-    eye_l = proj.hit(0.031, ev)[0]
-    eye_r = proj.hit(-0.031, ev)[0]
-    eye = (eye_l + eye_r) * 0.5
-
     parts = build_survivor_parts(P, J, W, shape, hc, dirs, faces, rig)
-    return rig, P, J, [body_obj] + face_objs + parts, grips, eye
+    # the heads take what the budget leaves (two heads: the player's face and the Guest in 214's camcorder face)
+    # (the player's face, everyone sees it, gets the triangles; the Guest in 214's camcorder face is that mesh
+    # warped and decimated to SURVIVOR_WRONG_TRIS: it is only seen through the camcorder's noise)
+    rest = tri_count(body_obj) + sum(tri_count(o) for o in parts)
+    target = min(HEAD_TRI_CAP - EYE_TRIS, BUDGET[P["obj"]] - rest - HEAD_TRI_MARGIN - SURVIVOR_WRONG_TRIS - 2 * EYE_TRIS)
+    normal, wrong, eye, _shape, st = build_realistic_head("survivor", P, W, rig, H, O, target, "#ffffff", "#ffffff", True,
+                                                          wrong_tri_target=SURVIVOR_WRONG_TRIS)
+    print(f"HEAD survivor target={target} {st}")
+    return rig, P, J, [body_obj, normal, wrong] + parts, grips, eye
 
 
 def build_survivor_parts(P, J, W, shape, hc, dirs, faces, rig):
@@ -1242,17 +2704,18 @@ def build_clerk():
     for side in ("L", "R"):
         build_shoe(mb, W, side, J, P, prof, "M_shoes")
 
-    # long thin neck + shirt collar
-    tube(mb, [Vector((0, 0.008, nb - 0.05)), Vector((0, 0.008, nb + 0.06)), Vector((0, 0.004, J["head_base"] + 0.045))],
-         [0.042, 0.040, 0.039], ["M_skin", "M_skin"], W.neck, 12, hint=Vector((1, 0, 0)), ry_scale=1.08)
-    tube(mb, [Vector((0, 0.006, nb - 0.02)), Vector((0, 0.006, nb + 0.035))], [0.053, 0.047], ["M_shirt"],
-         W.neck, 14, hint=Vector((1, 0, 0)), ry_scale=1.06, cap0="M_shirt")
-
-    shape, hc, dirs, faces = build_head(mb, P, "M_skin")
-    build_ears(mb, P, "M_skin", 1.08)
-    headw = Weights.rigid("head")
-    hair_line = hairline(0.62, 0.18, -0.42)
-    shell(mb, shape, hc, dirs, faces, 1.035, 0.002, hair_line, "M_hair", headw)
+    # shirt collar (the long thin neck is part of the head mesh, down into the collar)
+    tube(mb, [Vector((0, 0.002, nb - 0.02)), Vector((0, 0.002, nb + 0.058))], [0.054, 0.050], ["M_shirt"],
+         W.neck, 14, hint=Vector((1, 0, 0)), ry_scale=1.10, cap0="M_shirt")
+    hc = Vector(P["head"]["c"])
+    H = head_clerk()
+    O = Vector(P["head_origin"])
+    shape = ray_shape_world(H, hc, O)
+    dirs, faces = sphere_dirs(20, 14)
+    hairw = lambda p: norm_w(head_weights(W, O, p))  # noqa: E731
+    hdirs, hfaces = sphere_dirs(*HAIR_DIRS)
+    hair_shell(mb, shape, hc, hdirs, hfaces, 1.034, 0.0015, hair_line_of(H), "M_hair", hairw, band=0.14, edge_add=HAIR_EDGE,
+               vol=H["hair"]["vol"], lump=H["hair"]["lump"])
 
     # uniform details on the torso front: shirt V, tie, brass buttons, name tag, cuff buttons
     fp = FrontProj(mb.bvh("torso"))
@@ -1268,37 +2731,11 @@ def build_clerk():
               "M_brass", W.torso, 0.0015, 0.0025)
     obj = finish(mb, rig, P)
 
-    faces_objs = []
-    proj = CylProj(mb.bvh("head"), hc, 0.078)
-    fm = MB(f"{P['obj']}_face_normal")
-    build_face(fm, proj, "normal", headw)
-    faces_objs.append(finish(fm, rig, P))
-    fm = MB(f"{P['obj']}_face_wrong")
-    build_wrong_face(fm, P, proj, shape, hc, dirs, faces, hair_line, headw)
-    # the grey goes down the long neck into the shirt collar: no colour seam at the jaw
-    neck_sleeve(fm, W, [Vector((0, 0.008, nb - 0.05)), Vector((0, 0.008, nb + 0.06)), Vector((0, 0.004, J["head_base"] + 0.045))],
-                [0.042, 0.040, 0.039], 1.08)
-    faces_objs.append(finish(fm, rig, P))
-
-    ev = -0.010
-    eye_l = proj.hit(0.030, ev)[0]
-    eye_r = proj.hit(-0.030, ev)[0]
-    return rig, P, J, [obj] + faces_objs, grips, (eye_l + eye_r) * 0.5
-
-
-def build_face(fm, proj, variant, wfn):
-    """the clerk's naked-eye face (the camcorder one is build_wrong_face)"""
-    if variant != "normal":
-        raise RuntimeError(f"build_face: unknown variant {variant}")
-    ev = -0.010
-    for sx in (1.0, -1.0):
-        decal_ellipse(fm, proj, sx * 0.030, ev, 0.0135, 0.0058, "M_sclera", wfn, 0.0010, seg=12, rings_n=1)
-        decal_ellipse(fm, proj, sx * 0.029, ev, 0.0052, 0.0052, "M_eye", wfn, 0.0016, seg=10, rings_n=1)
-        decal_band(fm, proj, [(sx * 0.014, ev + 0.020), (sx * 0.030, ev + 0.025), (sx * 0.047, ev + 0.021)],
-                   [0.0042, 0.0050, 0.0032], "M_hair", wfn, 0.0014)
-    nose(fm, proj, 0.0, ev - 0.014, 1.05, "M_skin", wfn)
-    # fixed closed-lip smile, about 60 % wider than a human mouth
-    smile(fm, proj, -0.070, 0.040, 0.012, 0.0042, 0.0050, 0.0016, 0.004, "M_mouth", "M_eye", wfn)
+    rest = tri_count(obj)
+    target = min(HEAD_TRI_CAP - EYE_TRIS, (BUDGET[P["obj"]] - rest - HEAD_TRI_MARGIN) // 2 - EYE_TRIS)
+    normal, wrong, eye, _shape, st = build_realistic_head("clerk", P, W, rig, H, O, target, H["skin_rgb"], CLERK["mats"]["M_skin_wrong"][0], False)
+    print(f"HEAD clerk target={target} {st}")
+    return rig, P, J, [obj, normal, wrong], grips, eye
 
 
 # ───────────────────────────── shared helpers for the wave-2 bodies ─────────────────────────────
@@ -2045,6 +3482,100 @@ def render_preview(outdir, chars, fp_root):
         bpy.data.objects.remove(o)
 
 
+def render_heads_preview(outdir, chars):
+    """EEVEE close-ups of every head (normal and camcorder), a dark room lit only by a flashlight held at the
+    viewer's chest (from below) or beside the viewer (from the side), at 0.5, 1.5 and 4 m; plus a soft studio front"""
+    os.makedirs(outdir, exist_ok=True)
+    sc = bpy.context.scene
+    sc.render.engine = "BLENDER_EEVEE"
+    sc.render.resolution_x, sc.render.resolution_y = 960, 720
+    if sc.world is None:
+        sc.world = bpy.data.worlds.new("W")
+    bg = sc.world.node_tree.nodes.get("Background")
+    cam = bpy.data.objects.new("HCAM", bpy.data.cameras.new("HCAM"))
+    cam.data.clip_start = 0.02
+    sc.collection.objects.link(cam)
+    sc.camera = cam
+    spot = bpy.data.objects.new("HSPOT", bpy.data.lights.new("HSPOT", "SPOT"))
+    spot.data.spot_size = math.radians(55)
+    spot.data.spot_blend = 0.5
+    spot.data.shadow_soft_size = 0.015
+    sc.collection.objects.link(spot)
+    fill = bpy.data.objects.new("HFILL", bpy.data.lights.new("HFILL", "AREA"))
+    fill.data.size = 1.0
+    sc.collection.objects.link(fill)
+    hidden = []
+    for rig, _P in chars:
+        for o in [rig] + list(rig.children):
+            hidden.append((o, o.hide_render))
+    # the survivor's colour map holds multipliers (the client applies the outfit's skin): preview with a sample skin
+    for rig, P in chars:
+        if P["key"] != "survivor":
+            continue
+        for o in rig.children:
+            if "_face_" not in o.name:
+                continue
+            for m in o.data.materials:
+                if not m.name.startswith("M_skin"):
+                    continue
+                nt = m.node_tree
+                bs = nt.nodes["Principled BSDF"]
+                link = bs.inputs["Base Color"].links[0]
+                mx = nt.nodes.new("ShaderNodeMix")
+                mx.data_type = "RGBA"
+                mx.blend_type = "MULTIPLY"
+                mx.inputs["Factor"].default_value = 1.0
+                mx.inputs["B"].default_value = (*srgb("#a9a6a0" if "wrong" in m.name else "#c99a7c"), 1.0)
+                nt.links.new(link.from_socket, mx.inputs["A"])
+                nt.links.new(mx.outputs["Result"], bs.inputs["Base Color"])
+            for pn in ("hood", "beanie", "backpack", "scarf", "cap"):
+                po = bpy.data.objects.get(f"CHR_survivor_part_{pn}")
+                if po:
+                    hidden.append((po, po.hide_render))
+    for rig, P in chars:
+        faces = [o for o in rig.children if "_face_" in o.name]
+        if not faces:
+            continue
+        O = Vector(P["head_origin"])
+        for show in faces:
+            for r2, _p in chars:
+                for o in [r2] + list(r2.children):
+                    o.hide_render = r2 is not rig or ("_face_" in o.name and o is not show) or "_part_" in o.name
+            label = show.name.split("_face_")[1]
+            for dist in (0.5, 1.5, 4.0):
+                for light in ("below", "side", "studio"):
+                    if light == "studio" and dist != 0.5:
+                        continue
+                    eye = O + Vector((0.0, -dist, -0.02 * min(dist, 1.0)))
+                    cam.location = eye
+                    tgt = O + Vector((0, 0, -0.035))
+                    cam.rotation_euler = (tgt - eye).to_track_quat("-Z", "Y").to_euler()
+                    cam.data.lens = 50 * max(1.0, dist / 0.5) ** 0.9 if dist < 4 else 160
+                    if light == "studio":
+                        bg.inputs[0].default_value = (0.2, 0.2, 0.22, 1)
+                        bg.inputs[1].default_value = 0.4
+                        spot.location = O + Vector((-0.5, -0.8, 0.5))
+                        spot.data.energy = 30
+                        fill.location = O + Vector((0.6, -0.5, 0.2))
+                        fill.data.energy = 12
+                    else:
+                        bg.inputs[0].default_value = (0.004, 0.004, 0.005, 1)
+                        bg.inputs[1].default_value = 1.0
+                        off = Vector((0.06, 0.05, -0.32)) if light == "below" else Vector((-0.45 * min(dist, 1.5), 0.25, 0.0))
+                        spot.location = eye + off
+                        spot.data.energy = 2.0 * dist * dist + 1.0
+                        fill.data.energy = 0.0
+                    spot.rotation_euler = (tgt - spot.location).to_track_quat("-Z", "Y").to_euler()
+                    fill.rotation_euler = (tgt - fill.location).to_track_quat("-Z", "Y").to_euler()
+                    sc.render.filepath = os.path.join(outdir, f"head_{P['key']}_{label}_{light}_{dist:g}m.png")
+                    bpy.ops.render.render(write_still=True)
+    for o, hr in hidden:
+        o.hide_render = hr
+    sc.camera = None
+    for o in (cam, spot, fill):
+        bpy.data.objects.remove(o)
+
+
 def strip_material_suffixes(path):
     """Blender names the second character's slots 'M_skin.001' (names are unique per .blend); in the GLB both
     characters carry the plain slot names. Rewrites the JSON chunk in place (deterministic); returns the renames."""
@@ -2102,6 +3633,10 @@ def main():
     fp_root, fp_arms, fp_anchors = build_fp_arms()
     bpy.context.view_layer.update()
     fails = []
+    for H, name in ((HEAD_SURVIVOR, "survivor head"), (head_clerk(), "clerk head")):
+        sf, st = sculpt_checks(H, name)
+        print(f"SCULPT {name}: {st}")
+        fails += sf
     for rig, P, J, objs, _grips, _eye in built:
         r = check_character(rig, objs, P, J)
         if r["tris"] > BUDGET[P["obj"]]:
@@ -2113,6 +3648,16 @@ def main():
         if r["bad"]:
             fails.append(f"{P['obj']} {r['bad']} vertices with bad weights")
     fails += check_fp_arms(fp_root, fp_arms, fp_anchors)
+    for rig, P, J, objs, _grips, _eye in built:
+        for o in objs:
+            if "_face_" in o.name:
+                t = tri_count(o)
+                imgs = sorted({n.image.name for m in o.data.materials for n in m.node_tree.nodes if n.type == "TEX_IMAGE" and n.image})
+                print(f"HEADMESH {o.name}: tris={t} images={imgs}")
+                if t > HEAD_TRI_CAP:
+                    fails.append(f"{o.name} tris {t} > {HEAD_TRI_CAP}")
+                if len(imgs) < 3:
+                    fails.append(f"{o.name}: {len(imgs)} images (want colour, normal, eye)")
     if AUTOPROBE:
         autoweights_probe(built[0][0], built[0][3][0])
 
@@ -2148,8 +3693,8 @@ def main():
     for o in bpy.context.scene.objects:
         o.select_set(False)
     bpy.ops.export_scene.gltf(
-        filepath=tmp_glb, export_format="GLB", use_selection=False, export_texcoords=False, export_normals=True,
-        export_tangents=False, export_materials="EXPORT", export_vertex_color="NONE", export_yup=True,
+        filepath=tmp_glb, export_format="GLB", use_selection=False, export_texcoords=True, export_normals=True,
+        export_tangents=True, export_materials="EXPORT", export_image_format="AUTO", export_vertex_color="NONE", export_yup=True,
         export_apply=False, export_animations=False, export_skins=True, export_influence_nb=4,
         export_all_influences=False, export_morph=False, export_def_bones=False, export_extras=False,
         export_cameras=False, export_lights=False, export_rest_position_armature=True,
@@ -2180,8 +3725,11 @@ def main():
     print(f"RIG {OUT_RIG}")
     if PREVIEW:
         # after the export: the preview moves objects and imports held.glb (removed again); nothing is re-exported
-        render_preview(PREVIEW, [(b[0], b[1]) for b in built], fp_root)
+        render_heads_preview(PREVIEW, [(b[0], b[1]) for b in built])
+        if not HEADS_ONLY_PREVIEW:
+            render_preview(PREVIEW, [(b[0], b[1]) for b in built], fp_root)
     print("CHARACTERS=OK")
 
 
-main()
+if __name__ == "__main__":
+    main()

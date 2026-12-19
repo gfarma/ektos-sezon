@@ -164,3 +164,55 @@ describe('CollisionWorld', () => {
     expect(C.overlapsCapsule(L.spawn.monster, 0.34, 2.05)).toBe(false);
   }, 600_000);
 });
+
+describe('CollisionWorld: open door leaves (the client view puts them in)', () => {
+  // a leaf box (as LevelView makes it) standing in the open start hall, 1 m ahead of the spawn, across the way (+X)
+  const L = generateLevel('lobby', 4);
+  const d = L.doors.find((x) => x.label && !x.id.endsWith('b'))!;
+  const sp = L.spawn.players[0];
+  const leaf = { cx: sp.x + 1.0, cy: 1.05, cz: sp.z, hx: 0.48, hy: 1.04, hz: 0.06, yaw: Math.PI / 2, tag: 'door' as const, ref: d.id };
+  const distToLeaf = (p: Vec3): number => {
+    const c = Math.cos(leaf.yaw), s = Math.sin(leaf.yaw), dx = p.x - leaf.cx, dz = p.z - leaf.cz;
+    const lx = dx * c - dz * s, lz = dx * s + dz * c;
+    return Math.hypot(Math.max(0, Math.abs(lx) - leaf.hx), Math.max(0, Math.abs(lz) - leaf.hz));
+  };
+  /** walk 2 m toward +X through where the leaf stands: the closest the capsule axis (the camera) comes to it */
+  const walk = (C: CollisionWorld): number => {
+    let p: Vec3 = { ...sp };
+    let minDist = Infinity;
+    for (let k = 0; k < 40; k++) { p = C.moveCapsule(p, { x: 0.05, y: 0, z: 0 }, R, H).pos; minDist = Math.min(minDist, distToLeaf(p)); }
+    return minDist;
+  };
+  it('a standing leaf stops the capsule a radius away (the camera never enters it); none set or the door shut: it walks through', () => {
+    const C = CollisionWorld.fromLayout(L);
+    C.setDoorOpen(d.id, true);
+    C.setDoorLeaves(d.id, [leaf]);
+    const withLeaf = walk(C);
+    const planted = CollisionWorld.fromLayout(L); // the wave-3 client: no leaves
+    planted.setDoorOpen(d.id, true);
+    const without = walk(planted);
+    const shut = CollisionWorld.fromLayout(L);
+    shut.setDoorLeaves(d.id, [leaf]);
+    shut.setDoorOpen(d.id, false);
+    const shutWalk = walk(shut);
+    console.log(`[leaves] camera's closest approach to the open leaf: ${withLeaf.toFixed(3)} m with the leaf set, ${without.toFixed(3)} m without (planted), ${shutWalk.toFixed(3)} m with its door shut (the leaf is in the doorway then)`);
+    expect(withLeaf).toBeGreaterThanOrEqual(R - 0.01);
+    expect(without).toBe(0);
+    expect(shutWalk).toBe(0);
+  });
+  it('a leaf opened onto a body does not push it (it walks out), never blocks rays', () => {
+    const C = CollisionWorld.fromLayout(L);
+    C.setDoorOpen(d.id, true);
+    C.setDoorLeaves(d.id, [leaf]);
+    const inLeaf = { x: leaf.cx, y: 0, z: leaf.cz };
+    const stay = C.moveCapsule(inLeaf, { x: 0, y: 0, z: 0 }, R, H).pos;
+    const out = C.moveCapsule(inLeaf, { x: -0.2, y: 0, z: 0 }, R, H).pos;
+    const a = { x: leaf.cx - 0.8, y: 1.2, z: leaf.cz }, b = { x: leaf.cx + 0.8, y: 1.2, z: leaf.cz };
+    const los = C.lineOfSight(a, b), losBase = CollisionWorld.fromLayout(L).lineOfSight(a, b);
+    console.log(`[leaves] standing in the leaf: moved ${Math.hypot(stay.x - inLeaf.x, stay.z - inLeaf.z).toFixed(3)} m by it; walking out moved ${Math.hypot(out.x - inLeaf.x, out.z - inLeaf.z).toFixed(3)} m; a ray through the leaf clear ${los} (without it ${losBase})`);
+    expect(Math.hypot(stay.x - inLeaf.x, stay.z - inLeaf.z)).toBeLessThan(1e-6);
+    expect(Math.hypot(out.x - inLeaf.x, out.z - inLeaf.z)).toBeGreaterThan(0.15);
+    expect(losBase).toBe(true);
+    expect(los).toBe(true);
+  });
+});

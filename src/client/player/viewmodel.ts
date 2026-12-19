@@ -11,24 +11,28 @@ const V = CLIENT.viewmodel;
 function vec(a: number[]): THREE.Vector3 { return new THREE.Vector3(a[0], a[1], a[2]); }
 
 /** Program cache key of the self-light patch (every hand/tool material shares it: one program per parameter set). */
-export const VM_LIFT_KEY = 'es-vm-lift-1';
+export const VM_LIFT_KEY = 'es-vm-lift-2';
 const VM_FRAG_DECL = `
 uniform float vmAmbient;
 uniform float vmBounce;
 uniform vec3 vmSrc;
 uniform float vmWrap;
+uniform float vmUnder;
+uniform float vmLight;
 `;
 /**
  * Self-light, after the emissive map: a faint floor plus the beam's bounce, lit like a soft diffuse light from the
  * lit spot ahead (vmSrc, view space). It uses the shaded albedo (diffuseColor = colour x map) and the mapped normal,
  * so the worn texture and the form of the hands and tools survive: faces toward the spot brighten, faces toward the
- * eye stay in shade.
+ * eye stay in shade. The floor is shaded too (wave 4: a flat floor read as a pale cut-out in a dark room): full on
+ * faces turned up, vmUnder of it on faces turned down.
  */
 const VM_FRAG_MAIN = `
 {
   vec3 vmL = normalize( vmSrc + vViewPosition );
   float vmN = clamp( ( dot( normal, vmL ) + vmWrap ) / ( 1.0 + vmWrap ), 0.0, 1.0 );
-  totalEmissiveRadiance += diffuseColor.rgb * ( vmAmbient + vmBounce * vmN );
+  float vmUp = clamp( dot( normal, normalize( ( viewMatrix * vec4( 0.0, 1.0, 0.0, 0.0 ) ).xyz ) ) * 0.5 + 0.5, 0.0, 1.0 );
+  totalEmissiveRadiance += diffuseColor.rgb * ( vmAmbient * mix( vmUnder, 1.0, vmUp ) + vmBounce * vmN );
 }
 `;
 export interface LiftUniforms {
@@ -36,15 +40,33 @@ export interface LiftUniforms {
   vmBounce: { value: number };
   vmSrc: { value: THREE.Vector3 };
   vmWrap: { value: number };
+  vmUnder: { value: number };
+  vmLight: { value: number };
 }
-/** The shader patch on a parsed program (exported for tests). Throws if the chunk it follows is missing. */
+/**
+ * After the scene's lights: they reach the hands and tools at vmLight of their strength (wave 4). The tools are drawn
+ * scaled toward the eye and the skin is paler than the hotel's dark carpets and wallpaper, so in a dim room the same
+ * fixture and ambient light left a pale forearm 3-5x brighter than the room around it (measured: lobby, flashlight
+ * off, hand p90 40 vs room p90 8): a cut-out. The beam's bounce (above, in the emissive) is not scaled: in the
+ * flashlight's light they stay readable.
+ */
+const VM_LIGHTS_END = `
+reflectedLight.directDiffuse *= vmLight;
+reflectedLight.directSpecular *= vmLight;
+reflectedLight.indirectDiffuse *= vmLight;
+reflectedLight.indirectSpecular *= vmLight;
+`;
+/** The shader patch on a parsed program (exported for tests). Throws if a chunk it follows is missing. */
 export function patchLift(shader: { uniforms: Record<string, unknown>; fragmentShader: string }, u: LiftUniforms): void {
   const at = '#include <emissivemap_fragment>';
+  const lightsEnd = '#include <lights_fragment_end>';
   if (!shader.fragmentShader.includes(at)) throw new Error('viewmodel lift: no emissivemap_fragment in the shader');
+  if (!shader.fragmentShader.includes(lightsEnd)) throw new Error('viewmodel lift: no lights_fragment_end in the shader');
   Object.assign(shader.uniforms, u);
   shader.fragmentShader = shader.fragmentShader
     .replace('#include <common>', `#include <common>${VM_FRAG_DECL}`)
-    .replace(at, `${at}${VM_FRAG_MAIN}`);
+    .replace(at, `${at}${VM_FRAG_MAIN}`)
+    .replace(lightsEnd, `${lightsEnd}${VM_LIGHTS_END}`);
 }
 
 /** Frees a procedural stand-in (its own geometry and materials). */
@@ -109,6 +131,8 @@ export class ViewModel {
     vmBounce: { value: 0 },
     vmSrc: { value: new THREE.Vector3(0, 0, -V.bounce.srcMinM * V.scale) },
     vmWrap: { value: V.bounce.wrap },
+    vmUnder: { value: V.ambientUnder },
+    vmLight: { value: V.light },
   };
 
   constructor() {

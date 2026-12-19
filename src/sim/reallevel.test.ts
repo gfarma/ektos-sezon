@@ -29,9 +29,12 @@ async function lvl(seed: number): Promise<SimLevel> {
 }
 
 live('real level (generator + CollisionWorld + NavGrid)', () => {
-  it('class Sim from sim.ts builds its own level from the round seed and runs', async () => {
+  it('class Sim from sim.ts builds its own level from the round seed and runs; its round clock waits for both players to load (DECISIONS 22: 25 s without an intent from p2 = still the arrival)', async () => {
     const { Sim } = await import('./sim');
     const sim = new Sim({ start: makeStart({ seed: 7, players: 2 }), host: memoryHost() });
+    for (let i = 0; i < 30 * 25; i++) sim.step(1 / 30);
+    expect(sim.phase).toBe('arrival'); // nobody loaded: the clock has not started
+    sim.markLoaded('p1'); sim.markLoaded('p2');
     for (let i = 0; i < 30 * 25; i++) sim.step(1 / 30);
     const fuses = sim.items.filter((i) => i.kind === 'fuse');
     log(`Sim(seed 7): ${sim.layout.w}x${sim.layout.h} cells, phase ${sim.phase}, fuses real ${fuses.filter((f) => f.real).length}/${fuses.length}, shot ${sim.objective.state.shot.kind} -> ${sim.objective.target.kind}:${sim.objective.target.id}`);
@@ -64,8 +67,10 @@ live('real level (generator + CollisionWorld + NavGrid)', () => {
     log('\n' + rows.join('\n'));
   }, 300_000);
 
-  it('(b) the hunter catches a standing bot in the open within 90 s (10 seeds, bot at a corridor patrol node)', async () => {
-    const N = 90;
+  // wave 4 (DECISIONS 17): an encounter has a beginning and a middle, and a still player in the open is not found every
+  // time any more: declared before measuring, at least 8 of 10 caught within 120 s of play (it was every one in 90 s)
+  it('(b) the hunter catches a standing bot in the open within 120 s (at least 8 of 10 seeds, bot at a corridor patrol node)', async () => {
+    const N = 120;
     const times: number[] = [];
     for (let seed = 1; seed <= 10; seed++) {
       const level = await lvl(seed);
@@ -81,7 +86,7 @@ live('real level (generator + CollisionWorld + NavGrid)', () => {
     }
     const fin = times.filter(Number.isFinite);
     log(`catch times on the real level (s): ${times.map((t) => t.toFixed(1)).join(', ')}; mean ${(fin.reduce((a, b) => a + b, 0) / Math.max(1, fin.length)).toFixed(1)} max ${Math.max(...times).toFixed(1)} (n=${times.length})`);
-    expect(times.every((t) => t <= N)).toBe(true);
+    expect(times.filter((t) => t <= N).length).toBeGreaterThanOrEqual(8);
   }, 300_000);
 
   it('(g) determinism on the real level: same seed + bots -> identical event log', async () => {

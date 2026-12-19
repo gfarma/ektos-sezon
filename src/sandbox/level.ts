@@ -5,7 +5,7 @@
 // Builds generateLevel + CollisionWorld + buildLevelView, a temporary flashlight with shadow, and a tiny fixed light
 // pool on the nearest working fixtures (stand-in for render/lights.ts). Walk mode collides like the player.
 // Playwright hooks on window.__LV (ready flag, setCamera, info, scare, scares, minY, walkBench, hideView, hideOpen,
-// renderCulledFrom, remoteLight, cullShadowLights).
+// renderCulledFrom, remoteLight, cullShadowLights, door(id, open, byCamera), power).
 // The level's ambient fill (view.ambient(), eye adaptation by the camera's room) is one AmbientLight set after every
 // update, as render/lights LightPool.setAmbient does in the game.
 import * as THREE from 'three';
@@ -111,6 +111,9 @@ async function load(s: number): Promise<void> {
   nav = NavGrid.fromLayout(layout, collision);
   if (view) { view.dispose(); }
   view = await buildLevelView(layout, { renderer, quality, onProgress: (f) => { hud.textContent = `loading ${(f * 100).toFixed(0)}%`; } });
+  // as the game client does: doors swing away from their opener (here: the camera, id 'cam'), open leaves are solid
+  view.setLocator((id) => (id === 'cam' ? { x: camera.position.x, y: 0, z: camera.position.z } : null));
+  view.bindCollision(collision);
   scene.add(view.root);
   applyAmbient();
   fixtures = view.fixtures();
@@ -241,7 +244,10 @@ const LV = {
   /** floors.json view.cull.shadowLights (tests plant the camera-only cull with false) */
   cullShadowLights(on: boolean): void { (FLOORS.view.cull as { shadowLights: boolean }).shadowLights = on; },
   scare(kind: string, id?: string): void { view.playScare(kind, id); },
-  door(id: string, open: boolean): void { view.setDoor({ id, open, locked: false, by: null }); },
+  /** open / close a door as the camera (it swings away from the camera), or as nobody (by null: its last way) */
+  door(id: string, open: boolean, byCamera = false): void { view.setDoor({ id, open, locked: false, by: byCamera ? 'cam' : null }); collision.setDoorOpen(id, open); },
+  /** the exit objective done: the panel lamp, the wave of fixtures toward the exit (LevelView.powerOn) */
+  power(): void { view.powerOn((id, mode) => { const f = fixtures.find((x) => x.id === id); if (f) f.mode = mode; }); },
   info(): Record<string, unknown> {
     const i = renderer.info;
     const gl = renderer.getContext();

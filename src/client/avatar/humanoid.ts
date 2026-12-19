@@ -145,7 +145,7 @@ export class HumanoidView {
 
   readonly root: THREE.Group;
   readonly body: AvatarBody;
-  /** the face meshes (CHR_survivor_face_normal / _wrong); layers follow setFaceMode() */
+  /** the head meshes (CHR_survivor_face_normal / _wrong: textured head + eyes); layers follow setFaceMode() */
   readonly faces: { normal: THREE.Object3D | null; wrong: THREE.Object3D | null };
   private outfitDef: OutfitDef;
   /** the outfit currently worn (setOutfit() changes it) */
@@ -200,7 +200,9 @@ export class HumanoidView {
       if (m.isMesh) this.baseMaterials.set(m, m.material);
     });
     this.faces = { normal, wrong };
-    for (const f of [normal, wrong] as (THREE.Object3D | null)[]) f?.traverse((o) => { o.castShadow = false; });
+    // each face mesh is a whole head (skull, face, ears, neck): it casts the head's shadow. Exactly one of the two is
+    // on any camera's layers (setFaceMode), and three draws a shadow caster only when the camera sees its layer.
+    for (const f of [normal, wrong] as (THREE.Object3D | null)[]) f?.traverse((o) => { o.castShadow = true; });
     this.applyOutfit();
     this.setFaceMode('player');
     const rig = this.body.rig;

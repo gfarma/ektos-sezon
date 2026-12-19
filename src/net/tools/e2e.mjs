@@ -1,5 +1,5 @@
 // Network end-to-end test for sandbox/net.html (headless Chromium, Playwright). Run from the repo root:
-//   node src/net/tools/e2e.mjs [probe|order|notfound|roomcode|local|peer|hang|reel|reellost|farewell|stall|reelsync|all]
+//   node src/net/tools/e2e.mjs [probe|order|notfound|roomcode|local|peer|hang|reel|reellost|farewell|stall|reelsync|hold|all]
 // Needs a dev server on 5197 with HMR off (a reload pushed by any file edit destroys a run):
 //   npx vite --config src/net/tools/vite.config.mjs --bypass-lock
 // Scenarios:
@@ -24,9 +24,15 @@
 //   reelsync RoundResult.reelStartAt: the moment each of 4 pages' session clock reaches it (page clock; one machine, so
 //            the pages share it). Spread across the 4 pages < REELSYNC_MAX_MS, local, local with 60 ms latency + 30 ms
 //            jitter, local with a player stalled 3 s at round start, and peer
+//   hold     DECISIONS 22 (wave 4): a round waits at time 0 until every page has loaded it: a page blocked 8 s at its
+//            roundStart (no step, host clock 0 until its first intent, every page's wait ends together), pages loading 3 s
+//            and 8 s (who each page waits for), the 30 s cap (net.json loadHoldMaxS) with a page still loading, and the
+//            judge's lobby2 case: a page blocked 35 s is dropped and TOLD so ('dropped'), never 'host_left'.
+//            NET_HOLD_ONLY=blocked_8s|loading_3s_8s|cap|dropped runs one case. Against an older sandbox (NET_BASE) the
+//            same cases give the 'before' numbers.
 // Every scenario has its own time budget: one that hangs is reported as FAIL and the run goes on with the next.
 // Prints one JSON result per scenario and ends with NET_E2E=OK or NET_E2E=FAIL (missing token = failure).
-/* global process, console, setTimeout, clearTimeout, window, URL, localStorage */
+/* global process, console, setTimeout, clearTimeout, window, URL, localStorage, performance */
 import { chromium } from '@playwright/test';
 import { writeFileSync } from 'node:fs';
 
@@ -477,6 +483,97 @@ async function reelsync(browser) {
   if (!process.env.NET_NO_PEER) await reelsyncCase(browser, key, 'peer', 'peer');
 }
 
+/** DECISIONS 22 (wave 4): the round waits at time 0 for every page to load it. 3 pages over ?net=local; `extra` makes
+ *  p3 (and maybe p2) slow: '&blockOnStartMs=8000&blockId=p3' (its main thread busy, as a level build) or
+ *  '&loadMs=p2:3000,p3:8000' (not blocking: it keeps answering pings). The test runner samples the host's clock and
+ *  steps every 200 ms meanwhile. Works against an older sandbox too (no roundHold / loadMs there: those fields are null),
+ *  which is how the 'before' numbers are taken. */
+async function holdCase(browser, key, name, extra, waitMs) {
+  const context = await newContext(browser);
+  const r = await room(context, 'local', 3, '', extra);
+  const pages = [r.host, ...r.clients.map((c) => c.page)];
+  for (const c of r.clients) await c.page.evaluate(() => window.__netbox.ready(true));
+  await r.host.evaluate(() => window.__netbox.ready(true));
+  await sleep(300);
+  await r.host.evaluate(() => window.__netbox.start());
+  const samples = []; // host [page clock, steps, serverTime]
+  const until = Date.now() + waitMs;
+  while (Date.now() < until) {
+    const h = await r.host.evaluate(() => { const s = window.__netbox.session; return [performance.timeOrigin + performance.now(), s.netStats().host.steps, s.serverTime()]; });
+    samples.push(h);
+    await sleep(200);
+  }
+  const all = await Promise.all(pages.map(async (p) => {
+    const x = await stats(p);
+    // an older sandbox (the 'before' run) has no firstIntentAt / roundStartAt: its first walking sample and its roundStart event
+    const old = await p.evaluate(() => ({ own0: window.__netbox.own[0]?.[0] ?? 0, rs: window.__netbox.events.filter((e) => e.e === 'roundStart').pop()?.at ?? 0 }));
+    return { ...x, firstIntentAt: x.firstIntentAt ?? (old.own0 >= old.rs ? old.own0 : 0), roundStartAt: x.roundStartAt ?? old.rs, serverTime: x.serverTime ?? await p.evaluate(() => window.__netbox.session.serverTime()), at: x.at ?? Date.now() };
+  }));
+  const hostAt = (t) => { let best = null; for (const s of samples) if (s[0] <= t && (!best || s[0] > best[0])) best = s; return best; };
+  const per = all.map((x) => {
+    const rel = x.holdLog ? x.holdLog.filter((h) => h[1] === null && h[0] >= x.roundStartAt).pop() ?? null : null;
+    return {
+      id: x.localId, firstIntentMs: x.firstIntentAt ? Math.round(x.firstIntentAt - all[0].roundStartAt) : null,
+      released: rel ? { ms: Math.round(rel[0] - all[0].roundStartAt), serverTime: Math.round(rel[2] * 1000) / 1000 } : null,
+      holdLog: x.holdLog ? x.holdLog.filter((h) => h[0] >= x.roundStartAt - 50).map(([t, w, st]) => `${Math.round(t - all[0].roundStartAt)}ms:${w ? w.join('+') : 'run'}@${st.toFixed(3)}`) : null,
+      closed: x.closed ? { reason: x.closed.reason, code: x.closedCode, ms: Math.round(x.closed.at - all[0].roundStartAt) } : null,
+      gone: x.net?.gone ?? null, serverTime: x.serverTime, at: x.at, stallMaxMs: x.stalls.reduce((m, y) => Math.max(m, y[1]), 0),
+    };
+  });
+  const last = per.reduce((m, x) => (x.firstIntentMs !== null && x.firstIntentMs > m ? x.firstIntentMs : m), 0);
+  const atLast = hostAt(all[0].roundStartAt + last - 150); // the host just before the last page's first intent
+  const hs = all[0].net?.host ?? {};
+  const players = all[0].lobby ? all[0].lobby.players.map((p) => `${p.id}:${p.connected ? 'on' : 'GONE'}`) : null;
+  const res = {
+    lastFirstIntentMs: last, hostBeforeLastLoad: atLast ? { steps: atLast[1], serverTime: Math.round(atLast[2] * 1000) / 1000 } : null,
+    hostEnd: { steps: hs.steps, holdMsLast: hs.holdMsLast ?? null, holdCapped: hs.holdCapped ?? null, heldInputs: hs.heldInputs ?? null, dropped: hs.dropped ?? null, lastDrop: hs.lastDrop ?? null },
+    simLoaded: all[0].simLoaded, simClockStarts: all[0].simClockStarts ?? null, hostPlayers: players, pages: per,
+  };
+  results[key][name] = res;
+  await context.close();
+  return res;
+}
+
+/** SimLike.markLoaded order as the host's FakeSim saw it: p1 and p2 (loading at once) in either order, then p3 */
+const loadedP3Last = (l) => Array.isArray(l) && l.length === 3 && l[2] === 'p3' && [...l].sort().join() === 'p1,p2,p3';
+
+async function hold(browser) {
+  const key = 'hold';
+  results[key] = {};
+  const only = process.env.NET_HOLD_ONLY ?? '';
+  const want = (n) => !only || n.includes(only);
+  // A: p3's page builds its round for 8 s in one piece (blocked); host and p2 load at once
+  if (want('blocked_8s')) {
+    const a = await holdCase(browser, key, 'blocked_8s', '&blockOnStartMs=8000&blockId=p3', 13000);
+    check(key, 'blocked_8s: p3 really was blocked ~8 s (its first intent 8-10 s after the roundStart)', a.lastFirstIntentMs >= 7900 && a.lastFirstIntentMs < 10000, a.lastFirstIntentMs);
+    check(key, 'blocked_8s: the host made no Sim step and its clock stood at 0 until p3 had loaded', !!a.hostBeforeLastLoad && a.hostBeforeLastLoad.steps === 0 && a.hostBeforeLastLoad.serverTime === 0, a.hostBeforeLastLoad);
+    check(key, "blocked_8s: every page's wait ended within 300 ms of p3's first intent, its clock then < 0.1 s", a.pages.every((x) => x.released && Math.abs(x.released.ms - a.lastFirstIntentMs) <= 300 && x.released.serverTime < 0.1), a.pages.map((x) => ({ id: x.id, released: x.released })));
+    check(key, 'blocked_8s: the clocks agree afterwards (each page within 50 ms of the host)', a.pages.every((x) => Math.abs((x.serverTime - (x.at - a.pages[0].at) / 1000) - a.pages[0].serverTime) < 0.05), a.pages.map((x) => x.serverTime));
+    check(key, 'blocked_8s: nobody closed; the Sim learnt every load once, p3 last (host and p2 race for first)', a.pages.every((x) => !x.closed) && loadedP3Last(a.simLoaded), { closed: a.pages.map((x) => x.closed), simLoaded: a.simLoaded });
+  }
+  // A2: the same without blocking (p2 after 3 s, p3 after 8 s): the pages say who they wait for
+  if (want('loading_3s_8s')) {
+    const b = await holdCase(browser, key, 'loading_3s_8s', '&loadMs=p2:3000,p3:8000', 11000);
+    check(key, 'loading_3s_8s: no step and a host clock of 0 until the last page loaded', !!b.hostBeforeLastLoad && b.hostBeforeLastLoad.steps === 0 && b.hostBeforeLastLoad.serverTime === 0, b.hostBeforeLastLoad);
+    check(key, 'loading_3s_8s: each page waited for p1+p2+p3, then p2+p3, then p3, then ran (Session.roundHold)', b.pages.every((x) => (x.holdLog ?? []).map((h) => h.split(':')[1].split('@')[0]).join(' ').endsWith('p2+p3 p3 run')), b.pages.map((x) => x.holdLog));
+    check(key, 'loading_3s_8s: host held the round 7.8-8.6 s', b.hostEnd.holdMsLast >= 7800 && b.hostEnd.holdMsLast <= 8600, b.hostEnd.holdMsLast);
+  }
+  // B: p3 never finishes loading inside net.json loadHoldMaxS (30 s); it keeps answering pings
+  if (want('cap')) {
+    const c = await holdCase(browser, key, 'cap', '&loadMs=p3:36000', 38000);
+    const first = c.pages[0].released;
+    check(key, 'cap: the round starts without p3 at loadHoldMaxS (30 s; 29.8-30.6 s after the roundStart), counted, the Sim told once (startClock, p1+p2 loaded)', !!first && first.ms >= 29800 && first.ms <= 30600 && c.hostEnd.holdCapped === 1 && JSON.stringify((c.simClockStarts ?? []).map((l) => [...l].sort())) === '[["p1","p2"]]', { released: first, holdCapped: c.hostEnd.holdCapped, simClockStarts: c.simClockStarts });
+    check(key, 'cap: p3 (pinging, still loading) is not dropped; it is told to the Sim when it loads at 36 s', (c.hostPlayers ?? []).every((p) => p.endsWith(':on')) && loadedP3Last(c.simLoaded), { players: c.hostPlayers, simLoaded: c.simLoaded });
+  }
+  // C: the judge's lobby2 case: p3's page is busy 35 s at round start (longer than loadSilenceS = 30 s)
+  if (want('dropped')) {
+    const d = await holdCase(browser, key, 'dropped_35s', '&blockOnStartMs=35000&blockId=p3', 38000);
+    const p3 = d.pages[2];
+    check(key, "dropped_35s: the silent page is told it was dropped ('kicked'/'dropped', NetStats.gone.cause 'dropped'), not 'host_left'", !!p3.closed && p3.closed.reason === 'kicked' && p3.closed.code === 'dropped' && p3.gone?.cause === 'dropped', { closed: p3.closed, gone: p3.gone });
+    check(key, 'dropped_35s: host and p2 stay; the host counted the drop with its silence (30-31 s)', !d.pages[0].closed && !d.pages[1].closed && d.hostEnd.dropped === 1 && d.hostEnd.lastDrop?.silenceMs >= 30000 && d.hostEnd.lastDrop?.silenceMs < 31000, { host: d.pages[0].closed, p2: d.pages[1].closed, lastDrop: d.hostEnd.lastDrop });
+  }
+}
+
 async function probe(browser) {
   results.probe = {};
   const context = await newContext(browser);
@@ -505,7 +602,7 @@ async function order(browser) {
 // The global watchdog is only a last resort (e.g. the browser itself stops answering).
 // NET_BUDGET_SCALE shrinks or stretches every budget (e.g. 0.01 to see an overrun reported and the run go on).
 const BUDGET_SCALE = Number(process.env.NET_BUDGET_SCALE ?? 1);
-const BUDGET_S = Object.fromEntries(Object.entries({ probe: 60, order: 60, notfound: 60, roomcode: 90, local: 150, peer: 180, hang: 120, reel: 240, reellost: 240, farewell: 90, stall: 240, reelsync: 240 }).map(([k, v]) => [k, v * BUDGET_SCALE]));
+const BUDGET_S = Object.fromEntries(Object.entries({ probe: 60, order: 60, notfound: 60, roomcode: 90, local: 150, peer: 180, hang: 120, reel: 240, reellost: 240, farewell: 90, stall: 240, reelsync: 240, hold: 300 }).map(([k, v]) => [k, v * BUDGET_SCALE]));
 const WATCHDOG_S = Number(process.env.NET_WATCHDOG_S ?? 900);
 let current = 'start';
 setTimeout(() => {
@@ -524,6 +621,7 @@ const steps = [
   ['farewell', () => farewell(browser)],
   ['stall', () => stall(browser)],
   ['reelsync', () => reelsync(browser)],
+  ['hold', () => hold(browser)],
 ];
 results.scenarioSeconds = {};
 for (const [name, run] of steps) {

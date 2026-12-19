@@ -11,7 +11,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 describe('LocalTransport (BroadcastChannel, real timers)', () => {
   it('host + 3 clients under 15 ms latency, 20 ms jitter, 10 % unrel loss: rel stays lossless and ordered', async () => {
     const cond: LinkConditions = { latencyMs: 15, jitterMs: 20, loss: 0.1, seed: 7 };
-    const host = await createHostSession(prof('H'), { transport: new LocalTransport(cond), simFactory: fakeSimFactory({ eventEveryS: 0.1 }), simHost: memoryAIHost(), ticker: 'interval' });
+    const host = await createHostSession(prof('H'), { transport: new LocalTransport(cond), simFactory: fakeSimFactory({ eventEveryS: 0.1 }), simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
     const id = host.netStats().roomId!;
     const clients: Session[] = [];
     for (let i = 0; i < 3; i++) clients.push(await joinSession(id, prof(`C${i}`), { transport: new LocalTransport({ ...cond, seed: 100 + i }) }));
@@ -46,7 +46,7 @@ describe('LocalTransport (BroadcastChannel, real timers)', () => {
   });
 
   it("a host over LocalTransport shares a join link that keeps net=local (else the other tab would try PeerJS)", async () => {
-    const host = await createHostSession(prof('H'), { transport: new LocalTransport(), simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval' });
+    const host = await createHostSession(prof('H'), { transport: new LocalTransport(), simFactory: fakeSimFactory(), simHost: memoryAIHost(), ticker: 'interval', loadHoldMaxS: 0 });
     const link = host.joinLink()!;
     console.log(`[local] joinLink ${link}`);
     expect(link).toContain('net=local');
