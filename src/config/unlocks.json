@@ -33,25 +33,25 @@
       "id": "rooms",
       "nameKey": "lobby.floor.rooms",
       "descKey": "lobby.floor.rooms.desc",
-      "cost": 1000
+      "cost": 400
     },
     {
       "id": "basement",
       "nameKey": "lobby.floor.basement",
       "descKey": "lobby.floor.basement.desc",
-      "cost": 2000
+      "cost": 800
     },
     {
       "id": "pool",
       "nameKey": "lobby.floor.pool",
       "descKey": "lobby.floor.pool.desc",
-      "cost": 3000
+      "cost": 1200
     },
     {
       "id": "penthouse",
       "nameKey": "lobby.floor.penthouse",
       "descKey": "lobby.floor.penthouse.desc",
-      "cost": 4500
+      "cost": 1700
     },
     {
       "id": "finale",

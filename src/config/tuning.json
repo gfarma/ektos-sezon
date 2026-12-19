@@ -46,7 +46,7 @@
     "pitchLimitDeg": 85
   },
   "equipment": {
-    "flashBatterySeconds": 160,
+    "flashBatterySeconds": 240,
     "flashFlickerBelow": 0.15,
     "batteryPickup": 0.6,
     "camBatterySeconds": 120,

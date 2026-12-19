@@ -9,7 +9,8 @@
   "moveBudgetStartS": 0.25,
   "noiseToHunter": {
     "audibleOnly": true,
-    "alwaysWithinM": 2
+    "alwaysWithinM": 4,
+    "hunterHearingMult": 1.4
   },
   "abilities": {
     "grab": {
