@@ -595,3 +595,63 @@ describe('a door shut in its face holds it (encounter.doorBlockedS)', () => {
     expect(planted.held!).toBeLessThan(E.doorBlockedS[0] - 0.1);
   });
 });
+
+describe('the breather is earned (encounter.breatherS), the waking body forgets what it heard in its old place', () => {
+  it('a hunt that only ever HEARD its target ends in a search with no breather; contrast (it saw them during this hunt): the breather', () => {
+    const run = (seen: boolean) => {
+      const s = scenario({ seed: 5, players: 1, guardAt: CORRIDOR_E, guardYaw: Math.PI / 2, flags: { directorDisabled: true } });
+      s.setDoor(s.doors.find((d) => d.def.label === '104')!, false, null);
+      placePlayer(s, 'p1', { x: 13.75, y: 0, z: 8.6 }, 0); // behind the closed door of 104 all along
+      skipArrival(s);
+      s.step(dt); s.step(dt);
+      const m = s.monsters[0] as HunterBrain;
+      const priv = m as unknown as {
+        t: number; warned: Record<string, number>; engagedAt: Record<string, number>; lastSeen: Record<string, number>;
+        lastKnown: Record<string, { pos: Vec3; t: number }>; calm: Record<string, unknown>; sights: Record<string, { visible: boolean }>;
+        notice: { set(p: string, v: number): void }; enterStalk(w: unknown, p: string): void;
+      };
+      // it lost them a while ago and now hears them run: the second encounter (the short hold, then the chase)
+      priv.warned.p1 = priv.t - 17; priv.engagedAt.p1 = priv.t - 15; priv.lastSeen.p1 = priv.t - 17;
+      priv.lastKnown.p1 = { pos: { x: 18, y: 0, z: 6.25 }, t: priv.t };
+      priv.notice.set('p1', 0.6);
+      priv.enterStalk((s as unknown as { aiWorld: unknown }).aiWorld, 'p1');
+      if (seen) priv.lastSeen.p1 = priv.t;
+      let chased = false, saw = false, endedAs: string | null = null, calm = false;
+      for (let i = 0; i < 12 / dt && endedAs === null; i++) {
+        s.step(dt);
+        if (priv.sights.p1?.visible) saw = true;
+        if (m.ai === 'chase') chased = true;
+        else if (chased) { endedAs = m.ai; calm = !!priv.calm.p1; }
+      }
+      return { chased, saw, endedAs, calm };
+    };
+    const heard = run(false), seen = run(true);
+    log(`chase lost, only heard: ${JSON.stringify(heard)}; seen during the hunt: ${JSON.stringify(seen)}`);
+    for (const r of [heard, seen]) { expect(r.chased).toBe(true); expect(r.saw).toBe(false); expect(r.endedAs).toBe('search'); }
+    expect(seen.calm).toBe(true);
+    expect(heard.calm).toBe(false);
+  });
+
+  it('a step heard on the waking tick from the old place does not draw the moved body back; contrast (it stays where it slept): it goes to look', () => {
+    const run = (moves: boolean) => {
+      const s = scenario({ seed: 5, players: 1, guardAt: { x: 10.75, y: 0, z: 6.25 }, guardYaw: -Math.PI / 2, flags: { directorDisabled: true } });
+      s.setDoor(s.doors.find((d) => d.def.label === '104')!, false, null);
+      placePlayer(s, 'p1', { x: 13.75, y: 0, z: 8.6 }, 0);
+      const m = s.monsters[0] as HunterBrain;
+      if (moves) m.enc = { ...m.enc, wakeMinM: 8 };
+      skipArrival(s);
+      const before = { ...m.pos };
+      for (let i = 0; i < 10 && m.ai === 'dormant'; i++) {
+        s.noise('step_run', { x: 13.75, y: 0, z: 8.6 }, 'p1');
+        s.step(dt);
+      }
+      return { moved: dist2(before, m.pos), ai: m.ai, heard: (m as unknown as { heardLog: unknown[] }).heardLog.length };
+    };
+    const moved = run(true), stayed = run(false);
+    log(`waking with a step in earshot: moved ${JSON.stringify(moved)}; stayed ${JSON.stringify(stayed)}`);
+    expect(moved.moved).toBeGreaterThan(4);
+    expect(moved.ai).toBe('patrol');
+    expect(stayed.moved).toBeLessThan(0.5);
+    expect(stayed.ai).toBe('investigate');
+  });
+});

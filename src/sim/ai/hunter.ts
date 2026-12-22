@@ -184,7 +184,11 @@ export class HunterBrain implements MonsterBrain {
       this.updateHead(dt);
       return;
     }
-    if (this.ai === 'dormant') { this.wakeApart(w); this.enterPatrol(w); }
+    if (this.ai === 'dormant') {
+      // moved: this tick's noises were measured from the place it left, they must not draw it back there
+      if (this.wakeApart(w)) heard = [];
+      this.enterPatrol(w);
+    }
 
     const survivors = w.survivors();
     if (this.staged) { this.doStaged(w, dt, survivors); this.updateHead(dt); this.pose = 'still'; return; }
@@ -271,6 +275,7 @@ export class HunterBrain implements MonsterBrain {
     delete this.onScreenT[pid];
     delete this.engagedAt[pid];
     delete this.calm[pid];
+    delete this.huntFrom[pid];
     for (const k of Object.keys(this.sawEnter)) if (this.sawEnter[k] === pid) delete this.sawEnter[k];
   }
 
@@ -460,6 +465,7 @@ export class HunterBrain implements MonsterBrain {
     const E = this.enc;
     const last = this.engagedAt[pid];
     delete this.calm[pid];
+    this.huntFrom[pid] = this.t;
     const again = last !== undefined && this.t - last <= E.rewarnAfterS && this.warned[pid] !== undefined;
     this.setState('stalk');
     this.targetId = pid;
@@ -489,26 +495,32 @@ export class HunterBrain implements MonsterBrain {
    * The monster wakes (the arrival is over): a survivor who wandered next to the sleeping body during the arrival must
    * not be hunted in the first second. Nearer than wakeMinM: it turns up somewhere else out of every sight; standing in
    * somebody's sight it cannot vanish, so it stays and does not notice them for wakeCalmS unless they touch it.
+   * Returns whether it moved.
    */
-  protected wakeApart(w: AIWorld): void {
+  protected wakeApart(w: AIWorld): boolean {
     const E = this.enc;
     const near = w.survivors().filter((s) => s.life === 'alive' && dist2(this.pos, s.pos) < E.wakeMinM);
-    if (!near.length || w.relentless) return;
+    if (!near.length || w.relentless) return false;
     if (!inAnySight(bodyPoints(this.pos, this.cfg.height), w.survivors(), w.collision, Infinity)) {
       const far = (q: Vec3): boolean => w.survivors().every((s) => s.life !== 'alive' || dist2(q, s.pos) >= E.wakeMinM);
       for (let k = 0; k < E.wakeTries; k++) {
         const p = w.nav.randomPoint(this.rng, far);
         if (!far(p) || inAnySight(bodyPoints(p, this.cfg.height), w.survivors(), w.collision, Infinity)) continue;
         this.pos = withY(p, 0);
-        return;
+        return true;
       }
     }
     for (const s of near) this.calm[s.id] = { until: this.t + E.wakeCalmS, nearM: E.wakeCalmNearM };
+    return false;
   }
 
-  /** The chase lost them: search, and a breather (they earned it; without one it found them again within seconds). */
+  /** When the current hunt of a survivor began (enterStalk): a breather needs a hunt that saw them. */
+  protected huntFrom: Record<PlayerId, number> = {};
+
+  /** The chase lost them: search. A breather too if this hunt ever saw them (they escaped it; without one it found them
+   *  again within seconds); one that only heard them gives none, or a noisy survivor out of sight would stay immune. */
   protected loseChase(w: AIWorld, pid: PlayerId, center: Vec3): void {
-    this.calm[pid] = { until: this.t + this.enc.breatherS, nearM: this.enc.breatherNearM };
+    if ((this.lastSeen[pid] ?? -Infinity) >= (this.huntFrom[pid] ?? -Infinity)) this.calm[pid] = { until: this.t + this.enc.breatherS, nearM: this.enc.breatherNearM };
     this.notice.set(pid, 0);
     this.enterSearch(w, center);
   }

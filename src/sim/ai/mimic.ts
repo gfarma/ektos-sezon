@@ -138,6 +138,8 @@ export class MimicBrain extends HunterBrain {
       const s = w.survivors().find((q) => q.id === pid);
       if (s) this.lastKnown[pid] = { pos: { ...s.pos }, t: this.t };
       this.enterStalk(w, pid, { charge: why === 'face' });
+      // the lens on its face is as good as seeing them: the charge lasts loseTrackS even toward a dark, crouched filmer
+      if (why === 'face') this.lastSeen[pid] = this.t;
     }
   }
 
