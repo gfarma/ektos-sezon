@@ -11,10 +11,12 @@ import * as THREE from 'three';
 import { TUNING } from '../core/config';
 import { Rng } from '../core/rng';
 import type { Vec3 } from '../sim/types';
+import { installBeamShader } from './beamshader';
 import { FlickerLatch } from './flicker';
 import RCFG from './render.json';
 
 const FL = RCFG.flashlight;
+installBeamShader();
 const FLOOR_Y = RCFG.atmosphere.floorY;
 const FLOOR_MARGIN = RCFG.atmosphere.floorMargin;
 

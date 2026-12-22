@@ -103,10 +103,15 @@ for (const floor of ESC_FLOORS) {
     await sleep(300);
     const cam0 = await es(page, 'ES.state().eye');
     await es(page, `ES.action({ a: 'use', id: '${ex.exit.id}' })`);
-    const escaped = await page.waitForFunction(() => (window as unknown as { __ES: { state(): { stats: { escapes: number } } } }).__ES.state()?.stats.escapes > 0, null, { timeout: 5000, polling: 50 }).then(() => true, () => false);
-    expect(escaped, 'the use of the open exit escaped the player').toBe(true);
+    // the camera is read in the page at the moment the escape shows: a round trip later (slow machine) it is on its way out
+    const start = await page.waitForFunction(() => {
+      const w = window as unknown as { __ES: { state(): { stats: { escapes: number } } | null }; __app: { game: { camera: { position: { x: number; z: number } } } } };
+      if (!((w.__ES.state()?.stats.escapes ?? 0) > 0)) return null;
+      const c = w.__app.game.camera.position;
+      return { x: c.x, z: c.z };
+    }, null, { timeout: 5000, polling: 'raf' }).then((h) => h.jsonValue(), () => null);
+    if (!start) throw new Error('the use of the open exit did not escape the player');
     const camAt = async () => es(page, `(() => { const c = window.__app.game.camera; const d = c.getWorldDirection(new c.position.constructor()); return { x: c.position.x, y: c.position.y, z: c.position.z, dx: d.x, dy: d.y, dz: d.z }; })()`);
-    const start = await camAt();
     await sleep(clientEscape.seconds * 1000 * 0.5);
     await page.screenshot({ path: info.outputPath(`${floor}-escape-mid.png`) });
     await sleep(clientEscape.seconds * 1000 * 0.6);

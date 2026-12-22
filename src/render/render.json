@@ -202,6 +202,8 @@
     "spillAngleDeg": 38,
     "spillPenumbra": 0.35,
     "offset": [0.2, -0.22, -0.1],
+    "_nearCapM": "Nearer than about this (m) the beam stops getting brighter (beamshader.ts): a lamp is not a point, and a wall at arm's length must not burn white.",
+    "nearCapM": 1.2,
     "shadowNear": 0.08,
     "shadowBias": -0.00025,
     "shadowNormalBias": 0.035,
