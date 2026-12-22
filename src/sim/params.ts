@@ -37,6 +37,7 @@ export interface EncounterConfig {
   litHoldsStill: boolean; stalkLoseS: number; hushLeadS: number; hushS: number; lungeMinChaseS: number; windupS: number;
   loseTrackS: number; chaseSpeedMult: number; catchWarnS: number; seenS: number; seenWindowS: number; ignoredWarnS: number;
   screenVFovDeg: number; screenAspect: number; catchFrontDeg: number; doorFreshS: number; doorBlockedS: Range;
+  wakeMinM: number; wakeTries: number; wakeCalmS: number; wakeCalmNearM: number; breatherS: number; breatherNearM: number;
   sightCapM?: number; lens?: LensConfig;
 }
 const ENCOUNTER_BASE = (() => { const { _doc: _d, byMonster: _b, coop: _c, ...rest } = directorJson.encounter; void _d; void _b; void _c; return rest as unknown as EncounterConfig; })();

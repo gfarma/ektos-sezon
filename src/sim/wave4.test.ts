@@ -381,6 +381,7 @@ describe('the Lady at the Pool reacts to the lens (encounter.byMonster.pool_lady
       const lady = new HunterBrain({ id: 'm1', kind: 'pool_lady', pos: { ...CORRIDOR_E }, yaw, rng: s.director.rng.fork('lady') });
       s.monsters.splice(0, 1, lady);
       lady.start(s['aiWorld' as keyof SimCore] as never);
+      lady.enc.wakeMinM = 0; // placed on purpose: she wakes here
       if (o.plant === 'noLens') lady.enc = { ...lady.enc, lens: undefined };
       if (o.plant === 'noCap') lady.enc = { ...lady.enc, sightCapM: undefined };
       const at = { x: o.fromX, y: 0, z: 6.25 };

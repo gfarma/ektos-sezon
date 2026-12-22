@@ -33,7 +33,7 @@ function mk(o: { seed?: number; players?: number; monster?: MonsterKind; floor?:
 
 describe('M4 replay recorder (inside the Sim)', () => {
   it(`a full ${TUNING.round.durationSeconds} s 4-player round: frames at ${REEL.hz} Hz for the whole round; the reel of 5 clips (max length) is under 400 KB; windows padded and merged; the prelude puts every door back in its state at the window start`, () => {
-    const s = mk({ seed: 11, players: 4, flags: { noCatch: true } });
+    const s = mk({ seed: 13, players: 4, flags: { noCatch: true } });
     const bots: Record<PlayerId, Bot> = {};
     for (let i = 1; i <= 4; i++) bots[`p${i}`] = new RandomBot(new Rng(1100 + i));
     // door states at every whole second, as they were just BEFORE that second (the prelude is "everything before")

@@ -1,5 +1,5 @@
 {
-  "_doc": "PBR materials. Read by src/render/materials.ts (getMaterial), tools/fetch_textures.mjs (downloads + encodes) and tools/rules/materials-files.mjs. Kit and props are UV-mapped in METRES (1 UV unit = 1 m), so 'tiling' is the real-world size in metres of one texture repeat (number = square, [u, v] = width, height); DECAL materials (portrait_canvas, paper_poster, paper_note, crt_screen, exit_sign_emissive: UV 0..1 per face, blender/common.py DECAL_MATS) use tiling 1 = one repeat per face. SEAMS: kit pieces have piece-local UVs, so a material used on zone floors/walls/ceilings, trim or the pool basin must have kit.cell / tiling = an integer (walls: along the wall only); the rule checks it (a grid texture whose grout merely lines up is not enough: the boundary falls mid-tile; crop it to whole tiles instead). 'maps' are paths under public/<root>, any subset of color/normal/orm (e.g. water: normal only); the 512 px variant adds <lowSuffix> before the extension (used when quality.textureSize is 512). Several materials may share one texture folder (same source); each keeps its own tiling/tint. 'color' = fallback albedo when maps are null or missing (mean of colour map x tint, checked by the rule), and the albedo itself when there is no colour map. 'tint' multiplies the albedo map (ageing/dirt). With maps present 'roughness'/'metalness' MULTIPLY the ORM texture (three.js convention: AO in R, roughness in G, metalness in B). 'process' = operations applied by the fetch tool before encoding (crop = [u0, v0, u1, v1] window of the source, only along its own tile/period lines; modulate, contrast, duotone = recolour by luminance onto dark/mid/light, stripes, stains incl. stains.roughness = damp patches smoother); source.site 'generated' = a procedural map made by the tool (id 'ripples': process.ripples). 'scroll' = [u, v] metres per second, applied by updateMaterials(timeS). 'macro' = [periodM, albedoAmount, roughnessAmount(, patch)]: world-space low-frequency variation that hides texture repetition on large surfaces (with 'patch' = a 0..1 noise threshold it instead makes non-repeating patches, darker by albedoAmount and smoother by roughnessAmount, e.g. damp concrete); root 'macro.minTextureSize' = the smallest preset textureSize that compiles it (Low skips it). Licences: docs/licenses/textures.md and CREDITS.txt in each folder.",
+  "_doc": "PBR materials. Read by src/render/materials.ts (getMaterial), tools/fetch_textures.mjs (downloads + encodes) and tools/rules/materials-files.mjs. Kit and props are UV-mapped in METRES (1 UV unit = 1 m), so 'tiling' is the real-world size in metres of one texture repeat (number = square, [u, v] = width, height); DECAL materials (portrait_canvas, paper_poster, paper_note, crt_screen, exit_sign_emissive: UV 0..1 per face, blender/common.py DECAL_MATS) use tiling 1 = one repeat per face. SEAMS: kit pieces have piece-local UVs, so a material used on zone floors/walls/ceilings, trim or the pool basin must have kit.cell / tiling = an integer (walls: along the wall only); the rule checks it (a grid texture whose grout merely lines up is not enough: the boundary falls mid-tile; crop it to whole tiles instead). 'maps' are paths under public/<root>, any subset of color/normal/orm (e.g. water: normal only); the 512 px variant adds <lowSuffix> before the extension (used when quality.textureSize is 512). Several materials may share one texture folder (same source); each keeps its own tiling/tint. 'color' = fallback albedo when maps are null or missing (mean of colour map x tint, checked by the rule), and the albedo itself when there is no colour map. 'tint' multiplies the albedo map (ageing/dirt). With maps present 'roughness'/'metalness' MULTIPLY the ORM texture (three.js convention: AO in R, roughness in G, metalness in B). 'process' = operations applied by the fetch tool before encoding (crop = [u0, v0, u1, v1] window of the source, only along its own tile/period lines; modulate, contrast, duotone = recolour by luminance onto dark/mid/light, stripes, stains incl. stains.roughness = damp patches smoother); source.site 'generated' = a procedural map made by the tool (id 'ripples': process.ripples). 'scroll' = [u, v] metres per second, applied by updateMaterials(timeS). 'macro' = [periodM, albedoAmount, roughnessAmount(, patch)]: world-space low-frequency variation that hides texture repetition on large surfaces (with 'patch' = a 0..1 noise threshold it instead makes non-repeating patches, darker by albedoAmount and smoother by roughnessAmount, e.g. damp concrete); root 'macro.minTextureSize' = the smallest preset textureSize that compiles it (Low skips it). Licences: docs/licenses/textures.md and CREDITS.txt in each folder. 'roughMin' = a floor for the final roughness (0..1): worn floors do not mirror the flashlight as a small white spot that reads as a pickup.",
   "root": "assets/textures/",
   "lowSuffix": "_512",
   "macro": {
@@ -84,7 +84,8 @@
         5.0,
         0.2,
         0.3
-      ]
+      ],
+      "roughMin": 0.62
     },
     "marble_top": {
       "source": {
@@ -194,7 +195,8 @@
         4.0,
         0.25,
         0.3
-      ]
+      ],
+      "roughMin": 0.72
     },
     "wallpaper_stained": {
       "source": {
@@ -1032,7 +1034,8 @@
         3.0,
         0.15,
         0.3
-      ]
+      ],
+      "roughMin": 0.6
     },
     "sauna_wood": {
       "source": {
@@ -1222,7 +1225,8 @@
         5.0,
         0.15,
         0.4
-      ]
+      ],
+      "roughMin": 0.6
     },
     "wallpaper_lux": {
       "source": {

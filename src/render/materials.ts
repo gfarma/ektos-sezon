@@ -33,7 +33,7 @@ export interface MaterialDef {
   color: string;
   /** albedo multiplier applied when the colour map is bound */
   tint?: string;
-  roughness: number;
+  roughness: number; roughMin?: number;
   metalness: number;
   normalScale: number;
   emissive?: string;
@@ -78,7 +78,7 @@ interface Entry {
 }
 /** Per-material shader-patch state, captured by the material's onBeforeCompile closure (survives the level view's
  * practice of copying onBeforeCompile/customProgramCacheKey onto clones). */
-interface PatchState { macro: THREE.Vector4; directAO: boolean }
+interface PatchState { macro: THREE.Vector4; roughMin: { value: number }; directAO: boolean }
 
 let ktx2: KTX2Loader | null = null;
 let maxAnisotropy = 1;
@@ -208,6 +208,9 @@ const MACRO_FRAG_ALBEDO = `
 		}
 	}
 #endif`;
+// materials.json roughMin: worn floors never mirror the flashlight as a small white spot that looks like a pickup
+const ROUGH_MIN_FRAG = `
+	roughnessFactor = max( roughnessFactor, esRoughMin );`;
 const MACRO_FRAG_ROUGH = `
 #ifdef ES_MACRO
 	roughnessFactor = clamp( roughnessFactor * esMacroR, 0.0, 1.0 );
@@ -226,13 +229,14 @@ const AO_FRAG = `
 
 function patchShader(shader: THREE.WebGLProgramParametersWithUniforms, s: PatchState): void {
   shader.uniforms.esMacro = { value: s.macro };
+  shader.uniforms.esRoughMin = s.roughMin;
   shader.vertexShader = shader.vertexShader
     .replace('#include <common>', `#include <common>${MACRO_VERT_DECL}`)
     .replace('#include <worldpos_vertex>', `#include <worldpos_vertex>${MACRO_VERT_MAIN}`);
   let frag = shader.fragmentShader
-    .replace('#include <common>', `#include <common>${MACRO_FRAG_DECL}`)
+    .replace('#include <common>', `#include <common>\nuniform float esRoughMin;${MACRO_FRAG_DECL}`)
     .replace('#include <map_fragment>', `#include <map_fragment>${MACRO_FRAG_ALBEDO}`)
-    .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>${MACRO_FRAG_ROUGH}`);
+    .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>${MACRO_FRAG_ROUGH}${ROUGH_MIN_FRAG}`);
   if (s.directAO) frag = frag.replace('#include <aomap_fragment>', `#include <aomap_fragment>${AO_FRAG}`);
   shader.fragmentShader = frag;
 }
@@ -241,7 +245,7 @@ function patchShader(shader: THREE.WebGLProgramParametersWithUniforms, s: PatchS
 function patchState(mat: THREE.MeshStandardMaterial): PatchState {
   let s = patchStates.get(mat);
   if (!s) {
-    const st: PatchState = { macro: new THREE.Vector4(), directAO: false };
+    const st: PatchState = { macro: new THREE.Vector4(), roughMin: { value: 0 }, directAO: false };
     s = st;
     patchStates.set(mat, st);
     mat.onBeforeCompile = (shader) => patchShader(shader, st);
@@ -260,6 +264,7 @@ function makeScalar(def: MaterialDef, name: string, size: number): THREE.MeshSta
   if (def.emissive) { m.emissive.set(def.emissive); m.emissiveIntensity = def.emissiveIntensity ?? 1; }
   if (def.transparent) { m.transparent = true; m.opacity = def.opacity ?? 1; m.depthWrite = false; }
   const s = patchState(m);
+  s.roughMin.value = def.roughMin ?? 0;
   if (macroEnabled(size)) {
     m.defines = { ...m.defines, ES_MACRO: '' };
     const [period, albedo, rough, patch] = def.macro ?? [1, 0, 0, 0];

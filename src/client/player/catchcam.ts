@@ -45,7 +45,14 @@ export function catchPhase(t: number): CatchPhase {
  * crown; a head thrown back is not seen from the ceiling). A head pointing almost straight up or down (its forward's
  * level part under framing.minLevel) is framed along the body's facing (yaw: 0 looks toward -Z).
  */
-export function faceViewDir(headFwd: Vec3, bodyYaw: number): Vec3 {
+/** framing.byKind.<monster>: a body whose face cannot be framed like a face (the Lady: hair over it, head hanging). */
+export function kindFraming(kind?: string): { distM: number; elevDownDeg: number } {
+  const f = CLIENT.catchCam.framing;
+  const k = kind ? (f.byKind as Record<string, { distM?: number; elevDownDeg?: number }>)[kind] : undefined;
+  return { distM: k?.distM ?? CLIENT.catchCam.faceDistM, elevDownDeg: k?.elevDownDeg ?? f.elevDownDeg };
+}
+
+export function faceViewDir(headFwd: Vec3, bodyYaw: number, elevDownDeg = CLIENT.catchCam.framing.elevDownDeg): Vec3 {
   const f = CLIENT.catchCam.framing;
   const len = Math.hypot(headFwd.x, headFwd.y, headFwd.z);
   const h = Math.hypot(headFwd.x, headFwd.z);
@@ -55,9 +62,9 @@ export function faceViewDir(headFwd: Vec3, bodyYaw: number): Vec3 {
     elev = Math.atan2(headFwd.y, h);
   } else {
     hx = -Math.sin(bodyYaw); hz = -Math.cos(bodyYaw);
-    elev = len > 1e-6 && headFwd.y < 0 ? -f.elevDownDeg * DEG : 0;
+    elev = len > 1e-6 && headFwd.y < 0 ? -elevDownDeg * DEG : 0;
   }
-  elev = clamp(elev, -f.elevDownDeg * DEG, f.elevUpDeg * DEG);
+  elev = clamp(elev, -elevDownDeg * DEG, f.elevUpDeg * DEG);
   const c = Math.cos(elev);
   return { x: hx * c, y: Math.sin(elev), z: hz * c };
 }
@@ -73,8 +80,8 @@ function turnY(d: Vec3, a: number): Vec3 {
  * way straight out is blocked it turns around the face (framing.turnsDeg, in order), then it comes closer (down to
  * framing.minDistM) along the first way; it never sinks under framing.minY.
  */
-export function frameFace(face: Vec3, dir: Vec3, clear: (a: Vec3, b: Vec3) => boolean): FaceShot {
-  const c = CLIENT.catchCam, f = c.framing;
+export function frameFace(face: Vec3, dir: Vec3, clear: (a: Vec3, b: Vec3) => boolean, distM = CLIENT.catchCam.faceDistM): FaceShot {
+  const c = { faceDistM: distM }, f = CLIENT.catchCam.framing;
   const at = (d: Vec3, dist: number): Vec3 => ({ x: face.x + d.x * dist, y: Math.max(f.minY, face.y + d.y * dist), z: face.z + d.z * dist });
   const shot = (pos: Vec3, dist: number): FaceShot => ({ pos, ...lookAtAngles(pos, face), face, dist });
   for (const deg of f.turnsDeg) {

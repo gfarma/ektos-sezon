@@ -41,7 +41,7 @@ import { clampHideLook, HideOverlay, HideTween, hideViewYaw } from './player/hid
 import { PingMarkers, PingWheel } from './player/pings';
 import { ReviveRings } from './player/rings';
 import { SpectatorCam } from './player/spectator';
-import { catchCamPose, catchDuration, catchLightLevel, catchLightPos, faceViewDir, frameFace, snapTime, type CamPose, type FaceShot } from './player/catchcam';
+import { catchCamPose, catchDuration, catchLightLevel, catchLightPos, faceViewDir, frameFace, kindFraming, snapTime, type CamPose, type FaceShot } from './player/catchcam';
 import RENDER_CFG from '../render/render.json';
 import { ViewModel } from './player/viewmodel';
 import { getMaterial, materialDef, updateMaterials } from '../render/materials';
@@ -1613,11 +1613,12 @@ export class GameClient {
     const face = drawn?.face ?? (m
       ? { x: m.pos.x, y: m.pos.y + monsterDef(m.kind).height * CLIENT.catchCam.headFrac, z: m.pos.z }
       : { x: start.x, y: start.y, z: start.z - 1 });
+    const kf = kindFraming(m?.kind);
     if (!r.catchDir) {
       const yaw = m?.yaw ?? Math.atan2(-(start.x - face.x), -(start.z - face.z));
-      r.catchDir = faceViewDir(drawn?.fwd ?? { x: -Math.sin(yaw), y: 0, z: -Math.cos(yaw) }, yaw);
+      r.catchDir = faceViewDir(drawn?.fwd ?? { x: -Math.sin(yaw), y: 0, z: -Math.cos(yaw) }, yaw, kf.elevDownDeg);
     }
-    return frameFace(face, r.catchDir, (a, b) => r.collision.lineOfSight(a, b));
+    return frameFace(face, r.catchDir, (a, b) => r.collision.lineOfSight(a, b), kf.distM);
   }
 
   // ───────────────────────────── remote players / monsters ─────────────────────────────

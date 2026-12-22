@@ -59,7 +59,7 @@
       "lungeRangeM": 3.2,
       "lungeCooldownS": 6,
       "searchS": 20,
-      "searchSpots": 3,
+      "searchSpots": 2,
       "doorOpenS": 0.7,
       "soloAggression": 1.25,
       "closingSpeedMult": 1.3,

@@ -285,6 +285,8 @@ export class SimCore {
     this.aiWorld = this.makeAIWorld();
     this.dirWorld = this.makeDirectorWorld();
     for (const m of this.monsters) m.start(this.aiWorld);
+    // a test that places the monster means it: it wakes where it was put (encounter.wakeMinM is for the real spawn)
+    if (this.flags.monsterSpawn) for (const m of this.monsters) if ('enc' in m) (m as unknown as { enc: { wakeMinM: number } }).enc.wakeMinM = 0;
     if (this.monsterPlayer) this.huntCtx = this.makeHuntCtx(this.monsterPlayer);
     this.hunterBudget = this.hunterRate() * HUNT.moveBudgetStartS;
     this.reel = new ReelRecorder(opts.start.durationSeconds + TUNING.round.closingSeconds);

@@ -184,7 +184,7 @@ export class HunterBrain implements MonsterBrain {
       this.updateHead(dt);
       return;
     }
-    if (this.ai === 'dormant') this.enterPatrol(w);
+    if (this.ai === 'dormant') { this.wakeApart(w); this.enterPatrol(w); }
 
     const survivors = w.survivors();
     if (this.staged) { this.doStaged(w, dt, survivors); this.updateHead(dt); this.pose = 'still'; return; }
@@ -270,6 +270,7 @@ export class HunterBrain implements MonsterBrain {
     delete this.warned[pid];
     delete this.onScreenT[pid];
     delete this.engagedAt[pid];
+    delete this.calm[pid];
     for (const k of Object.keys(this.sawEnter)) if (this.sawEnter[k] === pid) delete this.sawEnter[k];
   }
 
@@ -350,6 +351,8 @@ export class HunterBrain implements MonsterBrain {
       // from afar does not aggro it)
       const cap = this.enc.sightCapM;
       if (cap !== undefined && sr.visible && sr.dist > cap && !this.litBy(w, s)) sr = { ...sr, visible: false, peripheral: false };
+      const calm = this.calmed(w, s.id, dist2(this.pos, s.pos));
+      if (calm) sr = { ...sr, visible: false, peripheral: false };
       this.sights[s.id] = sr;
       if (s.life !== 'alive') { this.notice.set(s.id, 0); continue; }
       this.notice.update(s.id, sr, dt, this.cfg.senses, agg);
@@ -360,7 +363,7 @@ export class HunterBrain implements MonsterBrain {
       const src = h.noise.src;
       const sv = survivors.find((s) => s.id === src);
       if (sv && sv.life === 'alive') {
-        this.notice.bump(src, AI.hearNoticeGain * h.hear.loudness, this.cfg.senses);
+        if (!this.calmed(w, src, dist2(this.pos, sv.pos))) this.notice.bump(src, AI.hearNoticeGain * h.hear.loudness, this.cfg.senses);
         if (src === this.targetId) this.lastKnown[src] = { pos: copy(h.noise.pos), t: this.t };
       }
     }
@@ -456,6 +459,7 @@ export class HunterBrain implements MonsterBrain {
   protected enterStalk(w: AIWorld, pid: PlayerId, o: { charge?: boolean } = {}): void {
     const E = this.enc;
     const last = this.engagedAt[pid];
+    delete this.calm[pid];
     const again = last !== undefined && this.t - last <= E.rewarnAfterS && this.warned[pid] !== undefined;
     this.setState('stalk');
     this.targetId = pid;
@@ -472,6 +476,41 @@ export class HunterBrain implements MonsterBrain {
     if (again && this.t - this.warned[pid] < E.catchWarnS) return;
     this.warned[pid] = this.t;
     w.cue({ kind: SPOTTED, id: this.id, pos: copy(this.pos), params: again ? { by: this.id, target: pid, again: 1 } : { by: this.id, target: pid } }, pid);
+  }
+
+  /** A breather for one survivor: until then this body notices them only within nearM (encounter.breatherS, wakeCalmS). */
+  protected calm: Record<PlayerId, { until: number; nearM: number }> = {};
+  protected calmed(w: AIWorld, pid: PlayerId, distM: number): boolean {
+    const c = this.calm[pid];
+    return !!c && !w.relentless && this.t < c.until && distM > c.nearM;
+  }
+
+  /**
+   * The monster wakes (the arrival is over): a survivor who wandered next to the sleeping body during the arrival must
+   * not be hunted in the first second. Nearer than wakeMinM: it turns up somewhere else out of every sight; standing in
+   * somebody's sight it cannot vanish, so it stays and does not notice them for wakeCalmS unless they touch it.
+   */
+  protected wakeApart(w: AIWorld): void {
+    const E = this.enc;
+    const near = w.survivors().filter((s) => s.life === 'alive' && dist2(this.pos, s.pos) < E.wakeMinM);
+    if (!near.length || w.relentless) return;
+    if (!inAnySight(bodyPoints(this.pos, this.cfg.height), w.survivors(), w.collision, Infinity)) {
+      const far = (q: Vec3): boolean => w.survivors().every((s) => s.life !== 'alive' || dist2(q, s.pos) >= E.wakeMinM);
+      for (let k = 0; k < E.wakeTries; k++) {
+        const p = w.nav.randomPoint(this.rng, far);
+        if (!far(p) || inAnySight(bodyPoints(p, this.cfg.height), w.survivors(), w.collision, Infinity)) continue;
+        this.pos = withY(p, 0);
+        return;
+      }
+    }
+    for (const s of near) this.calm[s.id] = { until: this.t + E.wakeCalmS, nearM: E.wakeCalmNearM };
+  }
+
+  /** The chase lost them: search, and a breather (they earned it; without one it found them again within seconds). */
+  protected loseChase(w: AIWorld, pid: PlayerId, center: Vec3): void {
+    this.calm[pid] = { until: this.t + this.enc.breatherS, nearM: this.enc.breatherNearM };
+    this.notice.set(pid, 0);
+    this.enterSearch(w, center);
   }
 
   protected enterChase(pid: PlayerId): void {
@@ -630,14 +669,14 @@ export class HunterBrain implements MonsterBrain {
         else if (r === 'nopath') this.enterSearch(w, spot.def.exit);
         return;
       }
-      this.enterSearch(w, this.lastKnown[T.id]?.pos ?? T.pos);
+      this.loseChase(w, T.id, this.lastKnown[T.id]?.pos ?? T.pos);
       return;
     }
     const vis = this.sights[T.id]?.visible ?? false;
     const L = this.lastKnown[T.id] ?? { pos: copy(T.pos), t: this.t };
     // out of its sight for loseTrackS: lost; it searches where it last saw or heard them (the hearing keeps that place
     // fresh, and a noise afterwards brings it back: running stays a risk)
-    if (!this.relentless && !vis && this.t - (this.lastSeen[T.id] ?? L.t) > this.enc.loseTrackS) { this.enterSearch(w, L.pos); return; }
+    if (!this.relentless && !vis && this.t - (this.lastSeen[T.id] ?? L.t) > this.enc.loseTrackS) { this.loseChase(w, T.id, L.pos); return; }
     let speed = speedBase;
     if (this.windupT > 0) {
       // the wind-up before the lunge: it stands, leaning in (pose 'lunge'), then the burst
@@ -660,7 +699,7 @@ export class HunterBrain implements MonsterBrain {
       return;
     }
     const r = this.moveTo(w, vis || this.relentless ? T.pos : L.pos, speed, dt, false);
-    if (r === 'arrived' && !vis && !this.relentless) this.enterSearch(w, L.pos);
+    if (r === 'arrived' && !vis && !this.relentless) this.loseChase(w, T.id, L.pos);
   }
 
   protected doSearch(w: AIWorld, dt: number, survivors: readonly SurvivorView[]): void {

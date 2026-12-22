@@ -555,7 +555,7 @@
   color: #fff; font-size: calc(var(--u) * 1.6); letter-spacing: 0.06em;
 }
 .es-hunt-observed .es-eye { width: calc(var(--u) * 2.6); height: calc(var(--u) * 1.5); color: var(--rec); filter: drop-shadow(0 0 4px rgba(0, 0, 0, 0.9)); animation: es-blink 1.1s steps(2, start) infinite; }
-.es-hunt-hints { position: absolute; left: 2.6vw; bottom: 3.6vh; max-width: 24vw; display: grid; justify-items: start; gap: calc(var(--u) * 0.2); font-size: calc(var(--u) * 0.9); font-style: italic; color: var(--paper); }
+.es-hunt-hints { position: absolute; left: 2.6vw; bottom: 3.6vh; max-width: 19vw; display: grid; justify-items: start; gap: calc(var(--u) * 0.2); font-size: calc(var(--u) * 0.9); font-style: italic; color: var(--paper); }
 .es-hunt-hints > div { background: var(--plate); padding: 0.1em 0.5em; border-radius: 2px; }
 .es-hunt-hints .es-hunt-name { font-style: normal; font-size: calc(var(--u) * 1.05); color: var(--paper); }
 

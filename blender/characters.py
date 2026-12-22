@@ -674,8 +674,13 @@ def build_torso(mb, W, stations, e=2.6, n=20):
     loft(mb, rings, centers, mats[:-1], W.torso, cap0=mats[0], cap1=mats[-1])
 
 
-def build_limb(mb, wfn, chain_pts, stations, n, hint, ry_scale=1.0):
-    """stations: (dist along the polyline chain_pts from its start, radius, mat-of-band-after)."""
+def build_limb(mb, wfn, chain_pts, stations, n, hint, ry_scale=1.0, dome=False):
+    """stations: (dist along the polyline chain_pts from its start, radius, mat-of-band-after).
+    dome: the start is a rounded shoulder instead of a flat disc (raised arms at the catch show it)."""
+    if dome:
+        d0, r0, m0 = stations[0]
+        d1 = stations[1][0]
+        stations = [(d0 - 0.10 * d1, r0 * 0.42, m0), (d0 + 0.06 * d1, r0 * 0.78, m0), (d0 + 0.38 * d1, r0 * 1.06, m0)] + list(stations[1:])
     seglens = [(chain_pts[i + 1] - chain_pts[i]).length for i in range(len(chain_pts) - 1)]
 
     def at(dist):
@@ -2491,7 +2496,7 @@ def build_survivor():
         st = [(0.0, 0.050, "M_jacket"), (0.06, 0.066, "M_jacket"), (0.12, 0.064, "M_jacket"), (0.22, 0.059, "M_jacket"),
               (0.06 + L1, 0.055, "M_jacket"), (0.06 + L1 + 0.09, 0.054, "M_jacket"), (0.06 + L1 + 0.19, 0.048, "M_accent"),
               (0.06 + L1 + 0.225, 0.049, "M_accent"), (0.06 + L1 + 0.245, 0.046, "M_accent")]
-        build_limb(mb, W.arm(side), pts, st, 12, hint=FWD)
+        build_limb(mb, W.arm(side), pts, st, 12, hint=FWD, dome=True)
 
     grips = {}
     for side in ("L", "R"):
@@ -2573,10 +2578,15 @@ def build_survivor_parts(P, J, W, shape, hc, dirs, faces, rig):
     mb = MB(P["obj"] + "_part_hood")
     path = []
     for i in range(11):
-        a = math.radians(-115 + 230 * i / 10)
+        a = math.radians(-68 + 136 * i / 10)
         path.append(Vector((math.sin(a) * 0.098, math.cos(a) * 0.088 + 0.012, nb + 0.02 - 0.03 * math.cos(a))))
-    radii = [0.022 + 0.016 * math.cos(math.radians(-115 + 230 * i / 10)) ** 2 for i in range(11)]
-    tube(mb, path, radii, ["M_jacket"] * 10, W.torso, 10, hint=UP, ry_scale=0.8, cap0="M_jacket", cap1="M_jacket")
+    radii = [0.022 + 0.016 * math.cos(math.radians(-68 + 136 * i / 10)) ** 2 for i in range(11)]
+    # the two ends run out into the collar (cut flat they were two bright discs under the face at the catch)
+    end0, end1 = path[0] + (path[0] - path[1]) * 0.7 + Vector((0, 0.004, -0.045)), path[-1] + (path[-1] - path[-2]) * 0.7 + Vector((0, 0.004, -0.045))
+    mid0, mid1 = path[0] + (path[0] - path[1]) * 0.35 + Vector((0, 0.001, -0.018)), path[-1] + (path[-1] - path[-2]) * 0.35 + Vector((0, 0.001, -0.018))
+    path = [end0, mid0] + path + [mid1, end1]
+    radii = [0.004, radii[0] * 0.68] + radii + [radii[-1] * 0.68, 0.004]
+    tube(mb, path, radii, ["M_jacket"] * 14, W.torso, 10, hint=UP, ry_scale=0.8, cap0="M_jacket", cap1="M_jacket")
     hb = Vector((0, 0.128, nb - 0.085))
     ellipsoid(mb, hb, (Vector((1, 0, 0)), Vector((0, 1, 0.12)).normalized(), Vector((0, -0.12, 1)).normalized()),
               (0.115, 0.030, 0.095), "M_jacket", W.torso, 12, 7)
@@ -2691,7 +2701,7 @@ def build_clerk():
         st = [(0.0, 0.042, "M_uniform"), (0.055, 0.051, "M_uniform"), (0.12, 0.047, "M_uniform"), (0.25, 0.042, "M_uniform"),
               (e0, 0.039, "M_uniform"), (e0 + 0.12, 0.038, "M_uniform"), (e0 + L2 - 0.045, 0.034, "M_uniform"),
               (e0 + L2 - 0.045, 0.031, "M_shirt"), (e0 + L2 - 0.010, 0.031, "M_shirt")]
-        build_limb(mb, W.arm(side), pts, st, 12, hint=FWD)
+        build_limb(mb, W.arm(side), pts, st, 12, hint=FWD, dome=True)
 
     grips = {}
     for side in ("L", "R"):
@@ -3019,7 +3029,7 @@ def build_lady():
         st = [(0.0, 0.046, "M_robe"), (0.05, 0.060, "M_robe"), (0.12, 0.058, "M_robe"), (0.22, 0.055, "M_robe"),
               (e0, 0.056, "M_robe"), (e0 + 0.07, 0.061, "M_robe"), (e0 + 0.07, 0.030, "M_skin"),
               (e0 + 0.14, 0.030, "M_skin"), (e0 + L2 - 0.03, 0.024, "M_skin"), (e0 + L2, 0.023, "M_skin")]
-        build_limb(mb, W.arm(side), pts, st, 12, hint=FWD)
+        build_limb(mb, W.arm(side), pts, st, 12, hint=FWD, dome=True)
 
     grips = {}
     for side in ("L", "R"):
@@ -3125,7 +3135,7 @@ def build_mannequin():
         st = [(0.0, 0.040, "M_plastic"), (0.05, 0.048, "M_plastic"), (0.14, 0.044, "M_plastic"), (0.26, 0.039, "M_plastic"),
               (e0, 0.034, "M_plastic"), (e0 + 0.10, 0.035, "M_plastic"), (e0 + L2 - 0.02, 0.025, "M_plastic"),
               (e0 + L2, 0.024, "M_plastic")]
-        build_limb(mb, W.arm(side), pts, st, 12, hint=FWD)
+        build_limb(mb, W.arm(side), pts, st, 12, hint=FWD, dome=True)
         # seams: upper arm (detachable arm) and wrist
         for dist, r, wfn_bone in ((0.10, 0.0465, None), (e0 + L2 - 0.012, 0.0258, None)):
             d = (el - sh).normalized() if dist < e0 else (wr - el).normalized()

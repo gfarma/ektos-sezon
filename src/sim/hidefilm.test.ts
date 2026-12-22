@@ -375,7 +375,7 @@ function insideOwn(sp: Spot): boolean {
 
 live('hidden eyes on real levels: the statue rule and the Guest\'s face trigger', () => {
   it('every hide prop kind: a Mannequin body in plain view of the hidden eye (on screen, line of sight without the furniture) is observed; planted (the eye blocked by its own furniture, the wave-2 rule): the eye-inside spots observe nothing', async () => {
-    const spots = await spotsPerKind(4, 'mannequins');
+    const spots = await spotsPerKind(8, 'mannequins');
     const M = monsterConfig('mannequins');
     const rules = observeRules(M.behaviour.observerRangeM ?? 25, { bodyRadiusM: M.radius });
     let cases = 0, observed = 0, plantedMissed = 0, eyeInside = 0;
