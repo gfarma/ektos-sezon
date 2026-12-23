@@ -16,6 +16,8 @@ import ANIM from './anim.json';
 import RIG from './rig.json';
 import { loadAvatarAssets, type CharacterNode } from './assets';
 import { Dread } from './dread';
+import { bodyContact } from '../../render/contactshadow';
+import { LAYER } from '../../render/layers';
 import { AvatarBody, type BodyLimits, type RigKey } from './body';
 import { approach, clamp, DEG, qX, qY, qZ, SIDES, sb, sideSign, vec, type GaitParams, type Side } from './procedural';
 import {
@@ -293,6 +295,10 @@ export class MonsterView {
     this.kind = kind;
     this.presenter = makePresenter(kind);
     this.dread = new Dread(presenterOf(kind), this.presenter.body, this.presenter.faces);
+    // the floor under it, seen by whoever sees the body; the Guest's survivor body brings its own (humanoid.ts)
+    if (presenterOf(kind) !== 'guest') {
+      this.presenter.root.add(bodyContact(monsterDef(kind).visibleTo === 'camcorder' ? LAYER.CAM_ONLY : LAYER.WORLD));
+    }
   }
 
   get root(): THREE.Group { return this.presenter.root; }

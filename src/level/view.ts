@@ -18,6 +18,7 @@ import { t } from '../core/strings';
 import type { DoorStateMsg, EntityId, ItemKind, ItemStateMsg, LightMode, LightStateMsg, Vec3 } from '../sim/types';
 import type { DoorDef, LevelLayout, LightDef, SignDef } from './layout';
 import { buildOutside, type OutsideInfo } from './outside';
+import { CONTACT, contactParts } from '../render/contactshadow';
 import {
   CELL, DOOR_H, DOOR_W, DOUBLE_W, ELEVATOR_W, FLOORS, PILLAR, POOL_DEPTH, POOL_WATER_Y, WALL_H, WALL_T, WINDOW_H, WINDOW_SILL, WINDOW_W,
   SIDE_DIR, edgeKey, halfWallBoxes, opposite, interactWorld, isBasinZone, lightAnchorWorld, parseColor, pillarVertices, portraitFaceWorld, propLocalBounds, propLocalColBoxes, resolveFloor, sideYaw,
@@ -1437,6 +1438,27 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
     }
   }
   for (const m of signMeshes) root.add(m);
+  // contact shadows under everything that stands on the floor (render/contactshadow.ts): one instanced quad per prop
+  const feet: THREE.Matrix4[] = [];
+  for (const p of layout.props) {
+    const box = propPiece(p.kind).box, h = box.max.y - box.min.y;
+    if (h < CONTACT.minHeightM || box.min.y > CONTACT.maxBaseM || box.min.y < -CONTACT.slackM) continue;
+    const place = propConfig(p.kind).placement;
+    if (place === 'wall' || place === 'ceiling') continue;
+    feet.push(poseMatrix(p.pos, p.yaw)
+      .multiply(new THREE.Matrix4().makeTranslation((box.min.x + box.max.x) / 2, box.min.y + CONTACT.liftM, (box.min.z + box.max.z) / 2))
+      .multiply(new THREE.Matrix4().makeScale((box.max.x - box.min.x) * CONTACT.grow, 1, (box.max.z - box.min.z) * CONTACT.grow)));
+  }
+  let contactMesh: THREE.InstancedMesh | null = null;
+  if (feet.length) {
+    const { geo, mat } = contactParts('box');
+    contactMesh = new THREE.InstancedMesh(geo, mat, feet.length);
+    contactMesh.name = 'contact:props';
+    feet.forEach((m, i) => contactMesh!.setMatrixAt(i, m));
+    contactMesh.renderOrder = CONTACT.renderOrder;
+    contactMesh.computeBoundingSphere();
+    root.add(contactMesh);
+  }
   // pool water: one render/water.ts surface per run of basin cells along X, runs of equal span merged along Z (a
   // rectangular basin is one surface; its ripples are in world metres, so they cross cell edges without a seam)
   const waters: Array<{ mesh: THREE.Mesh; dispose(): void }> = [];
@@ -1997,6 +2019,7 @@ export async function buildLevelView(layout: LevelLayout, ctx: { renderer: THREE
       for (const m of signMeshes) m.geometry.dispose();
       plaqueMesh?.geometry.dispose();
       plaqueMesh?.dispose();
+      contactMesh?.dispose(); // the quad and material are shared (contactshadow.ts)
       for (const w of waters) w.dispose();
       outside?.dispose();
       for (const m of outsideOwned) m.dispose();
