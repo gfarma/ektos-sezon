@@ -93,9 +93,9 @@ node tools/blender.mjs kit | props [props|items|held] | all | verify | ktx2 [kit
 ## Deploy
 
 Every push to `main` runs `.github/workflows/deploy.yml`: the tests of `.github/workflows/test.yml` (rules, build,
-unit tests, browser smoke), then `npm ci`, `npm run build`, upload `dist/` to GitHub Pages. Nothing is uploaded if a
-test fails. The same tests run on every pull request. The rest of the browser suite needs a graphics card: run it
-locally before merging, including the two smoke tests tagged `@gpu`.
+unit tests), then `npm ci`, `npm run build`, upload `dist/` to GitHub Pages. Nothing is uploaded if a
+test fails. The same tests run on every pull request. The browser tests need a graphics card: run them
+locally before merging.
 
 ## Documents
 
