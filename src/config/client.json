@@ -133,6 +133,12 @@
     "kind": "echo_step",
     "volume": 0.9
   },
+  "fearBeats": {
+    "_doc": "Fear that needs the player's own eyes (client/fearbeats.ts). lampKinds: bodies the lamps sink near (render.json presence); not the disguised Guest (it would name him) nor the Lady (unseen by design). kinds: bodies that breathe at your ear and make your beam falter. earM: how far behind the ear the breath sounds. stutterS: how long the beam falters.",
+    "lampKinds": ["clerk"], "kinds": ["clerk"], "sound": "breath_ear", "earM": 0.55, "stutterS": 1.5,
+    "breath": { "maxDistM": 4.5, "minDistM": 0.9, "behindCos": -0.3, "holdS": 0.7, "cooldownS": 20 },
+    "stutter": { "maxDistM": 6, "aheadCos": 0.93, "holdS": 1.1, "cooldownS": 40 }
+  },
   "scareFlicker": {
     "kinds": [
       "light_flicker",

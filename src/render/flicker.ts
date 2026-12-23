@@ -278,7 +278,12 @@ export function fixtureLatch(seed: number): FlickerLatch {
 /** Forget every fixture's history (a new round: LightPool's constructor; tests). */
 export function resetFlickerLatches(): void {
   latches.clear();
+  dims.clear();
 }
+
+/** A fixture dimmed from outside its flicker (presence.ts: something is standing near it). 1 or unset = untouched. */
+const dims = new Map<number, number>();
+export function setFixtureDim(seed: number, dim: number): void { dims.set(seed, dim); }
 
 /**
  * Brightness multiplier (0..1) of a fixture in a LightMode at time t (seconds; use the shared sim time in co-op). A
@@ -286,7 +291,7 @@ export function resetFlickerLatches(): void {
  * the same clock as the pool, and for every mode (map 'off' = 0 to your own dark level, e.g. max(dead, level)).
  */
 export function fixtureFlicker(seed: number, mode: LightMode, t: number): number {
-  return fixtureLatch(seed).fixture(seed, mode, t);
+  return fixtureLatch(seed).fixture(seed, mode, t) * (dims.get(seed) ?? 1);
 }
 
 /** 'off' and faded out (nothing left to draw); false while a power cut is still fading. */

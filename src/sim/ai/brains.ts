@@ -9,6 +9,7 @@ import type { Rng } from '../../core/rng';
 import type { MonsterKind, Vec3 } from '../types';
 import { DIRECTOR, STATUE, TUNING, monsterConfig, monsterKinds } from '../params';
 import { dist2, withY } from '../geom';
+import { findLurk } from './lurk';
 import { HunterBrain, type BrainInit } from './hunter';
 import { StatueBrain } from './statue';
 import { MimicBrain } from './mimic';
@@ -57,7 +58,8 @@ const spawnSpread: SpawnFn = (c) => {
   const h = monsterConfig(c.kind).height;
   const eyes = c.layout.spawn.players.map((p) => withY(p, TUNING.player.eyeStand));
   const sp = c.layout.spawn.players[0] ?? c.layout.spawn.monster;
-  const patrol = c.layout.patrol.map((p) => c.nav.nearestWalkable(p));
+  // mannequins stand against walls and in corners, not in the middle of a room
+  const patrol = c.layout.patrol.map((p) => { const n = c.nav.nearestWalkable(p); return findLurk(c.nav, c.collision, n) ?? n; });
   c.rng.shuffle(patrol);
   const nodes = [...levelSpawnPoints(c.layout, c.nav), ...patrol];
   const out: Vec3[] = c.first ? [c.nav.nearestWalkable(c.first)] : [];

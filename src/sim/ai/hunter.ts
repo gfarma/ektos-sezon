@@ -10,6 +10,7 @@ import {
   DEG, angleBetween, clamp, copy, dist2, forward, norm, pointSegDist2D, segmentsCross2D, sub, turnToward, withY, wrap, yawTo,
 } from '../geom';
 import { NoticeMeter, sightCheck, type SightResult } from './senses';
+import { cover, findLurk, lurkQuality } from './lurk';
 import { camViewAny } from '../camview';
 import { bodyPoints, eyeSees, inAnySight, isObserved, observeRules, observedHow, type ObserveRules } from './observe';
 import type { AIWorld, HeardNoise, MonsterBrain, MonsterDebug, SurvivorView } from './world';
@@ -81,6 +82,8 @@ export class HunterBrain implements MonsterBrain {
 
   // state data
   protected lingerT = 0;
+  /** heading out of the hiding place it lingers in; null = it looks about where it stopped */
+  private lurkYaw: number | null = null;
   protected patrolRecent: string[] = [];
   protected patrolIsRoom = false;
   protected hintKey = '';
@@ -563,15 +566,25 @@ export class HunterBrain implements MonsterBrain {
     if (bias?.due && !this.patrolIsRoom) { this.lingerT = 0; this.goal = w.nav.nearestWalkable(bias.pos); this.patrolIsRoom = true; }
     if (this.lingerT > 0) {
       this.lingerT -= dt;
-      this.lookingAround = true;
-      this.lookAround(dt);
+      if (this.lurkYaw !== null) {
+        // tucked away: not a movement, only its back to the wall
+        this.movedLast = 0;
+        this.speedNow = 0;
+        this.yaw = turnToward(this.yaw, this.lurkYaw, this.cfg.speed.turnRateDeg * DEG * dt);
+        this.headTarget = this.yaw;
+      } else {
+        this.lookingAround = true;
+        this.lookAround(dt);
+      }
       if (this.lingerT <= 0) this.goal = this.pickPatrolGoal(w);
       return;
     }
     if (!this.goal) this.goal = this.pickPatrolGoal(w);
     const r = this.moveTo(w, this.goal, this.cfg.speed.patrol * this.aggression(w), dt, true);
     if (r === 'arrived') {
-      this.lingerT = this.rand(this.patrolIsRoom ? AI.roomLingerS as Range : AI.patrolLingerS as Range);
+      const here = cover(w.collision, this.pos);
+      this.lurkYaw = !this.patrolIsRoom && this.roams(w) && lurkQuality(here.n) > 0 ? here.openYaw : null;
+      this.lingerT = this.rand(this.patrolIsRoom ? AI.roomLingerS as Range : this.lurkYaw !== null ? DIRECTOR.lurk.lingerS as Range : AI.patrolLingerS as Range);
       if (this.patrolIsRoom && bias) w.roomVisited();
     } else if (r === 'nopath' || (r === 'blocked' && this.stateT > AI.stuckS)) {
       if (this.patrolIsRoom && bias?.due) w.roomVisited(); // cannot get there now: drop this call, the next one comes later
@@ -975,7 +988,8 @@ export class HunterBrain implements MonsterBrain {
       if (isObserved(pts, survivors, w.collision, R)) continue;
       const lit = this.litSpot(w, p);
       const off = angleBetween({ x: fv.x, y: 0, z: fv.z }, { x: p.x - v.pos.x, y: 0, z: p.z - v.pos.z }) / DEG;
-      const score = (lit ? S.litWeight : 0) + (off >= S.edgeDeg[0] && off <= S.edgeDeg[1] ? 1 : 0) + this.rng.float(0, 0.5);
+      const tucked = lurkQuality(cover(w.collision, p).n) * DIRECTOR.lurk.sightingWeight;
+      const score = (lit ? S.litWeight : 0) + (off >= S.edgeDeg[0] && off <= S.edgeDeg[1] ? 1 : 0) + tucked + this.rng.float(0, 0.5);
       if (!best || score > best.score) best = { p, score, lit };
     }
     if (!best) return false;
@@ -1135,8 +1149,12 @@ export class HunterBrain implements MonsterBrain {
     this.patrolRecent.push(c.key);
     if (this.patrolRecent.length > AI.patrolRecent) this.patrolRecent.shift();
     this.patrolIsRoom = c.room;
-    return w.nav.nearestWalkable(c.pos);
+    const node = w.nav.nearestWalkable(c.pos);
+    return (c.room || !this.roams(w) ? null : findLurk(w.nav, w.collision, node)) ?? node;
   }
+
+  /** A floor to walk, not a single post to stand at (one patrol node = stand exactly there). */
+  private roams(w: AIWorld): boolean { return w.layout.patrol.length > 1; }
 
   protected farPoint(w: AIWorld): Vec3 {
     const from = copy(this.pos);
@@ -1241,7 +1259,11 @@ export class HunterBrain implements MonsterBrain {
         this.decisionT -= dt;
         if (this.decisionT <= 0) {
           this.decisionT = AI.decisionS;
-          if (this.rng.chance(this.beh.stillChance / this.aggression(w))) { this.motion = 'still'; this.motionT = this.rand(this.beh.stillS); }
+          const hunting = this.ai !== 'patrol' && this.ai !== 'investigate';
+          if (this.rng.chance(this.beh.stillChance / this.aggression(w)) && (hunting || lurkQuality(cover(w.collision, this.pos).n) > 0)) {
+            this.motion = 'still';
+            this.motionT = this.rand(this.beh.stillS);
+          }
         }
         break;
       case 'still':
