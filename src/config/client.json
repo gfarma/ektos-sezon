@@ -455,7 +455,7 @@
     "_doc": "Per monster kind, heard by everyone but the body's own hunter. moveSounds: played at a body that starts moving after standing still (a pose in monsterAudio.stepPoses), or that turns up more than jumpM from where it was a frame ago (repositioned unseen). nearSounds: played at the body when the viewer is within distM, then not again for a random intervalS [min, max] seconds.",
     "jumpM": 1.5,
     "moveSounds": { "mannequins": "mannequin_scrape" },
-    "nearSounds": { "pool_lady": { "id": "lady_whisper", "distM": 3, "intervalS": [6, 10] } },
+    "nearSounds": { "pool_lady": { "id": "lady_cry", "distM": 3.5, "intervalS": [8, 13] }, "guest214": { "id": "guest_mouth", "distM": 2.5, "intervalS": [5, 9] }, "mannequins": { "id": "joint_crack", "distM": 2.2, "intervalS": [9, 18] } },
     "spot": { "_doc": "The sting when a monster has SPOTTED you (DECISIONS 17: it warns before it catches; monsters.json sounds.spot, survivors only, while alive): played when a body's ai turns to one of ais with targetId = the local player, or when the Sim sends a scare of one of scareKinds naming the local player (params.target, else id) - whichever comes first - then not again for cooldownS (a chase that drops and resumes does not sting twice). With it: the heartbeat (danger.heartbeat) and the vignette pulse (danger.vignette).", "ais": ["stalk", "chase"], "scareKinds": ["spotted"], "cooldownS": 12, "volume": 0.9 }
   },
   "danger": {

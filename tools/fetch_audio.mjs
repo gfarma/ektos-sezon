@@ -31,7 +31,7 @@ async function get(url, tries = 3) {
   let last;
   for (let i = 0; i < tries; i++) {
     try {
-      const r = await fetch(url);
+      const r = await fetch(url, { headers: { 'User-Agent': 'ektos-sezon-asset-fetch/1.0' } });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return Buffer.from(await r.arrayBuffer());
     } catch (e) { last = e; }
@@ -79,6 +79,22 @@ function pageLicence(html) {
 function pageAuthor(html) {
   const m = html.match(/Author:&nbsp;\s*(?:<[^>]+>\s*)*([^<]+)/);
   return m ? m[1].trim() : '';
+}
+
+/** What a source page says about licence and author: OpenGameArt, BigSoundBank or Wikimedia Commons. */
+export function pageInfo(url, html) {
+  const host = new URL(url).hostname;
+  if (host === 'opengameart.org') return { lic: pageLicence(html), author: pageAuthor(html) };
+  const text = html.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ');
+  if (host === 'bigsoundbank.com') {
+    return { lic: text.match(/License (CC0) \(public domain\)/)?.[1] ?? '', author: text.match(/ Author : (.+?) Sound number :/)?.[1] ?? '' };
+  }
+  if (host === 'commons.wikimedia.org') {
+    const lic = /CC0 1\.0 Universal Public Domain Dedication/.test(text) ? 'CC0' : '';
+    const cell = html.match(/id="fileinfotpl&#95;aut"[^>]*>[^<]*<\/td>\s*<td>([\s\S]*?)<\/td>/)?.[1] ?? '';
+    return { lic, author: cell.replace(/<[^>]+>/g, ' ').trim() };
+  }
+  return { lic: '', author: '' };
 }
 
 async function main() {
@@ -133,9 +149,8 @@ async function main() {
     }
     // 1. licence on the page, at download time
     const html = (await get(s.page)).toString('utf8');
-    const lic = pageLicence(html);
+    const { lic, author } = pageInfo(s.page, html);
     if (!/\bCC0\b/.test(lic)) fail(`${sid}: page ${s.page} licence field is '${lic}', not CC0`);
-    const author = pageAuthor(html);
     const want = s.author.split(' ')[0].toLowerCase();
     if (!author.toLowerCase().includes(want)) fail(`${sid}: page author '${author}' does not match '${s.author}'`);
     // 2. download

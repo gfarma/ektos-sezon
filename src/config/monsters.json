@@ -77,10 +77,10 @@
     },
     "sounds": {
       "step": "clerk_step",
-      "breath": "clerk_hum",
-      "catch": "catch_sting",
+      "breath": "clerk_breath",
+      "catch": "catch_choke",
       "spot": "clerk_spot",
-      "voice": "monster_breath"
+      "voice": "clerk_voice"
     }
   },
   "mannequins": {
@@ -140,7 +140,7 @@
     "sounds": {
       "step": "mannequin_creak",
       "breath": "",
-      "catch": "catch_sting",
+      "catch": "catch_choke",
       "spot": ""
     }
   },
@@ -223,9 +223,9 @@
     "sounds": {
       "step": "wet_step",
       "breath": "drip",
-      "catch": "catch_sting",
+      "catch": "catch_choke",
       "spot": "",
-      "voice": "monster_breath"
+      "voice": "lady_voice"
     }
   },
   "guest214": {
@@ -313,9 +313,9 @@
     "sounds": {
       "step": "",
       "breath": "",
-      "catch": "catch_sting",
+      "catch": "catch_choke",
       "spot": "",
-      "voice": "monster_breath"
+      "voice": "guest_voice"
     }
   }
 }
