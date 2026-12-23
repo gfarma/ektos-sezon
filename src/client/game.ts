@@ -1696,6 +1696,7 @@ export class GameClient {
       bodies.push({ id, distM, aheadCos: (dx * fwd.x + dz * fwd.z) / (flat * Math.max(distM, 1e-3)), los: m.los, hunting: s.ai === 'chase' || s.ai === 'catch' || s.controlledBy === this.localId });
     }
     r.lights.setPresence(near);
+    r.lights.holdPresence(this.lightClockOverride !== null);
     const beat = r.beats.update(dt, bodies, can, this.flashlightLit(r));
     if (beat.stutter) r.scareFlickerT = Math.max(r.scareFlickerT, F.stutterS);
     const b = beat.breath ? r.monsters.get(beat.breath)?.snap : null;
