@@ -7,7 +7,7 @@ import { collect, es, greenBias, meanDiff, meanLuma, shot, sleep, waitReady } fr
 
 const URL = '/?autostart=solo&debug=1&quality=low&seed=1234&nomonster=1';
 
-test('solo round: boot, light, HUD, walk, camcorder, F3', async ({ page }, info) => {
+test('solo round: boot, light, HUD, walk, camcorder, F3', { tag: '@gpu' }, async ({ page }, info) => {
   const c = collect(page);
   const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[smoke] ${type}: ${description}`); };
   await page.goto(URL);
@@ -241,7 +241,7 @@ const clockSeconds = (v: string) => v.split(':').map(Number).reduce((a, x) => a 
 // itself: a clean look at the face first (catchCam.cleanS after the snap: the post chain's clean window, no static),
 // then the static and the sound cut. Planted opposite for the clock: the HUD fed the raw round phase ('ended') with no
 // reason draws the closing face, so the measure can tell the two apart.
-test('wave 4: a solo catch freezes the clock at the real time left and says why; the catch shows the face clean first', async ({ page }, info) => {
+test('wave 4: a solo catch freezes the clock at the real time left and says why; the catch shows the face clean first', { tag: '@gpu' }, async ({ page }, info) => {
   const c = collect(page);
   const note = (type: string, description: string) => { info.annotations.push({ type, description }); console.log(`[catch] ${type}: ${description}`); };
   await page.goto('/?autostart=solo&quality=low&seed=1234&nomonster=1&nodirector=1');

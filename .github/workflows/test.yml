@@ -45,7 +45,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      - run: npx playwright test --project=smoke
+      # @gpu tests measure what needs a real graphics card (frames per second of game time): run those locally.
+      - run: npx playwright test --project=smoke --grep-invert @gpu
   # The one check that branch protection requires.
   tests-ok:
     if: always()
