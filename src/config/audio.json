@@ -225,6 +225,7 @@
     },
     "creak": {
       "files": [
+        { "file": "creak_door.ogg", "offset": 0, "duration": 6.5, "fadeInS": 0.05, "fadeOutS": 0.3 },
         { "file": "creak.ogg", "offset": 0.2, "duration": 1.6 },
         { "file": "creak.ogg", "offset": 2.25, "duration": 0.45 },
         { "file": "creak.ogg", "offset": 3.02, "duration": 0.55 },
@@ -256,7 +257,18 @@
     "clerk_hum": { "synth": "clerk_hum", "synthVariants": 3, "volume": 0.6, "ref": 1.5, "max": 25, "rate": [0.98, 1.02], "priority": 7 },
     "clerk_spot": { "synth": "clerk_spot", "synthVariants": 2, "bus": "music", "volume": 0.75, "rate": [0.97, 1.03], "priority": 9 },
     "catch_sting": { "synth": "catch_sting", "synthVariants": 2, "bus": "music", "volume": 1, "rate": [0.98, 1.02], "priority": 10, "noDuck": true },
-    "whisper": { "synth": "whisper", "synthVariants": 4, "volume": 0.6, "ref": 1, "max": 12, "rate": [0.9, 1.1], "priority": 7 },
+    "clerk_breath": { "files": [{"file": "breath_man.ogg", "offset": 3.9, "duration": 11.15, "fadeInS": 0.08, "fadeOutS": 0.2}, {"file": "breath_man.ogg", "offset": 26.4, "duration": 7.5, "fadeInS": 0.08, "fadeOutS": 0.2}], "loop": true, "volume": 1.1, "ref": 1.2, "max": 16, "rate": [0.86, 0.9], "priority": 7 },
+    "clerk_voice": { "files": [{"file": "tongue_clicks.ogg", "offset": 0.05, "duration": 2.3, "fadeInS": 0.01, "fadeOutS": 0.1}, {"file": "tongue_clicks.ogg", "offset": 2.8, "duration": 2.45, "fadeInS": 0.01, "fadeOutS": 0.1}, {"file": "tongue_clicks.ogg", "offset": 6.5, "duration": 2.4, "fadeInS": 0.01, "fadeOutS": 0.1}], "volume": 1.8, "ref": 2, "rolloff": 0.7, "max": 22, "rate": [0.82, 0.92], "priority": 8 },
+    "lady_voice": { "files": [{"file": "breath_woman.ogg", "offset": 0.08, "duration": 2.85, "fadeInS": 0.08, "fadeOutS": 0.2}, {"file": "breath_woman.ogg", "offset": 7.85, "duration": 1.45, "fadeInS": 0.08, "fadeOutS": 0.2}, {"file": "breath_woman.ogg", "offset": 9.5, "duration": 1.45, "fadeInS": 0.08, "fadeOutS": 0.2}], "volume": 0.8, "ref": 2, "rolloff": 0.7, "max": 20, "rate": [0.9, 0.98], "priority": 8 },
+    "lady_cry": { "files": [{"file": "cry_woman.ogg", "offset": 2.15, "duration": 1.1, "fadeInS": 0.15, "fadeOutS": 0.4, "filters": [{"type": "lowpass", "hz": 3800}]}, {"file": "cry_woman.ogg", "offset": 4.4, "duration": 1.95, "fadeInS": 0.15, "fadeOutS": 0.4, "filters": [{"type": "lowpass", "hz": 3800}]}, {"file": "cry_woman.ogg", "offset": 9.85, "duration": 3.2, "fadeInS": 0.15, "fadeOutS": 0.4, "filters": [{"type": "lowpass", "hz": 3800}]}, {"file": "cry_woman.ogg", "offset": 19.0, "duration": 2.0, "fadeInS": 0.15, "fadeOutS": 0.4, "filters": [{"type": "lowpass", "hz": 3800}]}], "volume": 0.4, "ref": 1.2, "max": 14, "rate": [0.95, 1.0], "priority": 7 },
+    "guest_voice": { "files": [{"file": "whisper_man.ogg", "offset": 9.45, "duration": 1.35, "fadeInS": 0.08, "fadeOutS": 0.2}, {"file": "whisper_man.ogg", "offset": 15.9, "duration": 1.4, "fadeInS": 0.08, "fadeOutS": 0.2}, {"file": "whisper_man.ogg", "offset": 12.5, "duration": 0.95, "fadeInS": 0.08, "fadeOutS": 0.2}], "volume": 2.2, "ref": 1.5, "rolloff": 0.7, "max": 16, "rate": [0.9, 0.98], "priority": 8 },
+    "guest_mouth": { "files": [{"file": "wet_mouth.ogg", "offset": 2.45, "duration": 0.85, "fadeInS": 0.01, "fadeOutS": 0.06}, {"file": "wet_mouth.ogg", "offset": 3.45, "duration": 0.6, "fadeInS": 0.01, "fadeOutS": 0.06}, {"file": "wet_mouth.ogg", "offset": 0.27, "duration": 0.3, "fadeInS": 0.01, "fadeOutS": 0.06}], "volume": 0.8, "ref": 1, "max": 9, "rate": [0.9, 1.0], "priority": 6 },
+    "joint_crack": { "files": [{"file": "joint_cracks.ogg", "offset": 2.24, "duration": 0.42, "fadeInS": 0.005, "fadeOutS": 0.08}, {"file": "joint_cracks.ogg", "offset": 3.86, "duration": 0.3, "fadeInS": 0.005, "fadeOutS": 0.08}, {"file": "joint_cracks.ogg", "offset": 5.34, "duration": 0.36, "fadeInS": 0.005, "fadeOutS": 0.08}, {"file": "joint_cracks.ogg", "offset": 25.08, "duration": 0.36, "fadeInS": 0.005, "fadeOutS": 0.08}, {"file": "joint_cracks.ogg", "offset": 26.5, "duration": 0.3, "fadeInS": 0.005, "fadeOutS": 0.08}], "volume": 0.9, "ref": 1, "max": 10, "rate": [0.75, 0.95], "priority": 5 },
+    "catch_choke_hit": { "files": [{"file": "choke_man.ogg", "offset": 6.92, "duration": 1.15, "fadeInS": 0.02, "fadeOutS": 0.15}], "volume": 1, "rate": [0.95, 1.0], "priority": 10 },
+    "catch_crack_hit": { "files": [{"file": "joint_cracks.ogg", "offset": 25.08, "duration": 0.45, "fadeInS": 0.005, "fadeOutS": 0.1}], "volume": 1, "rate": [0.8, 0.85], "priority": 10 },
+    "catch_choke": { "mix": {"variants": 2, "layers": [{"id": "catch_sting", "gainDb": -8}, {"id": "catch_choke_hit", "atS": 0.3}, {"id": "catch_crack_hit", "atS": 0.9, "gainDb": -5}]}, "bus": "music", "volume": 1.5, "rate": [0.98, 1.02], "priority": 10, "noDuck": true },
+    "room_tone": { "files": [{"file": "room_vent.ogg", "offset": 2, "duration": 24, "filters": [{"type": "lowpass", "hz": 420}]}], "loop": true, "bus": "amb", "volume": 0.09, "rate": [0.62, 0.66], "priority": 1 },
+    "whisper": { "files": [{"file": "whisper_man.ogg", "offset": 1.9, "duration": 1.6, "fadeInS": 0.08, "fadeOutS": 0.2}, {"file": "whisper_man.ogg", "offset": 9.45, "duration": 1.35, "fadeInS": 0.08, "fadeOutS": 0.2}, {"file": "whisper_man.ogg", "offset": 15.9, "duration": 1.4, "fadeInS": 0.08, "fadeOutS": 0.2}, {"file": "whisper_man.ogg", "offset": 20.0, "duration": 0.95, "fadeInS": 0.08, "fadeOutS": 0.2}], "synth": "whisper", "synthVariants": 4, "volume": 1.8, "ref": 1, "max": 12, "rate": [0.9, 1.1], "priority": 7 },
     "heartbeat": { "files": [{ "file": "heartbeat.flac", "offset": 0.12, "duration": 0.62 }], "synth": "heartbeat", "volume": 0.8, "rate": [0.98, 1.02], "priority": 9 },
     "breath_hold": {
       "files": [
@@ -731,36 +743,36 @@
     "loopFadeS": 2,
     "floors": {
       "_doc": "Per floor: beds {bed: level}, events {event: per minute}, loops {bank id: volume} (non-positional loops), phrases {phrase: volume} (see ambience.phrases), drone (multiplies the tension drone), reverb (a reverbs preset).",
-      "lobby": { "beds": { "rain": 1, "sea": 0.8, "wind": 0.6 }, "events": { "creak": 4, "tick": 6, "thunder": 0.5 }, "loops": {}, "drone": 1, "reverb": "hall" },
+      "lobby": { "beds": { "rain": 1, "sea": 0.8, "wind": 0.6 }, "events": { "creak": 4, "tick": 6, "thunder": 0.5 }, "loops": { "room_tone": 1 }, "drone": 1, "reverb": "hall" },
       "rooms": {
         "beds": { "rain_far": 1, "wind_far": 1, "tv": 1, "sea": 0.3 },
         "events": { "creak": 5, "tick": 5, "thunder": 0.4, "pipe_knock": 2.5 },
-        "loops": {},
+        "loops": { "room_tone": 1 },
         "drone": 1,
         "reverb": "corridor"
       },
       "basement": {
         "beds": { "boiler": 1, "fluo_hum": 1 },
         "events": { "drip": 9, "pipe_knock": 4, "tick": 8, "creak": 1.5, "thunder": 0.1 },
-        "loops": {},
+        "loops": { "room_tone": 1 },
         "drone": 1,
         "reverb": "concrete"
       },
       "pool": {
         "beds": { "lapping": 1, "vent": 1, "rain_far": 0.5 },
         "events": { "drip": 9, "plop": 3, "creak": 1, "thunder": 0.3, "pipe_knock": 0.6 },
-        "loops": {},
+        "loops": { "room_tone": 1 },
         "drone": 1,
         "reverb": "pool"
       },
       "penthouse": {
         "beds": { "howl": 1, "rain": 1.1, "sea": 0.5, "clock": 1 },
         "events": { "creak": 5, "piano": 0.8, "thunder": 0.9, "tick": 3 },
-        "loops": {},
+        "loops": { "room_tone": 1 },
         "drone": 1,
         "reverb": "suite"
       },
-      "finale": { "beds": { "rain_far": 0.35, "sea": 0.15 }, "events": { "creak": 0.6, "tick": 1 }, "loops": {}, "phrases": { "music_box": 1 }, "drone": 0.35, "reverb": "night" }
+      "finale": { "beds": { "rain_far": 0.35, "sea": 0.15 }, "events": { "creak": 0.6, "tick": 1 }, "loops": { "room_tone": 1 }, "phrases": { "music_box": 1 }, "drone": 0.35, "reverb": "night" }
     },
     "zones": {
       "_doc": "Zone multipliers per bed (missing = 1). Zone ids come from floors.json.",
@@ -1246,6 +1258,86 @@
       "page": "https://opengameart.org/content/bell-dingschimes",
       "url": "https://opengameart.org/sites/default/files/",
       "licenseFile": null
+    },
+    "bsb_breath_man": {
+      "title": "Man breathing",
+      "author": "Joseph SARDIN",
+      "license": "CC0 1.0",
+      "page": "https://bigsoundbank.com/man-breathing-s2195.html",
+      "url": "https://bigsoundbank.com/UPLOAD/ogg/",
+      "licenseFile": null
+    },
+    "bsb_breath_woman": {
+      "title": "Breathless woman",
+      "author": "Joseph SARDIN",
+      "license": "CC0 1.0",
+      "page": "https://bigsoundbank.com/breathless-woman-s1345.html",
+      "url": "https://bigsoundbank.com/UPLOAD/ogg/",
+      "licenseFile": null
+    },
+    "bsb_whisper": {
+      "title": "Whisper #1",
+      "author": "Joseph SARDIN & Axeline T.",
+      "license": "CC0 1.0",
+      "page": "https://bigsoundbank.com/whisper-1-s3255.html",
+      "url": "https://bigsoundbank.com/UPLOAD/ogg/",
+      "licenseFile": null
+    },
+    "bsb_mouth": {
+      "title": "Mouth noises #1",
+      "author": "DavidGreck S.",
+      "license": "CC0 1.0",
+      "page": "https://bigsoundbank.com/mouth-noises-1-s0352.html",
+      "url": "https://bigsoundbank.com/UPLOAD/ogg/",
+      "licenseFile": null
+    },
+    "bsb_clicks": {
+      "title": "Tongue clicks",
+      "author": "Joseph SARDIN",
+      "license": "CC0 1.0",
+      "page": "https://bigsoundbank.com/tongue-clicks-s1038.html",
+      "url": "https://bigsoundbank.com/UPLOAD/ogg/",
+      "licenseFile": null
+    },
+    "bsb_bones": {
+      "title": "Bones cracking",
+      "author": "Joseph SARDIN",
+      "license": "CC0 1.0",
+      "page": "https://bigsoundbank.com/bones-cracking-s0596.html",
+      "url": "https://bigsoundbank.com/UPLOAD/ogg/",
+      "licenseFile": null
+    },
+    "bsb_creak": {
+      "title": "Long creaking door",
+      "author": "DenisChardonnet S.",
+      "license": "CC0 1.0",
+      "page": "https://bigsoundbank.com/long-creaking-door-s0306.html",
+      "url": "https://bigsoundbank.com/UPLOAD/ogg/",
+      "licenseFile": null
+    },
+    "bsb_choke": {
+      "title": "Strangled man #1",
+      "author": "Joseph SARDIN",
+      "license": "CC0 1.0",
+      "page": "https://bigsoundbank.com/strangled-man-1-s1639.html",
+      "url": "https://bigsoundbank.com/UPLOAD/ogg/",
+      "licenseFile": null
+    },
+    "bsb_vent": {
+      "title": "Ventilation #2",
+      "author": "Joseph SARDIN",
+      "license": "CC0 1.0",
+      "page": "https://bigsoundbank.com/ventilation-2-s0174.html",
+      "url": "https://bigsoundbank.com/UPLOAD/ogg/",
+      "licenseFile": null
+    },
+    "commons_cry": {
+      "title": "Cry of woman",
+      "author": "AlucardsBride",
+      "license": "CC0 1.0",
+      "page": "https://commons.wikimedia.org/wiki/File:Cry_of_woman.ogg",
+      "url": "https://upload.wikimedia.org/wikipedia/commons/5/5f/",
+      "licenseFile": null
     }
   },
   "_assets": "file in public/assets/audio -> source id + path inside the zip (zip sources) or file name under the source url (direct files)",
@@ -1367,6 +1459,16 @@
     "pipe_knock_4.ogg": { "src": "rubberduck_100", "path": "metal_10.ogg" },
     "water_plop_1.ogg": { "src": "rubberduck_100", "path": "plop_02.ogg" },
     "water_plop_2.ogg": { "src": "rubberduck_100", "path": "splash_01.ogg" },
-    "water_plop_3.ogg": { "src": "rubberduck_100", "path": "splash_02.ogg" }
+    "water_plop_3.ogg": { "src": "rubberduck_100", "path": "splash_02.ogg" },
+    "breath_man.ogg": { "src": "bsb_breath_man", "path": "2195.ogg" },
+    "breath_woman.ogg": { "src": "bsb_breath_woman", "path": "1345.ogg" },
+    "whisper_man.ogg": { "src": "bsb_whisper", "path": "3255.ogg" },
+    "wet_mouth.ogg": { "src": "bsb_mouth", "path": "0352.ogg" },
+    "tongue_clicks.ogg": { "src": "bsb_clicks", "path": "1038.ogg" },
+    "joint_cracks.ogg": { "src": "bsb_bones", "path": "0596.ogg" },
+    "creak_door.ogg": { "src": "bsb_creak", "path": "0306.ogg" },
+    "choke_man.ogg": { "src": "bsb_choke", "path": "1639.ogg" },
+    "room_vent.ogg": { "src": "bsb_vent", "path": "0174.ogg" },
+    "cry_woman.ogg": { "src": "commons_cry", "path": "Cry_of_woman.ogg" }
   }
 }

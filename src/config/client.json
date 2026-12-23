@@ -232,7 +232,7 @@
   },
   "catchCam": {
     "snapS": 0.1,
-    "holdS": 1,
+    "holdS": 2.4,
     "fallS": 0.7,
     "faceDistM": 0.26,
     "headFrac": 0.95,
@@ -243,7 +243,7 @@
     "flashS": 0.5,
     "maxTravelM": 1.2,
     "proximity": 0.3,
-    "cleanS": 0.2,
+    "cleanS": 1.8,
     "faceBelowEyeM": 0.05,
     "lightGear": 0.5,
     "framing": {
@@ -256,9 +256,9 @@
       "padM": 0.12,
       "minDistM": 0.15,
       "minY": 0.3,
-      "light": { "distM": 1.5, "sideDeg": 30, "downDeg": 18, "pullIn": [1, 0.85, 0.7, 0.55, 0.4], "level": 0.5 }
+      "light": { "distM": 1.5, "sideDeg": 30, "downDeg": 34, "pullIn": [1, 0.85, 0.7, 0.55, 0.4], "level": 0.5 }
     },
-    "_doc": "snap -> hold (the face fills the view: framed from in front of it, catchCam.framing, faceBelowEyeM under the drawn body's eyes; the snap travels there over snapS when the camera starts in front of the face within maxTravelM along a free line, else it cuts; a monster seen only through the camcorder (monsters.json visibleTo) is caught in the camcorder view) -> fall to the downed view. The first cleanS of the hold is the clean look (wave 4: 150-250 ms, held still, no static, no proximity glitch, the sting plays); then the static burst (render flash 'catch', flashS), the shake, and the sound cut (audio duck to duck over duckS), the proximity glitch held at proximity."
+    "_doc": "snap -> hold (the face fills the view: framed from in front of it, catchCam.framing, faceBelowEyeM under the drawn body's eyes; the snap travels there over snapS when the camera starts in front of the face within maxTravelM along a free line, else it cuts; a monster seen only through the camcorder (monsters.json visibleTo) is caught in the camcorder view) -> fall to the downed view. The first cleanS of the hold is the clean look (long enough to watch what the face does: dread.json catch; no static, no proximity glitch, the sting plays); then the static burst (render flash 'catch', flashS), the shake, and the sound cut (audio duck to duck over duckS), the proximity glitch held at proximity."
   },
   "spectator": {
     "distM": 2.1,
@@ -450,11 +450,12 @@
     "slam_door": "door_slam",
     "bell": "bell"
   },
+  "monsterVoice": { "_doc": "A monster's own voice (monsters.json sounds.voice: a person breathing, too slow) when it breaks into a run or lunge: heard at the body within maxDistM, not again for cooldownS.", "poses": ["run", "lunge"], "maxDistM": 24, "cooldownS": 7 },
   "monsterCues": {
     "_doc": "Per monster kind, heard by everyone but the body's own hunter. moveSounds: played at a body that starts moving after standing still (a pose in monsterAudio.stepPoses), or that turns up more than jumpM from where it was a frame ago (repositioned unseen). nearSounds: played at the body when the viewer is within distM, then not again for a random intervalS [min, max] seconds.",
     "jumpM": 1.5,
     "moveSounds": { "mannequins": "mannequin_scrape" },
-    "nearSounds": { "pool_lady": { "id": "lady_whisper", "distM": 3, "intervalS": [6, 10] } },
+    "nearSounds": { "pool_lady": { "id": "lady_cry", "distM": 3.5, "intervalS": [8, 13] }, "guest214": { "id": "guest_mouth", "distM": 2.5, "intervalS": [5, 9] }, "mannequins": { "id": "joint_crack", "distM": 2.2, "intervalS": [9, 18] } },
     "spot": { "_doc": "The sting when a monster has SPOTTED you (DECISIONS 17: it warns before it catches; monsters.json sounds.spot, survivors only, while alive): played when a body's ai turns to one of ais with targetId = the local player, or when the Sim sends a scare of one of scareKinds naming the local player (params.target, else id) - whichever comes first - then not again for cooldownS (a chase that drops and resumes does not sting twice). With it: the heartbeat (danger.heartbeat) and the vignette pulse (danger.vignette).", "ais": ["stalk", "chase"], "scareKinds": ["spotted"], "cooldownS": 12, "volume": 0.9 }
   },
   "danger": {

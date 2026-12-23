@@ -1,0 +1,48 @@
+{
+  "_doc": "What makes the monsters uncanny (dread.ts): almost a person, with a few things wrong. Metres in the model's bind space, angles in degrees, rates per second. wide: how far the lids are held open; smile: how far the mouth corners creep up while you stay near; jaw: how far the mouth falls slack when it takes you.",
+  "attackPoses": ["lunge", "grab", "drag"],
+  "trackPoses": ["walk", "search", "run", "lunge"],
+  "smile": { "distM": 7, "risePerS": 0.11, "fallPerS": 0.3 },
+  "jaw": { "openPerS": 0.45, "closePerS": 0.8 },
+  "gaze": { "yawDeg": 27, "pitchDeg": 16, "ease": 5, "speedDegPerS": 65 },
+  "head": { "distM": 14, "maxDeg": 80, "ease": 1.6, "turnDegPerS": 42, "tiltDeg": 17, "tiltDegPerS": 3.5, "stretchPerS": 0.13 },
+  "catch": { "_doc": "while the client holds the caught face, slowly: the smile goes, the mouth sinks open, the head tips to one side and drifts a little nearer", "s": 1.9, "jawFrom": 0.1, "jawTo": 1.25, "rollDeg": 27, "creepM": 0.05 },
+  "kinds": {
+    "clerk": {
+      "skin": { "dim": 0.56, "pallor": 0.34, "mottle": 0.3, "detail": 1 },
+      "body": { "dim": 0.48, "pallor": 0.2, "mottle": 0.3, "detail": 1 },
+      "face": { "eyeHalf": 0.032, "wide": 0.0032, "smile": 0.0065, "mouthDrop": 0.064, "mouthHalf": 0.026, "jaw": 0.046, "hollow": 0.68 },
+      "pin": 1.5, "stretchM": 0.09,
+      "handScale": 1.4,
+      "headLock": true,
+      "eyes": false
+    },
+    "lady": {
+      "skin": { "dim": 0.68, "pallor": 0.6, "mottle": 0.2, "detail": 1 },
+      "body": { "dim": 0.7, "pallor": 0.3, "mottle": 0.2, "detail": 1 },
+      "face": { "eyeHalf": 0.031, "wide": 0.0028, "smile": 0.005, "mouthDrop": 0.052, "mouthHalf": 0.022, "jaw": 0.042, "hollow": 0.68 },
+      "pin": 1.5, "stretchM": 0.06,
+      "handScale": 1.3,
+      "headLock": true,
+      "eyes": false
+    },
+    "mannequin": {
+      "skin": { "dim": 0.55, "pallor": 0.0, "mottle": 0.12, "detail": 1 },
+      "body": { "dim": 0.55, "pallor": 0.0, "mottle": 0.12, "detail": 1 },
+      "face": { "eyeHalf": 0.032, "wide": 0, "smile": 0, "mouthDrop": 0.066, "mouthHalf": 0.02, "jaw": 0, "hollow": 0.75 },
+      "pin": 1.35, "stretchM": 0,
+      "handScale": 1,
+      "headLock": false,
+      "eyes": true
+    },
+    "guest": {
+      "skin": { "dim": 1, "pallor": 0, "mottle": 0, "detail": 1 },
+      "body": null,
+      "face": { "eyeHalf": 0.032, "wide": 0.003, "smile": 0.006, "mouthDrop": 0.064, "mouthHalf": 0.026, "jaw": 0.048, "hollow": 0 },
+      "pin": 1, "stretchM": 0,
+      "handScale": 1,
+      "headLock": true,
+      "eyes": false
+    }
+  }
+}
