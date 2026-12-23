@@ -108,6 +108,8 @@ interface RemoteMonster {
   moving: boolean;
   /** seconds until the next 'near' cue may play (client.json monsterNearSounds) */
   nearT: number;
+  /** seconds until this body may use its voice again (client.json monsterVoice) */
+  voiceT: number;
   /** pool remote light this body carries (the Guest in 214 passing as a survivor), -1 = none */
   flashIdx: number;
 }
@@ -1093,6 +1095,8 @@ export class GameClient {
     const kind = r.monsters.get(by)?.kind ?? r.start.monster;
     const sting = monsterDef(kind).sounds.catch || SFX.catchSting;
     this.audio.play(sting, { bus: 'sfx', volume: 1 });
+    const scream = monsterDef(kind).sounds.scream;
+    if (scream) this.audio.play(scream, { bus: 'sfx', volume: 1 });
     r.camUp = false;
     r.escape = null;
     this.wheel.cancel();
@@ -1659,7 +1663,7 @@ export class GameClient {
     view.root.name = `monster:${id}`;
     view.root.position.set(pos.x, pos.y, pos.z);
     scene.add(view.root);
-    return { id, kind, view, clock: new StepClock(), hum: null, los: false, losT: 0, snap: null, moving: false, nearT: 0, flashIdx: -1 };
+    return { id, kind, view, clock: new StepClock(), hum: null, los: false, losT: 0, snap: null, moving: false, nearT: 0, voiceT: 0, flashIdx: -1 };
   }
 
   /** Remote light `idx` follows the flashlight of a body drawn as a survivor; false when the body has none. */
@@ -1714,6 +1718,14 @@ export class GameClient {
       const onMe = sp.ais.includes(s.ai) && s.targetId === this.localId;
       const wasOnMe = !!prev && sp.ais.includes(prev.ai) && prev.targetId === this.localId;
       if (onMe && !wasOnMe && !own) this.spotted(r, s.kind);
+      // its own voice as it breaks into a run: everyone near hears it coming
+      const vc = CLIENT.monsterVoice;
+      const voice = monsterDef(s.kind).sounds.voice;
+      m.voiceT = Math.max(0, m.voiceT - dt);
+      if (voice && !own && vc.poses.includes(s.pose) && !(prev && vc.poses.includes(prev.pose)) && m.voiceT === 0 && dView <= vc.maxDistM) {
+        this.audio.play(voice, { pos: s.pos, bus: 'sfx' });
+        m.voiceT = vc.cooldownS;
+      }
       m.snap = s;
       m.view.root.visible = !own;
       // the catch: the monster that caught you holds still while its face is framed (the snap, the clean look, the
@@ -1722,7 +1734,7 @@ export class GameClient {
       if (!held) {
         m.view.setState(s, dt);
         m.view.update(dt, viewer);
-      }
+      } else m.view.dread.scream();
       if (m.flashIdx >= 0) r.lights.remote(m.flashIdx as 0 | 1 | 2).setOn(!own && s.ai !== 'drag');
       m.hum?.setPos(s.pos);
       // footsteps by pose

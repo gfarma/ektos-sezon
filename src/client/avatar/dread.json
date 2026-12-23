@@ -1,0 +1,51 @@
+{
+  "_doc": "What makes the monsters frightening (dread.ts). Metres in the model's bind space, angles in degrees. kinds.<presenter>: skin = the dread on the face; body = grime on the rest. eyeHalf: eye centre left/right of rig.json eye; mouthDrop: mouth below the eyes; grin: how far the corners curl up; jaw: how far the mouth opens when it attacks.",
+  "attackPoses": ["run", "lunge", "grab", "drag"],
+  "near": { "distM": 3.2, "level": 0.3 },
+  "openPerS": 5.0,
+  "closePerS": 1.4,
+  "jitter": { "hz": 14, "rollDeg": 9, "yawDeg": 6, "from": 0.6 },
+  "stare": { "distM": 8, "rollDeg": 27, "perS": 0.45 },
+  "kinds": {
+    "clerk": {
+      "skin": { "dim": 0.5, "grime": 0.75, "stain": 0.55, "veins": 0.55, "cracks": 0 },
+      "body": { "dim": 0.45, "grime": 0.85, "stain": 0.8, "veins": 0, "cracks": 0 },
+      "face": { "eyeHalf": 0.032, "socket": 0.025, "mouthDrop": 0.064, "mouthHalf": 0.047, "grin": 0.022, "jaw": 0.06, "slit": 0.0022 },
+      "glint": { "radius": 0.0022, "power": 1.8 },
+      "teeth": { "count": 15, "length": 0.017 },
+      "handScale": 1.6,
+      "stare": true,
+      "jitter": true
+    },
+    "lady": {
+      "skin": { "dim": 0.62, "grime": 0.7, "stain": 0.45, "veins": 0.9, "cracks": 0 },
+      "body": { "dim": 0.6, "grime": 0.75, "stain": 0.7, "veins": 0, "cracks": 0 },
+      "face": { "eyeHalf": 0.031, "socket": 0.024, "mouthDrop": 0.052, "mouthHalf": 0.028, "grin": -0.004, "jaw": 0.05, "slit": 0.003 },
+      "glint": { "radius": 0.0028, "power": 1.2 },
+      "teeth": { "count": 0, "length": 0 },
+      "handScale": 1.4,
+      "stare": true,
+      "jitter": true
+    },
+    "mannequin": {
+      "skin": { "dim": 0.5, "grime": 0.65, "stain": 0.4, "veins": 0, "cracks": 1 },
+      "body": { "dim": 0.5, "grime": 0.65, "stain": 0.4, "veins": 0, "cracks": 1 },
+      "face": { "eyeHalf": 0.033, "socket": 0.025, "mouthDrop": 0.066, "mouthHalf": 0.036, "grin": 0.006, "jaw": 0, "slit": 0.0035 },
+      "glint": { "radius": 0, "power": 0 },
+      "teeth": { "count": 0, "length": 0 },
+      "handScale": 1,
+      "stare": false,
+      "jitter": false
+    },
+    "guest": {
+      "skin": { "dim": 0.6, "grime": 0.55, "stain": 0.5, "veins": 0.9, "cracks": 0 },
+      "body": null,
+      "face": { "eyeHalf": 0.032, "socket": 0.024, "mouthDrop": 0.064, "mouthHalf": 0.052, "grin": 0.03, "jaw": 0.055, "slit": 0.003 },
+      "glint": { "radius": 0.0022, "power": 1.8 },
+      "teeth": { "count": 15, "length": 0.012 },
+      "handScale": 1,
+      "stare": false,
+      "jitter": true
+    }
+  }
+}

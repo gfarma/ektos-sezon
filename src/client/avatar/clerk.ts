@@ -15,6 +15,7 @@ import { Rng, hashString } from '../../core/rng';
 import ANIM from './anim.json';
 import RIG from './rig.json';
 import { loadAvatarAssets, type CharacterNode } from './assets';
+import { Dread } from './dread';
 import { AvatarBody, type BodyLimits, type RigKey } from './body';
 import { approach, clamp, DEG, qX, qY, qZ, SIDES, sb, sideSign, vec, type GaitParams, type Side } from './procedural';
 import {
@@ -284,10 +285,14 @@ export class MonsterView {
   readonly kind: MonsterKind;
   /** the presenter drawing this kind (anim.json monsterViews) */
   readonly presenter: MonsterPresenter;
+  /** grime, face, jaw and the head's unease (dread.ts) */
+  readonly dread: Dread;
+  private snap: MonsterSnap | null = null;
 
   constructor(kind: MonsterKind) {
     this.kind = kind;
     this.presenter = makePresenter(kind);
+    this.dread = new Dread(presenterOf(kind), this.presenter.body, this.presenter.faces);
   }
 
   get root(): THREE.Group { return this.presenter.root; }
@@ -295,8 +300,11 @@ export class MonsterView {
   get faces(): MonsterFaces { return this.presenter.faces; }
   get style(): { walkAbove: number; runAbove: number } { return this.presenter.style; }
 
-  setState(s: MonsterSnap, dt: number): void { this.presenter.setState(s, dt); }
-  update(dt: number, viewer: THREE.Vector3): void { this.presenter.update(dt, viewer); }
+  setState(s: MonsterSnap, dt: number): void { this.snap = s; this.presenter.setState(s, dt); }
+  update(dt: number, viewer: THREE.Vector3): void {
+    this.presenter.update(dt, viewer);
+    this.dread.update(dt, this.snap, viewer);
+  }
   lowestPointY(): number { return this.presenter.lowestPointY(); }
-  dispose(): void { this.presenter.dispose(); }
+  dispose(): void { this.dread.dispose(); this.presenter.dispose(); }
 }

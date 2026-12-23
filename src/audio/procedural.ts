@@ -528,7 +528,40 @@ const musicBox: SynthFn = (sr, p, rnd) => {
   return scaleToPeak(wrap ? x : x.slice(0, Math.min(total, Math.max(end, pre + n))), 1);
 };
 
+/**
+ * A throat that is not a person's: a buzzing source whose pitch slides through f0Hz (start, middle, end), torn by
+ * jitter and by a rattle (roughHz), pushed through three wandering formants and overdriven. Shrieks and growls of the
+ * monsters are this one recipe with other numbers.
+ */
+const creatureVoice: SynthFn = (sr, p, rnd) => {
+  const n = samplesOf(num(p, 'durS'), sr);
+  const x = new Float32Array(n);
+  const f0 = arr(p, 'f0Hz'), formants = arr(p, 'formantHz'), gains = arr(p, 'formantGain');
+  const q = num(p, 'q'), jitter = num(p, 'jitter'), roughHz = num(p, 'roughHz'), rough = num(p, 'roughDepth');
+  const noise = num(p, 'noise'), drive = num(p, 'drive'), attack = num(p, 'attackS'), release = num(p, 'releaseS');
+  const filters = formants.map(() => new Svf(sr));
+  const kJ = smoothK(num(p, 'jitterSmoothS'), sr);
+  let phase = 0, wobble = 0, rattle = 0, ratePhase = 0, rate = roughHz;
+  for (let i = 0; i < n; i++) {
+    const u = i / n, t = i / sr;
+    const pitch = u < 0.5 ? lerp(f0[0], f0[1], u * 2) : lerp(f0[1], f0[2], u * 2 - 1);
+    wobble += kJ * ((rnd() * 2 - 1) - wobble);
+    phase += (pitch * (1 + jitter * wobble * 8)) / sr;
+    phase -= Math.floor(phase);
+    ratePhase += rate / sr;
+    if (ratePhase >= 1) { ratePhase -= 1; rate = roughHz * (0.6 + 0.8 * rnd()); rattle = rnd(); }
+    const am = 1 - rough * (0.5 + 0.5 * Math.cos(2 * Math.PI * ratePhase)) * (0.5 + 0.5 * rattle);
+    const src = (2 * phase - 1) * (1 - noise) + (rnd() * 2 - 1) * noise;
+    let y = 0;
+    for (let k = 0; k < filters.length; k++) y += gains[k] * filters[k].run(src, formants[k] * (1 + 0.12 * wobble * 6), q).band;
+    const env = Math.min(1, t / Math.max(1e-4, attack)) * Math.min(1, (n - i) / (sr * Math.max(1e-4, release)));
+    x[i] = Math.tanh(drive * y * am) * env;
+  }
+  return scaleToPeak(x, num(p, 'peak'));
+};
+
 export const SYNTHS: Record<string, SynthFn> = {
+  creature_voice: creatureVoice,
   heartbeat, static_burst: staticBurst, radio_static: radioStatic, whisper, clerk_hum: clerkHum,
   cluster, beeps, fluo_buzz: fluoBuzz, tick, drip, drip_loop: dripLoop, light_die: lightDie, breath_noise: breathNoise,
   hum_down: humDown, piano, music_box: musicBox,
