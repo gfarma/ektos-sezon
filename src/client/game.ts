@@ -1095,8 +1095,6 @@ export class GameClient {
     const kind = r.monsters.get(by)?.kind ?? r.start.monster;
     const sting = monsterDef(kind).sounds.catch || SFX.catchSting;
     this.audio.play(sting, { bus: 'sfx', volume: 1 });
-    const scream = monsterDef(kind).sounds.scream;
-    if (scream) this.audio.play(scream, { bus: 'sfx', volume: 1 });
     r.camUp = false;
     r.escape = null;
     this.wheel.cancel();

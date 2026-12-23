@@ -80,8 +80,7 @@
       "breath": "clerk_hum",
       "catch": "catch_sting",
       "spot": "clerk_spot",
-      "voice": "clerk_growl",
-      "scream": "clerk_shriek"
+      "voice": "monster_breath"
     }
   },
   "mannequins": {
@@ -226,8 +225,7 @@
       "breath": "drip",
       "catch": "catch_sting",
       "spot": "",
-      "voice": "lady_gurgle",
-      "scream": "lady_shriek"
+      "voice": "monster_breath"
     }
   },
   "guest214": {
@@ -317,8 +315,7 @@
       "breath": "",
       "catch": "catch_sting",
       "spot": "",
-      "voice": "guest_shriek",
-      "scream": "guest_shriek"
+      "voice": "monster_breath"
     }
   }
 }

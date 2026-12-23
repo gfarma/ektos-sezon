@@ -450,7 +450,7 @@
     "slam_door": "door_slam",
     "bell": "bell"
   },
-  "monsterVoice": { "_doc": "A monster's own voice (monsters.json sounds.voice) when it breaks into a run or lunge: heard at the body within maxDistM, not again for cooldownS. sounds.scream plays with the sting when it catches.", "poses": ["run", "lunge"], "maxDistM": 24, "cooldownS": 7 },
+  "monsterVoice": { "_doc": "A monster's own voice (monsters.json sounds.voice: a person breathing, too slow) when it breaks into a run or lunge: heard at the body within maxDistM, not again for cooldownS.", "poses": ["run", "lunge"], "maxDistM": 24, "cooldownS": 7 },
   "monsterCues": {
     "_doc": "Per monster kind, heard by everyone but the body's own hunter. moveSounds: played at a body that starts moving after standing still (a pose in monsterAudio.stepPoses), or that turns up more than jumpM from where it was a frame ago (repositioned unseen). nearSounds: played at the body when the viewer is within distM, then not again for a random intervalS [min, max] seconds.",
     "jumpM": 1.5,
