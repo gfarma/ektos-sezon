@@ -1,21 +1,21 @@
 {
  "build": {
   "files": [
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\protocol.ts",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\codec.ts",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\session.ts",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\interp.ts",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\transport.ts",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\peer.ts",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\net.json",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\testing.ts",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\codec.test.ts",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\interp.test.ts",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\session.wave2.test.ts (new)",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\tools\\e2e.mjs",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\net\\tools\\plant.mjs",
-   "C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON\\src\\sandbox\\net.ts",
-   "Scratch results: C:\\Users\\George\\AppData\\Local\\Temp\\claude\\s\\481515572416\\scratchpad\\w2-net\\e2e_all.json, C:\\Users\\George\\AppData\\Local\\Temp\\claude\\s\\481515572416\\scratchpad\\w2-net\\plant2.txt, C:\\Users\\George\\AppData\\Local\\Temp\\claude\\s\\481515572416\\scratchpad\\w2-net\\coop.txt"
+   ".\\src\\net\\protocol.ts",
+   ".\\src\\net\\codec.ts",
+   ".\\src\\net\\session.ts",
+   ".\\src\\net\\interp.ts",
+   ".\\src\\net\\transport.ts",
+   ".\\src\\net\\peer.ts",
+   ".\\src\\net\\net.json",
+   ".\\src\\net\\testing.ts",
+   ".\\src\\net\\codec.test.ts",
+   ".\\src\\net\\interp.test.ts",
+   ".\\src\\net\\session.wave2.test.ts (new)",
+   ".\\src\\net\\tools\\e2e.mjs",
+   ".\\src\\net\\tools\\plant.mjs",
+   ".\\src\\sandbox\\net.ts",
+   "Scratch results: <temp>\\w2-net\\e2e_all.json, <temp>\\w2-net\\plant2.txt, <temp>\\w2-net\\coop.txt"
   ],
   "api": "session.ts (changes in this wave):\n  type SessionEvents = { lobby: LobbyState; event: GameEvent; snapshot: Snapshot; error: { code: NetErrorCode; detail?: string }; notice: { code: NetNoticeCode; detail?: string } /*NEW*/; closed: { reason: 'host_left'|'kicked'|'closed'|'failed'; code?: NetErrorCode /*NEW*/ } }\n    closed.code values: missing for reason 'closed' (we closed it ourselves); 'host_left'; 'reel_lost' (the host went away after this client saw the round end but before its roundEnd arrived); 'ice_failed' for reason 'failed'; for 'kicked', the host's reject code.\n  export interface HostStartOptions { seed?: number; floor?: FloorId }   // NEW\n  interface Session {\n    ...wave-1 members...\n    hostStart(opts?: HostStartOptions): void   // CHANGED. seed is coerced with Math.trunc(x)>>>0; a non-finite seed is ignored with a console.warn. floor must be in FLOORS (otherwise ignored with a warning) and also becomes the lobby floor. A hostStart queued before the Sim module has loaded keeps its options.\n    setPaused(on: boolean): boolean   // NEW. Works on solo, or on a host with no other connected player in the running round. Returns true if the session is paused after the call. Returns false on a client, with no round, or while another player is in the round. hostStart and hostReturnToLobby clear the pause.\n    paused(): boolean                 // NEW\n    inRound(): boolean; netStats(): NetStats   // unchanged\n  }\n  HostStats gains paused: boolean and evCharsMax: number (longest 'ev' message sent, in chars).\n  Re-exports NetErrorCode, NetNoticeCode, Profile, NetError.\n  Pause: the Sim stops stepping and clockS()/serverTime() freeze, including between ticks. No snapshots are sent. The ticker keeps beating, so heartbeats and the hello timeout still work. On resume the clock continues from where it stopped: no catch-up, nothing dropped.\n  LobbyState.inRound: lobbyState() sets inRound = (sim !== null). It is true from roundStart through the debrief and false after hostReturnToLobby. A client's lobby() starts with inRound:false; the wire 'ir' flag is kept.\n  pagehide on the host: 'bye' is queued and the links and transport close at once (HostCore.close(now)). Before, the close waited on a 0.25 s timer that never runs during unload. Session.close() itself is unchanged (graceful, 0.25 s).\nprotocol.ts: NetErrorCode += 'reel_lost' (appended to NET_ERROR_CODES); NEW type NetNoticeCode = 'broker_lost'|'broker_back' and NET_NOTICE_CODES (never on the wire); WIRE_SHAPE gains reelQuant. PROTOCOL_VERSION is now '0.0.1+1v9p6j8' (was '0.0.1+1iywkgv').\ncodec.ts: NEW export packReel(r: ReelData): unknown[] (cached per ReelData object; throws on a value outside the enum tables) and unpackReel(v: unknown): ReelData | null.\n  MonsterSnap layout: the 13 fixed fields, then [13] variant (null = absent) and [14] disguise (0 = null, [outfit, name] = object), each only when present. A Clerk snapshot is byte-identical to wire rev 1.\n  'ev' messages: a roundEnd's result.reel travels packed in place, as an array [rev, seed, floorIdx, hz, roster, ids, frames, events]. Entities are [idIdx*2+isMonster, x, y, z, yaw, pitch, mask, ...optional fields in REEL_OPT order]. Quantisation is net.json reelQuant: mm, mrad, ms.\n  If a reel cannot be packed: console.error, and the roundEnd is sent without the reel. If a reel is malformed on arrival: console.warn, and the roundEnd is delivered without the reel. The rest of the batch is never lost.\n  decLobby rejects a non-boolean inRound. wireRev = 2.\ntransport.ts: Link gains optional pendingRel?(): number. peer.ts: PeerLink.pendingRel(): number (chunked messages part-way in).\ninterp.ts: SnapshotInterpolator.stats gains clockResets. An arrival more than net.json interpClockResetS (0.5 s) behind the windowed clock estimate restarts the arrival clock.\nnet.json NEW keys: interpClockResetS 0.5, reelQuant {pos:1000, angle:1000, time:1000}, wireRev 2 (each with a _doc entry).\ntesting.ts: FakeSimOptions gains reel (a ReelData, or a function of the RoundStart), monster (variant/disguise/kind), fakePings [{atS, from, to, kind, pos}] and onEnd(). The FakeSim snapshot phase is 'ended' after the end. NEW makeTestReel(o?: { plainChars?, frames?, players?, mannequins?, seed?, roster? }): ReelData, deterministic, shaped like ReplayRecorder.extract().\ntools: e2e.mjs gains scenarios 'reel' and 'reellost'. plant.mjs gains 19 plants (54 in total) and a PLANT_ONLY=<text> filter.\nsandbox (src/sandbox/net.ts): URL params ?reelKB=N, &endAfterS=S, &dieOnEnd=1. __netbox gains start(opts), die(), codecBench(kb), and the fields reel, reelSent, endedAt, roundEndAt, closedCode, notices.",
   "verification": [

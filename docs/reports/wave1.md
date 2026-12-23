@@ -35,7 +35,7 @@ Per-instance changes (fixture emissive flicker on fluo_tube / exit_sign_emissive
 On a quality change: disposeMaterials(), then getMaterial/preload again at the new preset (textureSize 512 loads the *_512.ktx2 files).
 To rebuild textures: TEXTURE_CACHE=<dir> node tools/fetch_textures.mjs (about 30-50 s per folder, about 25 min for all 34 from scratch; downloads come from ambientcg.com and api.polyhaven.com). `--check` runs offline in about 0.3 s.
 `node tools/rules.mjs` includes the materials rule: it fails if a props.json 'mats' id or a contract id is missing from materials.json, if any of the 204 files is missing or not KTX2, if a folder lacks a CC0 CREDITS.txt, or if a fallback colour drifts from its measured mean x tint. Other workstreams' rules currently fail (glb-props, greek-in-code); none of those failures are in my files.
-The temporary sandbox (grid, srgb, normal, ao and kit modes) and the Playwright harness are kept in C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\textures\sandbox_kept and ...\textures\tools if anyone wants to re-run the measurements. Copy them back as sandbox/textures.html and src/sandbox/textures.ts. The calibration normal map is regenerated with tools/make_calib.mjs into public/assets/textures/_calib (delete it afterwards).
+The temporary sandbox (grid, srgb, normal, ao and kit modes) and the Playwright harness are kept in <temp>\textures\sandbox_kept and ...\textures\tools if anyone wants to re-run the measurements. Copy them back as sandbox/textures.html and src/sandbox/textures.ts. The calibration normal map is regenerated with tools/make_calib.mjs into public/assets/textures/_calib (delete it afterwards).
 
 ### deviations
 
@@ -145,7 +145,7 @@ Config:
 - Every synth feel number now lives in audio.json `synths`. A missing one throws at render; renderSynthInto catches it, warns once, and the id becomes silent.
 - The audio-bank rule and validateBank check bed and loopAs consistency.
 
-Probe: C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\audio\sandbox_kept\probe_fix.mjs reproduces every number above. Copy it into the repo root and run it against vite on :5192. The sandbox page is in the same folder.
+Probe: <temp>\audio\sandbox_kept\probe_fix.mjs reproduces every number above. Copy it into the repo root and run it against vite on :5192. The sandbox page is in the same folder.
 
 ### deviations
 
@@ -568,7 +568,7 @@ Changes the client/session must know:
 
 Tests: `npx vitest run src/sim` (58 tests incl. 2 it.fails KNOWN-FAIL criteria, about 100 s). `reallevel.test.ts` reports NOT EXERCISED if the level modules fail to load.
 
-I touched no contract or other-workstream file. I read client.json; I did not edit it. Probe scripts were kept only in `C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\sim\` (the reviewer's probes copied to probes/, plus run logs final.txt, final2.txt, real3.txt). The `_tmp_sim_*` files in the repo root are deleted. No commit.
+I touched no contract or other-workstream file. I read client.json; I did not edit it. Probe scripts were kept only in `<temp>\sim\` (the reviewer's probes copied to probes/, plus run logs final.txt, final2.txt, real3.txt). The `_tmp_sim_*` files in the repo root are deleted. No commit.
 
 ### deviations
 
@@ -744,7 +744,7 @@ Cheap minors also fixed:
 Do not put lights on non-WORLD layers, toggle light.visible, add, remove or clone lights, or ship GLBs with KHR_lights_punctual. The rule and the LightPool audit enforce this. The level's ambient HemisphereLight is under a documented exception (contractRequest).
 
 Evidence:
-- C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\render\v2\final\ (18 labelled frames)
+- <temp>\render\v2\final\ (18 labelled frames)
 - ...\v2\shots\ (probe captures, vis_grid.png)
 - ...\v2\base, step1 and after (regression sets)
 

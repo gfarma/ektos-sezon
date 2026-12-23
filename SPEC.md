@@ -1,6 +1,6 @@
 # ΕΚΤΟΣ ΣΕΖΟΝ — SPEC
 
-Design bible: `docs/BRIEF.md` (George's brief, verbatim). Method: `C:\Users\George\Desktop\projects\GO\GAME.md`.
+Design bible: `docs/BRIEF.md` (George's brief, verbatim). Method: the owner's `GAME.md` notes (not part of this repository).
 This file is the developer contract: what is fixed, where data lives, what is forbidden, what must be measured.
 Module APIs: `docs/API.md`. Design choices in plain Greek: `DECISIONS.md`. File owners: `docs/OWNERS.md`.
 Player-facing text is Greek; code, comments, this file are English.

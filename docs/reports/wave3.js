@@ -9,8 +9,8 @@ export const meta = {
   ],
 }
 
-const ROOT = 'C:\\Users\\George\\Desktop\\Games\\EKTOS_SEZON'
-const SCRATCH = 'C:\\Users\\George\\AppData\\Local\\Temp\\claude\\s\\481515572416\\scratchpad'
+const ROOT = '.'
+const SCRATCH = '<temp>'
 
 const COMMON = `You are one of 7 parallel workstreams in WAVE 3 (integration + polish) of "EKTOS SEZON" (ΕΚΤΟΣ ΣΕΖΟΝ, "Off Season"), a browser first-person co-op psychological horror game (Three.js 0.187 + TypeScript 6 + Vite 8) in ${ROOT} (git repo, Windows 11; Git Bash and PowerShell; absolute paths).
 
