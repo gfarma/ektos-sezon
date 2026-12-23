@@ -40,14 +40,14 @@ tools/rules/materials-files.mjs exports: name, run() (now async), selftest(), ch
 
 All 13 M5 ids exist and the materials rule passes (621 checks).
 
-To rebuild textures: TEXTURE_CACHE=C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\textures\cache node tools/fetch_textures.mjs (that cache already holds every source). --check is offline and now also fails when a folder was built from older materials.json parameters (STALE).
+To rebuild textures: TEXTURE_CACHE=<temp>\textures\cache node tools/fetch_textures.mjs (that cache already holds every source). --check is offline and now also fails when a folder was built from older materials.json parameters (STALE).
 
 Integration steps:
 1. Call updateMaterials(roundTimeS) once per frame (it only matters for 'scroll' materials).
 2. Decide the water duplication between render/water.ts and materials.json pool_water (see contractRequests).
 3. Level: any new zone material on kit floors/walls/ceilings must have 2.5 / tiling = an integer, or the rule fails with the id and axis. It already caught brick on the boiler/generator walls (fixed here).
 
-Re-measuring: the sandbox and Playwright scripts are in C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w2-textures\sandbox_kept. Copy textures.ts to src/sandbox/ and textures.html to sandbox/, the _tmp_*.mjs scripts to the repo root, and run them against npx vite --config tests/vite.e2e.config.ts --port 5206 --strictPort --bypass-lock. Restart Vite after any JSON or sandbox edit: the e2e config ignores file changes, so it serves the cached module.
+Re-measuring: the sandbox and Playwright scripts are in <temp>\w2-textures\sandbox_kept. Copy textures.ts to src/sandbox/ and textures.html to sandbox/, the _tmp_*.mjs scripts to the repo root, and run them against npx vite --config tests/vite.e2e.config.ts --port 5206 --strictPort --bypass-lock. Restart Vite after any JSON or sandbox edit: the e2e config ignores file changes, so it serves the cached module.
 
 Nothing was committed or pushed. Temporary repo files (sandbox, _tmp_tex*, public/assets/textures/_calib) were deleted. The other _tmp_* files at the repo root belong to other workstreams.
 
@@ -138,7 +138,7 @@ Floors:
 
 Override seam: an override replaces an id whole, mix and compose ids included. If its files all fail, the built-in sound plays and the console warns "[audio] '<id>': every override file failed, using the built-in sound".
 
-Reproduce everything: copy the probes from C:/Users/George/AppData/Local/Temp/claude/s/481515572416/scratchpad/w2-audio/probe2/ into the repo root as _tmp_audio_*.mjs, start vite on the port in the scripts (5217), then run `TAG=x bash probe2/runall.sh regress floors mix threats game2 wavs`. Logs go to the w2-audio folder.
+Reproduce everything: copy the probes from <temp>/w2-audio/probe2/ into the repo root as _tmp_audio_*.mjs, start vite on the port in the scripts (5217), then run `TAG=x bash probe2/runall.sh regress floors mix threats game2 wavs`. Logs go to the w2-audio folder.
 
 Cleanup: a stale vite (PID 31412) from the earlier interrupted run still holds :5207.
 
@@ -329,7 +329,7 @@ sandbox/level.ts (sandbox/level.html)
 
 ### Notes for the integrator
 
-Nothing is committed. My Vite on 5303 is stopped, and no _tmp_level_* file is left in the repo root. All probes are in C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w3-level\scripts2:
+Nothing is committed. My Vite on 5303 is stopped, and no _tmp_level_* file is left in the repo root. All probes are in <temp>\w3-level\scripts2:
 - _tmp_level_leaksb.mjs: sandbox leak check + plant
 - _tmp_level_leak.mjs: reviewer's in-game leak probe
 - _tmp_level_cullcmp.mjs
@@ -341,7 +341,7 @@ Nothing is committed. My Vite on 5303 is stopped, and no _tmp_level_* file is le
 - _tmp_level_maps.mjs + _tmp_level_montage.mjs
 Run them from the repo root against a Vite on 5303 (PORT env).
 
-Where the evidence is (under C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w3-level\):
+Where the evidence is (under <temp>\w3-level\):
 - leak\: in-game High shots and cmp_*.png
 - leaksb\after.log and leaksb\cullcmp_after.log
 - amb\:
@@ -392,7 +392,7 @@ floors.json stays LF line endings.
 ### openIssues
 
 - In the game, the ambient adaptation is inactive until the client's one-line per-frame hand-off lands (contract request). Until then the reviewer's per-kind numbers still describe the game.
-- The ambient factors are measured, not derived. They were measured at the centre of each kind's largest room and at 6 corridor spots on seeds 1, 2 and 3, verified on seed 7. If a material or template changes, re-measure with C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w3-level\scripts2\_tmp_level_amb.mjs (MODE=fixed for calibration, MODE=view to verify, CORR=6 for corridors).
+- The ambient factors are measured, not derived. They were measured at the centre of each kind's largest room and at 6 corridor spots on seeds 1, 2 and 3, verified on seed 7. If a material or template changes, re-measure with <temp>\w3-level\scripts2\_tmp_level_amb.mjs (MODE=fixed for calibration, MODE=view to verify, CORR=6 for corridors).
 - The corridor varies within itself: spots near windows or lit things read brighter. 2 of 36 corridor spots on seed 7 were over 8 (basement 10.9, pool 8.5). Seed 2's pool corridor-centroid spot read 8.4 at the old factor.
 - Medium perf: the gain is small. Median mean frame is 0.2..1.1 ms better on every floor, but within noise on lobby, rooms and finale. Medium p95 is worse on rooms (31.6 vs 28.7 ms). This machine is shared: whole rounds stalled for seconds in both modes and had to be re-run.
 - The sim test reallevel.test.ts (b) now fails on lobby seed 3 (see verification).
@@ -483,11 +483,11 @@ Files changed this round:
 The rest of the wave-3 sim work is as in the previous report.
 
 Cleanup:
-- My _tmp_sim_* probes are deleted from the repo root; copies are in C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w3-sim\fix2\probes.
+- My _tmp_sim_* probes are deleted from the repo root; copies are in <temp>\w3-sim\fix2\probes.
 - No probe or tmp files in src/.
 - My Vite on 5302 is stopped (port free).
 
-Evidence is in C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w3-sim\fix2:
+Evidence is in <temp>\w3-sim\fix2:
 - suite_final2.txt: the final full suite, 3 min 31 s
 - hidefilm5.txt
 - balance.txt
@@ -594,7 +594,7 @@ For the playtest: a slow laptop loading a round no longer gets anyone kicked, up
 - src/net/session.test.ts: one line added (the host sends an intent), because the 'host vanishes' test now needs the host's game to count as loaded.
 - The task's planted 6 s block did NOT reproduce host_left on the old code; failures start above the 7.75 s timeout. The e2e uses 6 s and 12 s blocks.
 - A ping on receiving roundEnd was tried and removed: no check could catch it.
-- Hunt grab 10/10 was measured with a probe script (archived at C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w3-net\grab_probe.mjs), not hunt.spec (tests/** is the client's).
+- Hunt grab 10/10 was measured with a probe script (archived at <temp>\w3-net\grab_probe.mjs), not hunt.spec (tests/** is the client's).
 
 ### contractRequests
 
@@ -647,7 +647,7 @@ render.json
 
 ### Notes for the integrator
 
-Scratchpad (not in the repo): C:/Users/George/AppData/Local/Temp/claude/s/481515572416/scratchpad/w3-render/
+Scratchpad (not in the repo): <temp>/w3-render/
 - Before sheets: look_before/sheet_<floor>_<quality>.png (18).
 - In-page before/after pairs: ab_w3/pairs_{lobby_medium,pool_medium,pool_low,basement_medium,finale_high}.png, numbers in ab_w3/ab_*.json.
 - Water zoom: pair_water_zoom.png.
@@ -760,8 +760,8 @@ Wave 3, ui workstream: the review is resolved. One major and three minor issues 
 - Lobby and error probe: 5/5.
 
 **How to rerun**
-1. Start Vite: run C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w3-ui\restart.ps1 (port 5306). Restart it after any edit.
-2. Copy a script from C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w3-ui\fix\ (pause, camlow, sbx, rulecheck) or from C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w3-ui\ (fade, lobby, sweep, gear, hunter, look) to the repo root as _tmp_ui_<name>.mjs.
+1. Start Vite: run <temp>\w3-ui\restart.ps1 (port 5306). Restart it after any edit.
+2. Copy a script from <temp>\w3-ui\fix\ (pause, camlow, sbx, rulecheck) or from <temp>\w3-ui\ (fade, lobby, sweep, gear, hunter, look) to the repo root as _tmp_ui_<name>.mjs.
 3. Run `node _tmp_ui_<name>.mjs`, then delete it.
 
 Env options:
@@ -842,7 +842,7 @@ Tests:
 
 Nothing committed. Vite on 5304 and the load sampler are stopped. No client temp files are in the repo or in src/. The untracked src/net/session.wave3.test.ts, src/sim/hidefilm.test.ts, src/sim/reallevel.balance.test.ts, src/sim/testing/propglb.ts and src/ui/wave3.test.ts belong to other workstreams. src/client/gear.ts and src/client/gear.test.ts are the client's new files.
 
-Evidence (all under C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w3-client):
+Evidence (all under <temp>\w3-client):
 - Bounce on/off frames and pairs: wash\. Key images: rooms-d0.3-before-pair.png, rooms-w04-pair.png, grid-d03.png, grid-medium.png, grid-medwash2.png.
 - Look frames on all 6 floors, Low and Medium: look\after2\. Key images: grid-wall-low.png, grid-raise-low.png, raise-zoom.png, rev-cases.png, grid-medium-idle.png, grid-medium-side.png.
 - Suite logs: pw-run8.txt to pw-run11.txt, plus plants in pw-plant-coop.txt and pw-mon-plant.txt.
@@ -862,7 +862,7 @@ What changed for other workstreams:
 
 ### contractRequests
 
-- render (playtest-relevant): at Medium/High, bloom veils the whole lower screen, the hands and tools included, whenever the beam lights a wall within about 0.5 m. Measured on the rooms floor, wall at 0.31 m, viewmodel region: mean 216.0 / sd 14.1 with bloom, 171.8 / 58.7 with the bloom luminance threshold raised to 99, 124.8 / 55.0 with the flashlight off. The client's bounce adds nothing there (158.3 vs 158.0). Suggestion: draw LAYER.VIEWMODEL after bloom, or clamp the beam's near-field HDR before the luminance pass (render.json bloom.threshold 1.6 is exceeded by the wall in the beam's near field). Frames: C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w3-client\wash\grid-medwash2.png and look\after2\grid-medium-side.png.
+- render (playtest-relevant): at Medium/High, bloom veils the whole lower screen, the hands and tools included, whenever the beam lights a wall within about 0.5 m. Measured on the rooms floor, wall at 0.31 m, viewmodel region: mean 216.0 / sd 14.1 with bloom, 171.8 / 58.7 with the bloom luminance threshold raised to 99, 124.8 / 55.0 with the flashlight off. The client's bounce adds nothing there (158.3 vs 158.0). Suggestion: draw LAYER.VIEWMODEL after bloom, or clamp the beam's near-field HDR before the luminance pass (render.json bloom.threshold 1.6 is exceeded by the wall in the beam's near field). Frames: <temp>\w3-client\wash\grid-medwash2.png and look\after2\grid-medium-side.png.
 - docs/API.md: document ViewModel.patchLift, VM_LIFT_KEY, LiftUniforms, liftUniforms, liftedMaterials and update({ bounceAt }); the client.json keys viewmodel.bounce.srcMinM and viewmodel.bounce.wrap; the monsters.spec camcorder block measure (SEEN_BLOCK). Also everything listed in the previous report: client/gear.ts flashGear; GameClient.viewLook and lightClockOverride; ViewModel.raisedPose and lift; ReelPlayer.seek; App.reelPending, reelSync and endingMusic; UrlParams.gear; reel.sync*; viewmodel.raiseEasePow and camcorderViewAt; ES.holdLights; the ES debug hooks on Sim.test returning promises; ES.state().bodyYaw.
 - ui: unlocks.json effectsApplied already lists flashIntensityMult and flashRangeMult. The client applies them through src/client/gear.ts, so no change is needed.
 

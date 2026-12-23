@@ -40,14 +40,14 @@ tools/rules/materials-files.mjs exports: name, run() (now async), selftest(), ch
 
 All 13 M5 ids exist and the materials rule passes (621 checks).
 
-To rebuild textures: TEXTURE_CACHE=C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\textures\cache node tools/fetch_textures.mjs (that cache already holds every source). --check is offline and now also fails when a folder was built from older materials.json parameters (STALE).
+To rebuild textures: TEXTURE_CACHE=<temp>\textures\cache node tools/fetch_textures.mjs (that cache already holds every source). --check is offline and now also fails when a folder was built from older materials.json parameters (STALE).
 
 Integration steps:
 1. Call updateMaterials(roundTimeS) once per frame (it only matters for 'scroll' materials).
 2. Decide the water duplication between render/water.ts and materials.json pool_water (see contractRequests).
 3. Level: any new zone material on kit floors/walls/ceilings must have 2.5 / tiling = an integer, or the rule fails with the id and axis. It already caught brick on the boiler/generator walls (fixed here).
 
-Re-measuring: the sandbox and Playwright scripts are in C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w2-textures\sandbox_kept. Copy textures.ts to src/sandbox/ and textures.html to sandbox/, the _tmp_*.mjs scripts to the repo root, and run them against npx vite --config tests/vite.e2e.config.ts --port 5206 --strictPort --bypass-lock. Restart Vite after any JSON or sandbox edit: the e2e config ignores file changes, so it serves the cached module.
+Re-measuring: the sandbox and Playwright scripts are in <temp>\w2-textures\sandbox_kept. Copy textures.ts to src/sandbox/ and textures.html to sandbox/, the _tmp_*.mjs scripts to the repo root, and run them against npx vite --config tests/vite.e2e.config.ts --port 5206 --strictPort --bypass-lock. Restart Vite after any JSON or sandbox edit: the e2e config ignores file changes, so it serves the cached module.
 
 Nothing was committed or pushed. Temporary repo files (sandbox, _tmp_tex*, public/assets/textures/_calib) were deleted. The other _tmp_* files at the repo root belong to other workstreams.
 
@@ -143,7 +143,7 @@ Finale in-round: Ambience.start('finale') now plays music box passes on its own:
 
 New sound ids by other modules: none in this run. The audio-refs rule now also validates floors.X.phrases, ambience.phrases and ambience.ending.
 
-Reproduce: the probes are in C:/Users/George/AppData/Local/Temp/claude/s/481515572416/scratchpad/w2-audio-fix/ (zones_all, threats, mix, floors_end, game, finale_occ, phrase_edge, synthcost, loadtasks, spec). Copy one to the repo root as _tmp_audio_<name>.mjs, start vite (npx vite --config tests/vite.e2e.config.ts --port 5207 --strictPort --bypass-lock) and run `node _tmp_audio_<name>.mjs <tag> 5207`. The vite e2e config does not watch files: restart it after editing audio.json. My vite on :5207 is stopped. The audio _tmp files are removed from the repo root; an older audio probe left there (_tmp_mix.mjs) was moved to scratch.
+Reproduce: the probes are in <temp>/w2-audio-fix/ (zones_all, threats, mix, floors_end, game, finale_occ, phrase_edge, synthcost, loadtasks, spec). Copy one to the repo root as _tmp_audio_<name>.mjs, start vite (npx vite --config tests/vite.e2e.config.ts --port 5207 --strictPort --bypass-lock) and run `node _tmp_audio_<name>.mjs <tag> 5207`. The vite e2e config does not watch files: restart it after editing audio.json. My vite on :5207 is stopped. The audio _tmp files are removed from the repo root; an older audio probe left there (_tmp_mix.mjs) was moved to scratch.
 
 ### deviations
 
@@ -236,7 +236,7 @@ Source changes this round:
 
 Placement in the level is unchanged. KIT_wall_stairs is still used from both sides, with KIT_door_fire_leaf on ANCHOR_hinge_L_stairs or ANCHOR_hinge_R_stairs. The exit sign, placed by the generator at WALL_T, sits inside the 3 mm transom panel; its body hides the panel behind it.
 
-Evidence, all under C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w2-kit\fix\:
+Evidence, all under <temp>\w2-kit\fix\:
 - Stair doors, head vs new:
   - shots2\cmp_lobby_3_stairs0_out_doorway_sign.png
   - shots2\cmp_rooms_3_stairs2_out_doorway.png
@@ -816,7 +816,7 @@ This pass resumed the interrupted ui fix work (it was already in WIP commit 5e4e
 
 The client already calls abilityHit(ev.id, { pos: ev.pos ?? null, listener: camera x/z }) and sends abilities without label, so nothing more is needed there. The one client change still wanted is ui.debriefPlaylist(...) in main.ts startReel (see contractRequests).
 
-To rerun: start Vite with C:\Users\George\AppData\Local\Temp\claude\s\481515572416\scratchpad\w2-ui\restart.ps1 (PowerShell tool). Copy the scripts listed in files to the repo root as _tmp_*.mjs, run, delete. Expected: flows2 22/22, flows_w2 48/48, flows3 6/6, flows4 7/7, realhunt 7/7, reallate 2/2, realreel 4/4, realnote 7/7, shots SCREENS=196 WITH_ISSUES=0.
+To rerun: start Vite with <temp>\w2-ui\restart.ps1 (PowerShell tool). Copy the scripts listed in files to the repo root as _tmp_*.mjs, run, delete. Expected: flows2 22/22, flows_w2 48/48, flows3 6/6, flows4 7/7, realhunt 7/7, reallate 2/2, realreel 4/4, realnote 7/7, shots SCREENS=196 WITH_ISSUES=0.
 
 Housekeeping: I touched only ui-owned files (4 this pass: src/ui/ui.ts, reader.ts, screens/debrief.ts, style.css). No commit, no push. I deleted every _tmp_ui_*.mjs in the repo root, including 5 the interrupted ui fix pass had left behind (_tmp_ui_flows, _grab, _measure, _measure2, _snap); these are gitignored temp files of this workstream. Vite on 5208 is stopped (port free).
 

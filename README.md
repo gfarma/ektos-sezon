@@ -92,7 +92,10 @@ node tools/blender.mjs kit | props [props|items|held] | all | verify | ktx2 [kit
 
 ## Deploy
 
-Every push to `main` runs `.github/workflows/deploy.yml`: `npm ci`, `npm run build`, upload `dist/` to GitHub Pages.
+Every push to `main` runs `.github/workflows/deploy.yml`: the tests of `.github/workflows/test.yml` (rules, build,
+unit tests, browser smoke), then `npm ci`, `npm run build`, upload `dist/` to GitHub Pages. Nothing is uploaded if a
+test fails. The same tests run on every pull request. The rest of the browser suite needs a graphics card: run it
+locally before merging.
 
 ## Documents
 
@@ -101,3 +104,5 @@ Every push to `main` runs `.github/workflows/deploy.yml`: `npm ci`, `npm run bui
 - `docs/API.md` — every module's public API. `docs/OWNERS.md` — who edits which file.
 - `docs/reports/` — what each workstream built, wave by wave.
 - `ASSETS_LICENSES.md` — source and licence of every downloaded asset.
+- `LICENSE` — all rights reserved. `public/THIRD_PARTY_NOTICES.txt` — third-party licences, rebuilt with
+  `node tools/notices.mjs`.

@@ -3,7 +3,10 @@ import { defineConfig, devices } from '@playwright/test';
 // Browser tests (tests/*.spec.ts). The dev server runs on 5190 so it never collides with `npm run dev` (5180).
 // perf runs with the GPU (ANGLE/D3D11 on Windows); the others accept whatever WebGL the browser gives.
 const PORT = Number(process.env.ES_PORT ?? 5190);
-const GPU_ARGS = ['--autoplay-policy=no-user-gesture-required', '--ignore-gpu-blocklist', '--enable-gpu', '--use-angle=d3d11', '--enable-features=Vulkan'];
+// GitHub's Linux machines have no graphics card: there the browser draws in software.
+const GPU_ARGS = ['--autoplay-policy=no-user-gesture-required', '--ignore-gpu-blocklist', ...(process.platform === 'win32'
+  ? ['--enable-gpu', '--use-angle=d3d11', '--enable-features=Vulkan']
+  : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'])];
 // Several players' pages in one browser: on their own machines each page is in front. Background tabs here must not
 // be throttled (timers, rendering) or a host page that is not in front stops serving the round.
 const MULTI_ARGS = [...GPU_ARGS, '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'];
