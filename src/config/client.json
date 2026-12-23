@@ -232,7 +232,7 @@
   },
   "catchCam": {
     "snapS": 0.1,
-    "holdS": 1,
+    "holdS": 2.4,
     "fallS": 0.7,
     "faceDistM": 0.26,
     "headFrac": 0.95,
@@ -243,7 +243,7 @@
     "flashS": 0.5,
     "maxTravelM": 1.2,
     "proximity": 0.3,
-    "cleanS": 0.2,
+    "cleanS": 1.8,
     "faceBelowEyeM": 0.05,
     "lightGear": 0.5,
     "framing": {
@@ -256,9 +256,9 @@
       "padM": 0.12,
       "minDistM": 0.15,
       "minY": 0.3,
-      "light": { "distM": 1.5, "sideDeg": 30, "downDeg": 18, "pullIn": [1, 0.85, 0.7, 0.55, 0.4], "level": 0.5 }
+      "light": { "distM": 1.5, "sideDeg": 30, "downDeg": 34, "pullIn": [1, 0.85, 0.7, 0.55, 0.4], "level": 0.5 }
     },
-    "_doc": "snap -> hold (the face fills the view: framed from in front of it, catchCam.framing, faceBelowEyeM under the drawn body's eyes; the snap travels there over snapS when the camera starts in front of the face within maxTravelM along a free line, else it cuts; a monster seen only through the camcorder (monsters.json visibleTo) is caught in the camcorder view) -> fall to the downed view. The first cleanS of the hold is the clean look (wave 4: 150-250 ms, held still, no static, no proximity glitch, the sting plays); then the static burst (render flash 'catch', flashS), the shake, and the sound cut (audio duck to duck over duckS), the proximity glitch held at proximity."
+    "_doc": "snap -> hold (the face fills the view: framed from in front of it, catchCam.framing, faceBelowEyeM under the drawn body's eyes; the snap travels there over snapS when the camera starts in front of the face within maxTravelM along a free line, else it cuts; a monster seen only through the camcorder (monsters.json visibleTo) is caught in the camcorder view) -> fall to the downed view. The first cleanS of the hold is the clean look (long enough to watch what the face does: dread.json catch; no static, no proximity glitch, the sting plays); then the static burst (render flash 'catch', flashS), the shake, and the sound cut (audio duck to duck over duckS), the proximity glitch held at proximity."
   },
   "spectator": {
     "distM": 2.1,

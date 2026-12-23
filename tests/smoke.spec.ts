@@ -252,15 +252,17 @@ test('wave 4: a solo catch freezes the clock at the real time left and says why;
   const before = await hudClock(page);
   const left0 = await es<number>(page, 'ES.state().timeLeft');
   // the catch's timeline, sampled every frame in the page: post clean window, static envelope, duck
-  await page.evaluate(() => {
+  // sampled past the end of the clean look, however long catchCam.cleanS holds it
+  const sampleS = clientCfg.catchCam.snapS + clientCfg.catchCam.cleanS + 0.8;
+  await page.evaluate((sampleS) => {
     const w = window as unknown as { __tl: Array<{ t: number; clean: number; cut: boolean; prox: number; snap: number }>; __app: { game: { currentRound: { catchT: number; catchCut: boolean; catchSnapS: number; post: { cleanLeft: number; proximityNow: number } } } } };
     w.__tl = [];
-    const tick = () => { const r = w.__app.game.currentRound; if (r && r.catchT >= 0 && r.catchT < 1.2) w.__tl.push({ t: r.catchT, clean: r.post.cleanLeft, cut: r.catchCut, prox: r.post.proximityNow, snap: r.catchSnapS }); requestAnimationFrame(tick); };
+    const tick = () => { const r = w.__app.game.currentRound; if (r && r.catchT >= 0 && r.catchT < sampleS) w.__tl.push({ t: r.catchT, clean: r.post.cleanLeft, cut: r.catchCut, prox: r.post.proximityNow, snap: r.catchSnapS }); requestAnimationFrame(tick); };
     requestAnimationFrame(tick);
-  });
+  }, sampleS);
   const caught = await es(page, 'ES.debugCatch("p1")');
   note('debugCatch', JSON.stringify(caught));
-  await sleep(1300);
+  await sleep((sampleS + 0.2) * 1000);
   const tl = await page.evaluate(() => (window as unknown as { __tl: Array<{ t: number; clean: number; cut: boolean; prox: number; snap: number }> }).__tl);
   // the snap travels catchCam.snapS (or cuts: 0) to the face, then catchCam.cleanS of clean look
   const cleanEnd = (tl[0]?.snap ?? clientCfg.catchCam.snapS) + clientCfg.catchCam.cleanS;

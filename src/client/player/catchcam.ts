@@ -167,7 +167,7 @@ export function catchCamPose(t: number, start: CamPose, shot: FaceShot, feet: Ve
       pos: { x: shot.pos.x + s * Math.sin(tt * 1.3), y: shot.pos.y + s * Math.sin(tt * 1.7 + 1), z: shot.pos.z + s * Math.sin(tt * 1.1 + 2) },
       yaw: shot.yaw + s * 0.5 * Math.sin(tt * 0.9),
       pitch: shot.pitch + s * 0.5 * Math.sin(tt * 1.4),
-      roll: s * Math.sin(tt * 0.7),
+      roll: s * Math.sin(tt * 0.7) || 0, // 0, never -0, while it holds still
       fov: c.fov,
       phase,
     };

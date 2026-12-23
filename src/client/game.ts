@@ -1732,7 +1732,7 @@ export class GameClient {
       if (!held) {
         m.view.setState(s, dt);
         m.view.update(dt, viewer);
-      } else m.view.dread.scream();
+      } else m.view.dread.catching(dt, viewer);
       if (m.flashIdx >= 0) r.lights.remote(m.flashIdx as 0 | 1 | 2).setOn(!own && s.ai !== 'drag');
       m.hum?.setPos(s.pos);
       // footsteps by pose
