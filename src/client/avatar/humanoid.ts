@@ -8,6 +8,7 @@ import * as THREE from 'three';
 import type { Gait, PlayerLife, Stance } from '../../sim/types';
 import { TUNING } from '../../core/config';
 import { LAYER, setLayer } from '../../render/layers';
+import { bodyContact } from '../../render/contactshadow';
 import { hashString } from '../../core/rng';
 import ANIM from './anim.json';
 import OUTFIT_FALLBACK from './outfits.json';
@@ -222,6 +223,7 @@ export class HumanoidView {
     this.anchorObj.L.add(this.camItem);
     this.body.resample();
     this.body.gait.onStep = (side) => this.onFootstep?.(side);
+    this.root.add(bodyContact(LAYER.WORLD));
     this.update(0);
   }
 

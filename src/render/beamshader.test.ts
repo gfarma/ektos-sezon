@@ -1,9 +1,9 @@
 // The beam up close: the patch lands in three's chunk (planted: a chunk without the line throws), outside the cookie is
-// dark, and the near limit changes nothing at playing distance while it holds the light at arm's length.
+// dark, and the ceiling on the arriving light changes nothing when it is dim while it holds it close up.
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import RCFG from './render.json';
-import { COOKIE_LINE, installBeamShader, nearFactor, patchBeamChunk } from './beamshader';
+import { COOKIE_LINE, installBeamShader, kneeFactor, patchBeamChunk } from './beamshader';
 
 describe('beam shader', () => {
   it('patches three\'s spot light chunk once: outside the cookie no light; a chunk without the line throws', () => {
@@ -17,16 +17,16 @@ describe('beam shader', () => {
     expect(() => patchBeamChunk(after)).toThrow(/cookie line/);
   });
 
-  it('the near limit: nothing changes from 2 x nearCapM on, and brightness never exceeds that at nearCapM without it', () => {
-    const cap = RCFG.flashlight.nearCapM;
-    expect(nearFactor(cap * 2)).toBeGreaterThan(0.99);
-    let prev = Infinity;
-    for (let d = 0.1; d < 6; d += 0.05) {
-      const e = nearFactor(d) / d ** 2;
-      expect(e).toBeLessThanOrEqual(1 / cap ** 2 + 1e-9);
-      expect(e).toBeLessThanOrEqual(prev + 1e-9); // never darker when closer
+  it('the ceiling: dim light is left alone, no surface ever gets more than maxIrradiance, closer is never darker', () => {
+    const max = RCFG.flashlight.maxIrradiance;
+    expect(kneeFactor(max / 4)).toBeGreaterThan(0.99);
+    let prev = 0;
+    for (let d = 6; d > 0.1; d -= 0.05) {
+      const raw = 34 / d ** 2, e = raw * kneeFactor(raw);
+      expect(e).toBeLessThanOrEqual(max + 1e-9);
+      expect(e).toBeGreaterThanOrEqual(prev - 1e-9);
       prev = e;
     }
-    expect(1 / 0.25 ** 2).toBeGreaterThan(10 / cap ** 2); // planted: without the limit, arm's length is > 10 x the ceiling
+    expect(34 / 0.8 ** 2).toBeGreaterThan(5 * max); // planted: without the ceiling, a wall close up gets > 5 x as much
   });
 });

@@ -202,8 +202,8 @@
     "spillAngleDeg": 38,
     "spillPenumbra": 0.35,
     "offset": [0.2, -0.22, -0.1],
-    "_nearCapM": "Nearer than about this (m) the beam stops getting brighter (beamshader.ts): a lamp is not a point, and a wall at arm's length must not burn white.",
-    "nearCapM": 1.2,
+    "_maxIrradiance": "Ceiling on the light ARRIVING on a surface from a flashlight (beamshader.ts, soft knee): above it a pale wall a few steps away was pure white (measured on the lobby wall by 109: 19.5% of the picture burnt out before, 0% at 5, same median brightness). Dimmer light (far walls, the catch light) is left alone.",
+    "maxIrradiance": 5.0,
     "shadowNear": 0.08,
     "shadowBias": -0.00025,
     "shadowNormalBias": 0.035,
@@ -295,6 +295,11 @@
       "wet": { "color": "#07090a", "roughness": 0.14, "metalness": 0.0, "opacity": 0.82 },
       "grime": { "color": "#2a2420", "roughness": 0.9, "metalness": 0.0, "opacity": 0.75 }
     }
+  },
+  "contact": {
+    "_doc": "Contact shadows (contactshadow.ts): what stands on a floor darkens it. core: the fraction of the radius at full strength; grow: the furniture quad over its footprint; a prop whose lowest point is more than maxBaseM above (or slackM below) its own origin hangs, and one lower than minHeightM (rugs, trays) casts none.",
+    "opacity": 0.75, "core": 0.25, "texturePx": 64, "liftM": 0.006, "renderOrder": 4,
+    "bodyRadiusM": 0.46, "grow": 1.45, "minHeightM": 0.15, "maxBaseM": 0.08, "slackM": 0.08
   },
   "glint": {
     "_doc": "Pickup glint (render/glint.ts applyPickupGlint): objective items read at 3-5 m in the local flashlight's beam. Emissive added on the item's own material: mix(albedo x base, colour x rim, fresnel^rimPow) x cone x falloff x pulse x the lamp's level (face-on its own colour lifted, a pale sheen at the silhouette); cone = smoothstep from the spill edge to the core beam narrowed by edgeSoft; falloff = 1 / (1 + (d/refM)^2), cut from 0.8 x maxM to maxM; pulse = 1 - pulseDepth + pulseDepth x (0.5 + 0.5 sin(2 pi pulseHz t)), a slow breath far under any flash rate. Nothing glints in the dark (no radar).",
