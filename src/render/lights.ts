@@ -25,7 +25,8 @@ import type { ICollisionWorld } from '../level/api';
 import type { LevelLayout } from '../level/layout';
 import type { LightMode, Vec3 } from '../sim/types';
 import { Flashlight, createFlashlightCookie, flashlightConeDeg } from './flashlight';
-import { fixtureDark, fixtureFlicker, flickerSeed, resetFlickerLatches, setFlickerClock } from './flicker';
+import { fixtureDark, fixtureFlicker, flickerSeed, resetFlickerLatches, setFixtureDim, setFlickerClock } from './flicker';
+import { LampPresence } from './presence';
 import { updateGlint } from './glint';
 import { cameraModeOf } from './layers';
 import RCFG from './render.json';
@@ -155,6 +156,10 @@ export class LightPool {
   private gen = 0;
   private assignTimer = 0;
   private clock = 0;
+  private readonly presence = new LampPresence();
+  /** where the bodies that dim the lamps stand (setPresence) */
+  private near: ReadonlyArray<{ x: number; z: number }> = [];
+  private presenceHeld = false;
   private irOn = false;
   private irFollow: THREE.Object3D | null = null;
   private visible: VisibilityFn | null = null;
@@ -241,6 +246,12 @@ export class LightPool {
    * It only actually lights frames rendered in 'camcorder' or 'hunter' camera mode (see the header).
    */
   setIR(on: boolean): void { this.irOn = on; }
+
+  /** Where the bodies the lamps react to stand this frame (presence.ts); [] = none. */
+  setPresence(points: ReadonlyArray<{ x: number; z: number }>): void { this.near = points; }
+
+  /** Tests that freeze the level's lights (ES.holdLights): the dimming stays as it is too. */
+  holdPresence(held: boolean): void { this.presenceHeld = held; }
 
   /**
    * The level's ambient fill (floors.json view.ambient through LevelView.ambient()): sky colour, intensity, ground
@@ -474,6 +485,9 @@ export class LightPool {
     const order = this.order;
     for (let i = 0; i < order.length; i++) {
       const s = order[i];
+      let d = Infinity;
+      for (const n of this.near) d = Math.min(d, Math.hypot(n.x - s.px, n.z - s.pz));
+      setFixtureDim(s.seed, this.presence.step(s.seed, d, this.presenceHeld ? 0 : dt, t));
       s.level = fixtureFlicker(s.seed, s.f.mode, t);
       const dark = fixtureDark(s.seed, s.f.mode);
       if (dark && !s.dark) this.assignTimer = 0; // faded out: free its slot now

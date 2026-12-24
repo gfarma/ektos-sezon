@@ -23,6 +23,7 @@ import { LAYER, setCameraMode, type CameraMode } from '../render/layers';
 import type { RenderContext } from '../render/renderer';
 import type { AudioEngine, SoundHandle } from '../audio/audio';
 import { Ambience } from '../audio/ambience';
+import { FearBeats, type BeatBody } from './fearbeats';
 import type { UI } from '../ui/ui';
 import type { AbilityModel, CamHudModel, ClickToPlayHandlers, HudModel, ObjectiveLine, ScoreboardModel } from '../ui/models';
 import type { Session } from '../net/session';
@@ -199,6 +200,8 @@ interface Round {
   /** the catch light's level (catchcam catchLightLevel: dimmed where it had to come closer to the face) */
   catchLightLevel: number;
   scareFlickerT: number;
+  /** fear beats of this round (fearbeats.ts) */
+  beats: FearBeats;
   slapT: number;
   hitCooldown: number;
   reviving: { id: PlayerId; t: number } | null;
@@ -470,7 +473,7 @@ export class GameClient {
         rings, markers, overlay, viewmodel, spectator: new SpectatorCam(), latest: null, me: null, role, hunter, decals, lastPrint: null,
         recorder: new ReplayRecorder(CLIENT.reel.hz),
         flashOn: !hunting, camUp: false, holdBreath: false, hiddenIn: null, hideLook: { yaw: 0, pitch: 0 }, hideTween: new HideTween(),
-        catchT: -1, catchStart: null, catchBy: null, catchDir: null, catchSnapS: 0, catchLightLevel: 1, scareFlickerT: 0, slapT: 0, hitCooldown: 0, reviving: null,
+        catchT: -1, catchStart: null, catchBy: null, catchDir: null, catchSnapS: 0, catchLightLevel: 1, scareFlickerT: 0, beats: new FearBeats(CLIENT.fearBeats), slapT: 0, hitCooldown: 0, reviving: null,
         proximity: 0, intentAcc: 0, seq: 0, recSeconds: 0, ended: false, buzz: new Map(), buzzT: 0, scheduled: [], hushT: 0,
         lastPrompt: null, scoreboardOpen: false, camMode: hunting ? 'hunter' : 'eye', bodyTarget: null, catchLight: false, programsAtStart: 0, spotT: 0, dangerT: 0, vmBounce: 0, vmBounceAt: CLIENT.viewmodel.bounce.rayM, vmBounceHit: CLIENT.viewmodel.bounce.rayM,
         clock: new RoundClock(), help: new HelpDirector(this.helpStore()), dark: false, darkT: 0, batteryLowEv: false, catchCut: true, catchProx: 0, escape: null, drivers: new Set(), powered: false,
@@ -1273,6 +1276,7 @@ export class GameClient {
     // the fixtures' flicker clock (tests may hold it: lightClockOverride)
     const lightTime = this.lightClockOverride ?? simTime;
     updateMaterials(simTime); // scrolling maps (materials.json 'scroll'): the same phase on every client
+    this.fearBeats(r, dt, !hunter && !catching && !r.escape && (me?.life ?? 'alive') === 'alive' && !r.hiddenIn);
     r.lights.update(dt, camPos, lightTime);
     r.atmosphere.update(dt, this.camera, lit, lightTime);
 
@@ -1673,6 +1677,33 @@ export class GameClient {
     lights.remote(idx as 0 | 1 | 2).setGear(flashGear([], true)); // a plain lamp (it carries no one's gear)
     m.flashIdx = idx;
     return true;
+  }
+
+  /** The lamps sink near it, a breath at your ear, your beam faltering on it (client.json fearBeats). */
+  private fearBeats(r: Round, dt: number, can: boolean): void {
+    const F = CLIENT.fearBeats;
+    const near: Array<{ x: number; z: number }> = [];
+    const bodies: BeatBody[] = [];
+    const eye = this.camera.position;
+    const fwd = this.camera.getWorldDirection(new THREE.Vector3());
+    const flat = Math.hypot(fwd.x, fwd.z) || 1;
+    for (const [id, m] of r.monsters) {
+      const s = m.snap;
+      if (!s) continue;
+      if (F.lampKinds.includes(m.kind)) near.push(s.pos);
+      if (!F.kinds.includes(m.kind)) continue;
+      const dx = s.pos.x - eye.x, dz = s.pos.z - eye.z, distM = Math.hypot(dx, dz);
+      bodies.push({ id, distM, aheadCos: (dx * fwd.x + dz * fwd.z) / (flat * Math.max(distM, 1e-3)), los: m.los, hunting: s.ai === 'chase' || s.ai === 'catch' || s.controlledBy === this.localId });
+    }
+    r.lights.setPresence(near);
+    r.lights.holdPresence(this.lightClockOverride !== null);
+    const beat = r.beats.update(dt, bodies, can, this.flashlightLit(r));
+    if (beat.stutter) r.scareFlickerT = Math.max(r.scareFlickerT, F.stutterS);
+    const b = beat.breath ? r.monsters.get(beat.breath)?.snap : null;
+    if (b) {
+      const dx = b.pos.x - eye.x, dz = b.pos.z - eye.z, d = Math.hypot(dx, dz) || 1;
+      this.audio.play(F.sound, { pos: { x: eye.x + (dx / d) * F.earM, y: eye.y, z: eye.z + (dz / d) * F.earM }, bus: 'sfx' });
+    }
   }
 
   private updateMonsters(r: Round, dt: number, monsters: Map<EntityId, MonsterSnap>): void {

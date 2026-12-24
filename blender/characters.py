@@ -765,6 +765,43 @@ def build_hand(mb, J, side, scale, mat):
     return {"pos": w0 + d * (0.085 * L) + n * (0.022 * L), "fwd": d.copy(), "up": f.copy(), "kind": "side"}
 
 
+def build_long_hand(mb, J, side, scale, mat):
+    """The Clerk's hand: a narrow palm and four separate fingers, too long, with swollen knuckles, loosely curled.
+    A mitten read as a pale paddle from across a room."""
+    w0, d, n, f = hand_frame(J, side)
+    wfn = Weights.rigid(f"hand_{side}")
+    L = scale
+    st = [(-0.035, 0.028, 0.015), (0.0, 0.031, 0.016), (0.045, 0.036, 0.013), (0.082, 0.037, 0.011), (0.094, 0.033, 0.008)]
+    rings, centers = [], []
+    for (t, hw, ht) in st:
+        c = w0 + d * (t * L)
+        rings.append(ring(c, f, n, hw * L, ht * L, ht * L, 2.3, 10))
+        centers.append(c)
+    loft(mb, rings, centers, [mat] * (len(rings) - 1), wfn, cap0=mat, cap1=mat)
+    # fingers, thumb side first: (across the palm, knuckle at, length, how far it splays)
+    for across, root, length, splay in ((0.027, 0.084, 0.128, 0.10), (0.009, 0.090, 0.148, 0.03),
+                                        (-0.009, 0.088, 0.138, -0.03), (-0.026, 0.080, 0.108, -0.12)):
+        base = w0 + d * (root * L) + f * (across * L)
+        along = (d + f * splay).normalized()
+        pts, radii = [], []
+        for k, curl, r in ((0.0, 0.0, 0.0098), (0.30, 0.006, 0.0068), (0.38, 0.010, 0.0090), (0.66, 0.026, 0.0058),
+                           (0.73, 0.032, 0.0076), (0.92, 0.052, 0.0054), (1.0, 0.062, 0.0032)):
+            pts.append(base + along * (k * length * L) + n * (curl * L))
+            radii.append(r * L)
+        tube(mb, pts, radii, [mat] * (len(pts) - 1), wfn, 7, hint=n, cap0=mat, cap1=mat)
+    base = w0 + d * (0.030 * L) + f * (0.028 * L) + n * (0.006 * L)
+    tdir = (f * 0.60 + d * 0.72 + n * 0.22).normalized()
+    pts = [base, base + tdir * (0.036 * L), base + tdir * (0.046 * L), base + tdir * (0.092 * L) + n * (0.014 * L)]
+    tube(mb, pts, [0.0118 * L, 0.0082 * L, 0.0096 * L, 0.0040 * L], [mat] * 3, wfn, 7, hint=n, cap0=mat, cap1=mat)
+    # the same anchors as build_hand (rig.json): he holds nothing, the contract stays
+    if side == "R":
+        b = math.radians(GRIP_TILT_DEG)
+        fwd = f * math.cos(b) + d * math.sin(b)
+        up = f * math.sin(b) - d * math.cos(b)
+        return {"pos": w0 + d * (0.100 * L) + n * (0.030 * L), "fwd": fwd, "up": up, "kind": "power"}
+    return {"pos": w0 + d * (0.085 * L) + n * (0.022 * L), "fwd": d.copy(), "up": f.copy(), "kind": "side"}
+
+
 def head_shape(H):
     c = Vector(H["c"])
 
@@ -2705,7 +2742,7 @@ def build_clerk():
 
     grips = {}
     for side in ("L", "R"):
-        grips[side] = build_hand(mb, J, side, 1.2 * 1.1714, "M_skin")
+        grips[side] = build_long_hand(mb, J, side, 1.2 * 1.1714, "M_skin")
 
     prof = [(0.070, 0.024, 0.045, 0.005), (0.064, 0.034, 0.075, 0.001), (0.040, 0.040, 0.094, 0.0),
             (0.000, 0.042, 0.098, 0.0), (-0.050, 0.044, 0.068, 0.0), (-0.110, 0.046, 0.046, 0.0),
